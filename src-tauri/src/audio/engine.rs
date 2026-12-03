@@ -15,7 +15,7 @@
 //! A 12-band spectrum is computed off-thread: the render loop pushes a mono tap into an
 //! `rtrb` SPSC ring and the analyzer thread runs `rustfft` on it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -61,6 +61,8 @@ pub enum EngineCmd {
     SetVolume(f32),
     SetPitch(f32),
     SetDacLock(bool),
+    SetPreviewClip { req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32 },
+    StopPreview,
     Shutdown,
 }
 
@@ -98,10 +100,20 @@ pub enum EngineEvent {
     Error(String),
 }
 
+struct PreviewReq {
+    req_id: u64,
+    track: PlayableTrack,
+    start_ratio: f32,
+    target_sr: u32,
+}
+
 #[derive(Clone)]
 pub struct EngineHandle {
     tx: Sender<EngineCmd>,
     status: Arc<Mutex<EngineStatus>>,
+    preview_tx: Sender<PreviewReq>,
+    preview_seq: Arc<AtomicU64>,
+    spec_rate: Arc<AtomicU32>,
 }
 
 impl EngineHandle {
@@ -112,15 +124,39 @@ impl EngineHandle {
     pub fn status(&self) -> EngineStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
+
+    pub fn start_preview(&self, track: PlayableTrack, start_ratio: f32) -> Result<(), String> {
+        if self.status().dac_locked {
+            return Err("DAC_LOCKED".into());
+        }
+        let req_id = self.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let sr = self.spec_rate.load(Ordering::Relaxed);
+        let target_sr = if sr > 0 { sr } else { 48_000 };
+        self.preview_tx
+            .send(PreviewReq {
+                req_id,
+                track,
+                start_ratio: start_ratio.clamp(0.05, 0.85),
+                target_sr,
+            })
+            .map_err(|_| "preview loader is not running".to_string())
+    }
+
+    pub fn stop_preview(&self) -> Result<(), String> {
+        self.preview_seq.fetch_add(1, Ordering::Relaxed);
+        self.send(EngineCmd::StopPreview)
+    }
 }
 
 /// Spawns the audio actor (and its spectrum analyzer). Events are delivered on `evt_tx`.
 pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<EngineCmd>();
+    let (preview_tx, preview_rx) = mpsc::channel::<PreviewReq>();
     let status = Arc::new(Mutex::new(EngineStatus { volume: 0.8, mode: "Shared".into(), ..Default::default() }));
     let (prod, cons) = RingBuffer::<f32>::new(1 << 15);
     let rate = Arc::new(AtomicU32::new(44_100));
     let playing = Arc::new(AtomicBool::new(false));
+    let preview_seq = Arc::new(AtomicU64::new(0));
 
     {
         let (rate, playing, evt) = (rate.clone(), playing.clone(), evt_tx.clone());
@@ -130,7 +166,15 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
             .expect("spawn spectrum thread");
     }
     {
-        let (status, cmd_tx) = (status.clone(), tx.clone());
+        let (cmd_tx, seq, evt) = (tx.clone(), preview_seq.clone(), evt_tx.clone());
+        thread::Builder::new()
+            .name("preview-loader".into())
+            .spawn(move || preview_loader_thread(preview_rx, cmd_tx, seq, evt))
+            .expect("spawn preview loader");
+    }
+    {
+        let (status, cmd_tx, seq) = (status.clone(), tx.clone(), preview_seq.clone());
+        let rate_actor = rate.clone();
         thread::Builder::new()
             .name("audio-actor".into())
             .spawn(move || {
@@ -140,18 +184,26 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
                         let _ = evt_tx.send(EngineEvent::Error(format!("SMTC unavailable: {e}")));
                     })
                     .ok();
-                let engine = Engine::new(evt_tx, status, smtc, prod, rate, playing);
+                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq);
                 engine.run(rx);
             })
             .expect("spawn audio actor");
     }
-    EngineHandle { tx, status }
+    EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate }
 }
 
 struct Current {
     track: PlayableTrack,
     dec: TrackDecoder,
     listened_frames: u64,
+}
+
+struct PreviewVoice {
+    samples: Arc<Vec<f32>>,
+    pos_frames: f64,
+    step: f64,
+    env: f32,
+    releasing: bool,
 }
 
 struct Engine {
@@ -183,6 +235,10 @@ struct Engine {
     spec_rate: Arc<AtomicU32>,
     spec_playing: Arc<AtomicBool>,
     last_pos_emit: Instant,
+    preview_seq: Arc<AtomicU64>,
+    preview: Option<PreviewVoice>,
+    fading_preview: Option<PreviewVoice>,
+    duck_gain: f32,
 }
 
 fn out_channels(src: usize) -> usize {
@@ -208,6 +264,7 @@ impl Engine {
         spec_tx: Producer<f32>,
         spec_rate: Arc<AtomicU32>,
         spec_playing: Arc<AtomicBool>,
+        preview_seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
             evt,
@@ -237,13 +294,19 @@ impl Engine {
             spec_rate,
             spec_playing,
             last_pos_emit: Instant::now(),
+            preview_seq,
+            preview: None,
+            fading_preview: None,
+            duck_gain: 1.0,
         }
     }
 
     fn run(mut self, rx: Receiver<EngineCmd>) {
         self.publish_status();
         loop {
-            let active = self.playing && self.out.as_ref().is_some_and(|o| o.is_started());
+            let active = (self.playing
+                || ((self.preview.is_some() || self.fading_preview.is_some()) && !self.dac_locked))
+                && self.out.as_ref().is_some_and(|o| o.is_started());
             let first = if active {
                 rx.try_recv().ok()
             } else {
@@ -263,7 +326,10 @@ impl Engine {
                     return;
                 }
             }
-            if self.playing && self.out.is_some() {
+            if (self.playing
+                || ((self.preview.is_some() || self.fading_preview.is_some()) && !self.dac_locked))
+                && self.out.is_some()
+            {
                 if let Err(e) = self.render_step() {
                     self.fail(e);
                 }
@@ -316,9 +382,26 @@ impl Engine {
             }
             EngineCmd::SetDacLock(locked) => {
                 self.dac_locked = locked;
+                if locked {
+                    self.preview = None;
+                    self.fading_preview = None;
+                    self.duck_gain = 1.0;
+                }
                 self.reconfigure_output(true)
             }
+            EngineCmd::SetPreviewClip { req_id, samples, sample_rate } => {
+                self.set_preview_clip(req_id, samples, sample_rate)
+            }
+            EngineCmd::StopPreview => {
+                if let Some(p) = &mut self.preview {
+                    p.releasing = true;
+                }
+                Ok(())
+            }
             EngineCmd::Shutdown => {
+                self.preview = None;
+                self.fading_preview = None;
+                self.duck_gain = 1.0;
                 self.finish_current(false);
                 self.out = None;
                 return false;
@@ -336,8 +419,8 @@ impl Engine {
             self.playing = false;
             return Ok(());
         }
-        if playing && self.out.is_none() {
-            self.reconfigure_output(true)?;
+        if playing {
+            self.reconfigure_output(false)?;
         }
         self.playing = playing;
         if let Some(o) = self.out.as_mut() {
@@ -625,7 +708,22 @@ impl Engine {
             }
         };
         if produced < n {
-            self.bytes.resize(self.bytes.len() + (n - produced) * bpf, 0);
+            if matches!(kind, OutKind::SharedFloat)
+                && (self.preview.is_some() || self.fading_preview.is_some())
+                && !self.dac_locked
+            {
+                let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(48_000.0).max(8000.0);
+                let vol = self.volume.powi(3);
+                for _ in produced..n {
+                    let prev = self.next_preview_frame(out_sr);
+                    for c in 0..ch {
+                        let s = (prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                        self.bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            } else {
+                self.bytes.resize(self.bytes.len() + (n - produced) * bpf, 0);
+            }
         }
         self.out.as_mut().expect("output").write(&self.bytes, n)?;
 
@@ -676,9 +774,99 @@ impl Engine {
         vol * rg
     }
 
+    fn set_preview_clip(&mut self, req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32) -> Result<(), String> {
+        if self.dac_locked
+            || req_id != self.preview_seq.load(Ordering::Relaxed)
+            || matches!(self.out.as_ref().map(|o| o.kind), Some(OutKind::Exclusive { .. }))
+        {
+            return Ok(());
+        }
+        if self.out.is_none() {
+            self.ensure_endpoint()?;
+            let ep = self.endpoint.as_ref().expect("endpoint");
+            let mut out = AudioOutput::open_shared(ep, sample_rate, 2)?;
+            out.start()?;
+            self.spec_rate.store(sample_rate, Ordering::Relaxed);
+            self.out = Some(out);
+        } else if !self.playing {
+            if let Some(o) = self.out.as_mut() {
+                o.start()?;
+            }
+        }
+        let out_sr = self.out.as_ref().map(|o| o.sample_rate).unwrap_or(sample_rate).max(1);
+        let step = sample_rate as f64 / out_sr as f64;
+        if let Some(mut old) = self.preview.take() {
+            old.releasing = true;
+            self.fading_preview = Some(old);
+        }
+        self.preview = Some(PreviewVoice {
+            samples,
+            pos_frames: 0.0,
+            step,
+            env: 0.0,
+            releasing: false,
+        });
+        Ok(())
+    }
+
+    fn step_voice(voice: &mut Option<PreviewVoice>, out_sr: f32) -> [f32; 2] {
+        let Some(p) = voice.as_mut() else { return [0.0, 0.0] };
+        let total_frames = p.samples.len() / 2;
+        if total_frames == 0 || p.pos_frames >= total_frames as f64 {
+            *voice = None;
+            return [0.0, 0.0];
+        }
+        let target_env = if p.releasing { 0.0 } else { 1.0 };
+        let tau = if p.releasing { 0.045 } else { 0.030 };
+        let alpha = 1.0 - (-1.0 / (tau * out_sr.max(8000.0))).exp();
+        p.env += (target_env - p.env) * alpha;
+        if p.releasing && p.env < 0.0005 {
+            *voice = None;
+            return [0.0, 0.0];
+        }
+        let idx = p.pos_frames.floor() as usize;
+        let frac = (p.pos_frames - idx as f64) as f32;
+        let idx1 = (idx + 1).min(total_frames - 1);
+        let l = p.samples[idx * 2] * (1.0 - frac) + p.samples[idx1 * 2] * frac;
+        let r = p.samples[idx * 2 + 1] * (1.0 - frac) + p.samples[idx1 * 2 + 1] * frac;
+        let out = [l * p.env, r * p.env];
+        p.pos_frames += p.step;
+        if p.pos_frames >= total_frames as f64 {
+            *voice = None;
+        }
+        out
+    }
+
+    fn next_preview_frame(&mut self, out_sr: f32) -> [f32; 2] {
+        let a = Self::step_voice(&mut self.preview, out_sr);
+        let b = Self::step_voice(&mut self.fading_preview, out_sr);
+        [a[0] + b[0], a[1] + b[1]]
+    }
+
     fn render_shared(&mut self, n: usize, ch: usize) -> Result<usize, String> {
+        let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(48_000.0).max(8000.0);
+        let vol = self.volume.powi(3);
+
+        if !self.playing {
+            let mut produced = 0;
+            while produced < n && (self.preview.is_some() || self.fading_preview.is_some()) {
+                let prev = self.next_preview_frame(out_sr);
+                for c in 0..ch {
+                    let s = (prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                    self.bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                produced += 1;
+            }
+            if self.preview.is_none() && self.fading_preview.is_none() {
+                if let Some(o) = self.out.as_mut() {
+                    let _ = o.pause();
+                }
+            }
+            return Ok(produced);
+        }
+
         let ratio = 1.0 + self.pitch as f64 / 100.0;
-        let scale = self.gain() / 2_147_483_648.0;
+        let base_scale = self.gain() / 2_147_483_648.0;
         let mut produced = 0;
 
         if self.pitch == 0.0 {
@@ -688,11 +876,19 @@ impl Engine {
                 }
                 let take = self.src_avail().min(n - produced);
                 let s = self.src_off * ch;
-                for fr in self.src[s..s + take * ch].chunks_exact(ch) {
-                    for v in fr {
-                        self.bytes.extend_from_slice(&(*v as f32 * scale).to_le_bytes());
+                for i in 0..take {
+                    let target_duck = if self.preview.as_ref().is_some_and(|p| !p.releasing) { 0.20 } else { 1.0 };
+                    let tau = if target_duck < self.duck_gain { 0.060 } else { 0.120 };
+                    let alpha = 1.0 - (-1.0 / (tau * out_sr)).exp();
+                    self.duck_gain += (target_duck - self.duck_gain) * alpha;
+                    let prev = self.next_preview_frame(out_sr);
+                    let scale = base_scale * self.duck_gain;
+                    let base = s + i * ch;
+                    for c in 0..ch {
+                        let mixed = (self.src[base + c] as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                        self.bytes.extend_from_slice(&mixed.to_le_bytes());
                     }
-                    let _ = self.spec_tx.push((fr[0] as f32 + fr[ch.min(2) - 1] as f32) * 0.5 * scale);
+                    let _ = self.spec_tx.push((self.src[base] as f32 + self.src[base + ch.min(2) - 1] as f32) * 0.5 * scale);
                 }
                 self.src_off += take;
                 produced += take;
@@ -710,6 +906,13 @@ impl Engine {
                     break;
                 }
             }
+            let target_duck = if self.preview.as_ref().is_some_and(|p| !p.releasing) { 0.20 } else { 1.0 };
+            let tau = if target_duck < self.duck_gain { 0.060 } else { 0.120 };
+            let alpha = 1.0 - (-1.0 / (tau * out_sr)).exp();
+            self.duck_gain += (target_duck - self.duck_gain) * alpha;
+            let prev = self.next_preview_frame(out_sr);
+            let scale = base_scale * self.duck_gain;
+
             let avail = self.src_avail();
             let base = self.src_off;
             let t = self.rfrac as f32;
@@ -720,7 +923,7 @@ impl Engine {
                 let p0 = if base > 0 { at(base - 1) } else { p1 };
                 let p2 = at(base + 1);
                 let p3 = if avail >= 3 { at(base + 2) } else { p2 };
-                let y = self.hpf[c].run(catmull(p0, p1, p2, p3, t) * scale);
+                let y = (self.hpf[c].run(catmull(p0, p1, p2, p3, t) * scale) + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
                 self.bytes.extend_from_slice(&y.to_le_bytes());
                 if c < 2 {
                     mono += y * 0.5;
@@ -837,6 +1040,132 @@ fn spectrum_thread(mut cons: Consumer<f32>, rate: Arc<AtomicU32>, playing: Arc<A
         }
         if tx.send(EngineEvent::Spectrum(bands.to_vec())).is_err() {
             break;
+        }
+    }
+}
+
+// -------------------------------------------------------------------- preview loader
+
+fn preview_loader_thread(
+    rx: Receiver<PreviewReq>,
+    cmd_tx: Sender<EngineCmd>,
+    seq: Arc<AtomicU64>,
+    evt: Sender<EngineEvent>,
+) {
+    while let Ok(mut req) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            req = newer;
+        }
+        if req.req_id != seq.load(Ordering::Relaxed) {
+            continue;
+        }
+        let mut dec = match TrackDecoder::open(
+            &req.track.path,
+            req.track.cue_start,
+            req.track.cue_end,
+            req.track.catalog_bit_depth,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = evt.send(EngineEvent::Error(format!("preview decode: {e}")));
+                continue;
+            }
+        };
+        let src_sr = dec.sample_rate.max(8000);
+        let total = dec.total_frames().unwrap_or(src_sr as u64 * 120);
+        let seek_frame = (total as f64 * req.start_ratio as f64) as u64;
+        if dec.seek_frame(seek_frame).is_err() {
+            continue;
+        }
+        let max_frames = src_sr as usize * 10;
+        let ch = dec.channels.max(1);
+        let mut raw = Vec::<i32>::with_capacity(max_frames.min(src_sr as usize * 10) * ch);
+        let mut tmp = Vec::<i32>::with_capacity(8192 * ch);
+        let mut read_frames = 0usize;
+        while read_frames < max_frames {
+            if req.req_id != seq.load(Ordering::Relaxed) {
+                break;
+            }
+            tmp.clear();
+            let want = (max_frames - read_frames).min(8192);
+            match dec.read(&mut tmp, want) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp);
+                    read_frames += n;
+                }
+            }
+        }
+        if req.req_id != seq.load(Ordering::Relaxed) || read_frames == 0 {
+            continue;
+        }
+
+        let rg = match req.track.rg_gain_db {
+            Some(db) => {
+                let mut lin = 10f64.powf(db / 20.0);
+                if let Some(peak) = req.track.rg_peak.filter(|p| *p > 0.0) {
+                    lin = lin.min(1.0 / peak);
+                }
+                (lin as f32).min(0.9)
+            }
+            None => 0.9,
+        };
+        let scale = rg / 2_147_483_648.0;
+        let mut stereo = Vec::<f32>::with_capacity(read_frames * 2);
+        for fr in raw.chunks_exact(ch) {
+            let l = fr[0] as f32 * scale;
+            let r = if ch >= 2 { fr[1] as f32 * scale } else { l };
+            stereo.push(l);
+            stereo.push(r);
+        }
+
+        let target_sr = req.target_sr.max(8000);
+        let mut out_samples = if src_sr == target_sr {
+            stereo
+        } else {
+            let ratio = src_sr as f64 / target_sr as f64;
+            let out_frames = ((read_frames as f64) / ratio) as usize;
+            let mut resampled = Vec::with_capacity(out_frames * 2);
+            for i in 0..out_frames {
+                let pos = i as f64 * ratio;
+                let idx = (pos.floor() as usize).min(read_frames - 1);
+                let t = (pos - idx as f64) as f32;
+                let i0 = idx.saturating_sub(1);
+                let i2 = (idx + 1).min(read_frames - 1);
+                let i3 = (idx + 2).min(read_frames - 1);
+                resampled.push(catmull(stereo[i0 * 2], stereo[idx * 2], stereo[i2 * 2], stereo[i3 * 2], t));
+                resampled.push(catmull(
+                    stereo[i0 * 2 + 1],
+                    stereo[idx * 2 + 1],
+                    stereo[i2 * 2 + 1],
+                    stereo[i3 * 2 + 1],
+                    t,
+                ));
+            }
+            resampled
+        };
+
+        let out_frames = out_samples.len() / 2;
+        let fade_in = ((target_sr as f32 * 0.05) as usize).min(out_frames / 2);
+        let fade_out = ((target_sr as f32 * 0.18) as usize).min(out_frames / 2);
+        for i in 0..fade_in {
+            let g = i as f32 / fade_in.max(1) as f32;
+            out_samples[i * 2] *= g;
+            out_samples[i * 2 + 1] *= g;
+        }
+        for i in 0..fade_out {
+            let g = i as f32 / fade_out.max(1) as f32;
+            let idx = out_frames - 1 - i;
+            out_samples[idx * 2] *= g;
+            out_samples[idx * 2 + 1] *= g;
+        }
+
+        if req.req_id == seq.load(Ordering::Relaxed) && !out_samples.is_empty() {
+            let _ = cmd_tx.send(EngineCmd::SetPreviewClip {
+                req_id: req.req_id,
+                samples: Arc::new(out_samples),
+                sample_rate: target_sr,
+            });
         }
     }
 }

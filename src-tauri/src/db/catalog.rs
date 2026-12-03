@@ -44,10 +44,20 @@ pub struct Track {
     pub atlas_id: Option<i64>,
     pub atlas_uv: Option<[f64; 4]>,
     pub taste_prior: Option<f64>,
+    pub release_id: Option<String>,
+    pub nearest_neg_pole_sim: Option<f64>,
     /// Merged from telemetry by the command layer.
     pub play_count: i64,
     /// Merged from telemetry (`track_ratings.stars`).
     pub rating: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UmapPoint {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
 }
 
 /// Lower-cased table -> original-cased column names.
@@ -131,7 +141,9 @@ SELECT
   m.script_variants_json,
   r.cover_atlas_id,
   t.taste_prior_score,
-  r.cover_atlas_uv
+  r.cover_atlas_uv,
+  t.release_id,
+  t.nearest_neg_pole_sim
 FROM tracks t
 LEFT JOIN releases r ON r.release_id = t.release_id
 LEFT JOIN monikers m ON m.moniker_id = r.moniker_id
@@ -234,21 +246,98 @@ impl Catalog {
         }
     }
 
-    pub fn load_cover_atlas(&self, atlas_id: i64) -> Result<Vec<u8>, String> {
-        let name = format!("atlas_{atlas_id}.webp");
-        for dir in ["covers", "atlases", "cover_atlases", "atlas", ""] {
-            let p = if dir.is_empty() {
-                format!(r"{INDEX_ROOT}\{name}")
-            } else {
-                format!(r"{INDEX_ROOT}\{dir}\{name}")
-            };
-            if let Ok(mut f) = paths::open_read(&p) {
-                let mut buf = Vec::new();
-                std::io::Read::read_to_end(&mut f, &mut buf).map_err(|e| e.to_string())?;
-                return Ok(buf);
+    pub fn load_cover_atlas(&self, atlas_id: i64, mip: Option<u8>) -> Result<Vec<u8>, String> {
+        let candidates: Vec<String> = match mip {
+            Some(2) => vec![
+                format!("mip2_atlas_{atlas_id}.webp"),
+                format!("mip1_atlas_{atlas_id}.webp"),
+                format!("atlas_{atlas_id}.webp"),
+            ],
+            Some(1) => vec![
+                format!("mip1_atlas_{atlas_id}.webp"),
+                format!("atlas_{atlas_id}.webp"),
+            ],
+            _ => vec![format!("atlas_{atlas_id}.webp")],
+        };
+        for name in &candidates {
+            for dir in ["covers", "atlases", "cover_atlases", "atlas", ""] {
+                let p = if dir.is_empty() {
+                    format!(r"{INDEX_ROOT}\{name}")
+                } else {
+                    format!(r"{INDEX_ROOT}\{dir}\{name}")
+                };
+                if let Ok(mut f) = paths::open_read(&p) {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut buf).map_err(|e| e.to_string())?;
+                    return Ok(buf);
+                }
             }
         }
-        Err(format!("{name} not found under {INDEX_ROOT}"))
+        Err(format!("atlas_{atlas_id}.webp not found under {INDEX_ROOT}"))
+    }
+
+    /// Reads `D:\Music_Index\umap_3d.parquet` and filters out any purged ghost `track_id`s
+    /// not present in live `catalog.sqlite`.
+    pub fn load_umap_points(&self) -> Result<Vec<UmapPoint>, String> {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::Field;
+        use std::collections::HashSet;
+
+        let mut live_ids = HashSet::new();
+        {
+            let mut st = self.conn.prepare("SELECT track_id FROM tracks").map_err(|e| e.to_string())?;
+            let mut rows = st.query([]).map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                if let Some(id) = v_str(r.get_ref(0).map_err(|e| e.to_string())?) {
+                    live_ids.insert(id);
+                }
+            }
+        }
+
+        let path = format!(r"{INDEX_ROOT}\umap_3d.parquet");
+        let file = paths::open_read(&path)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| format!("parquet {path}: {e}"))?;
+        let iter = reader.get_row_iter(None).map_err(|e| format!("parquet iter: {e}"))?;
+
+        let mut out = Vec::with_capacity(live_ids.len());
+        for row_res in iter {
+            let row = row_res.map_err(|e| format!("parquet row: {e}"))?;
+            let mut id: Option<String> = None;
+            let mut x: Option<f32> = None;
+            let mut y: Option<f32> = None;
+            let mut z: Option<f32> = None;
+            for (name, field) in row.get_column_iter() {
+                match name.as_str() {
+                    "track_id" => {
+                        id = match field {
+                            Field::Str(s) => Some(s.clone()),
+                            Field::Bytes(b) => Some(String::from_utf8_lossy(b.data()).into_owned()),
+                            _ => None,
+                        };
+                    }
+                    "x" | "y" | "z" => {
+                        let val = match field {
+                            Field::Float(v) => Some(*v),
+                            Field::Double(v) => Some(*v as f32),
+                            _ => None,
+                        };
+                        match name.as_str() {
+                            "x" => x = val,
+                            "y" => y = val,
+                            "z" => z = val,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(id), Some(x), Some(y), Some(z)) = (id, x, y, z) {
+                if live_ids.contains(&id) && x.is_finite() && y.is_finite() && z.is_finite() {
+                    out.push(UmapPoint { id, x, y, z });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Lower-cased display path -> `track_id` (for foobar2000 playlist resolution).
@@ -341,6 +430,8 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         atlas_id: n(26)?,
         taste_prior: f(27)?,
         atlas_uv: uv,
+        release_id: s(29)?,
+        nearest_neg_pole_sim: f(30)?,
         play_count: 0,
         rating: None,
     })

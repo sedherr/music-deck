@@ -144,11 +144,16 @@ impl CoreClient {
         Ok(parse_hits(&v))
     }
 
-    pub async fn geodesic(&self, from: &str, to: &str, hops: usize) -> Result<Vec<String>, String> {
+    pub async fn geodesic(&self, from: &str, to: &str, hops: usize, avoid_negative_poles: bool) -> Result<Vec<String>, String> {
         let v = self
             .post(
                 "/geodesic",
-                json!({ "source_track_id": from, "target_track_id": to, "hops": hops, "avoid_negative_poles": true }),
+                json!({
+                    "source_track_id": from,
+                    "target_track_id": to,
+                    "hops": hops,
+                    "avoid_negative_poles": avoid_negative_poles
+                }),
             )
             .await?;
         Ok(parse_path(&v))

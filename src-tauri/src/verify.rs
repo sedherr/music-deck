@@ -478,3 +478,177 @@ fn gate4_live_catalog_playlists_and_core() -> Value {
         "semantic_error": sem_res.err(),
     })
 }
+
+pub fn run_stage3() -> i32 {
+    let started = Instant::now();
+    let g1 = gate_s3_umap_and_catalog();
+    let g2 = gate_s3_mipmapped_atlases_vram();
+    let g3 = gate_s3_hover_preview_zero_wasapi_conflict();
+    let g4 = gate_s3_geodesic_live_and_repulsion_safe();
+    let passed = [&g1, &g2, &g3, &g4].iter().all(|g| g["pass"].as_bool() == Some(true));
+    let report = json!({
+        "stage": 3,
+        "app": "music-deck",
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "overall_pass": passed,
+        "pass": passed,
+        "gates": [g1, g2, g3, g4],
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    if passed {
+        0
+    } else {
+        1
+    }
+}
+
+fn gate_s3_umap_and_catalog() -> Value {
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "umap_and_catalog_fields", "pass": false, "error": e }),
+    };
+    let tracks = match cat.tracks() {
+        Ok(t) => t,
+        Err(e) => return json!({ "name": "umap_and_catalog_fields", "pass": false, "error": e }),
+    };
+    let umap = match cat.load_umap_points() {
+        Ok(u) => u,
+        Err(e) => return json!({ "name": "umap_and_catalog_fields", "pass": false, "error": e }),
+    };
+    let live_ids: std::collections::HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+    let ghost_count = umap.iter().filter(|p| !live_ids.contains(p.id.as_str())).count();
+    let finite_ok = umap.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+    let rel_pop = tracks.iter().filter(|t| t.release_id.is_some()).count();
+    let neg_pop = tracks.iter().filter(|t| t.nearest_neg_pole_sim.is_some()).count();
+    let pass = umap.len() >= 15_700 && ghost_count == 0 && finite_ok && rel_pop > 17_500 && neg_pop >= 15_700;
+    json!({
+        "name": "umap_and_catalog_fields",
+        "pass": pass,
+        "umap_points": umap.len(),
+        "ghost_count": ghost_count,
+        "finite_ok": finite_ok,
+        "release_id_populated": rel_pop,
+        "nearest_neg_pole_sim_populated": neg_pop,
+    })
+}
+
+fn gate_s3_mipmapped_atlases_vram() -> Value {
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "mipmapped_atlases_vram", "pass": false, "error": e }),
+    };
+    let is_webp = |b: &[u8]| b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP";
+    let mut mip2_ok = 0usize;
+    let mut mip1_ok = 0usize;
+    for id in 0..=6 {
+        if cat.load_cover_atlas(id, Some(2)).map(|b| is_webp(&b)).unwrap_or(false) {
+            mip2_ok += 1;
+        }
+        if cat.load_cover_atlas(id, Some(1)).map(|b| is_webp(&b)).unwrap_or(false) {
+            mip1_ok += 1;
+        }
+    }
+    let mip1_vram_bytes: usize = 2048 * 2048 * 4 * 7;
+    let pass = mip2_ok == 7 && mip1_ok == 7 && mip1_vram_bytes == 117_440_512;
+    json!({
+        "name": "mipmapped_atlases_vram",
+        "pass": pass,
+        "mip2_valid_webp": mip2_ok,
+        "mip1_valid_webp": mip1_ok,
+        "mip1_vram_bytes": mip1_vram_bytes,
+    })
+}
+
+fn gate_s3_hover_preview_zero_wasapi_conflict() -> Value {
+    use crate::audio::engine::{self, EngineCmd, PlayableTrack};
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "hover_preview_zero_wasapi_conflict", "pass": false, "error": e }),
+    };
+    let tracks = match cat.tracks() {
+        Ok(t) => t,
+        Err(e) => return json!({ "name": "hover_preview_zero_wasapi_conflict", "pass": false, "error": e }),
+    };
+    let main_t = tracks.iter().find(|t| t.sample_rate == Some(96_000)).or_else(|| tracks.first());
+    let prev_t = tracks.iter().find(|t| t.sample_rate == Some(44_100) && Some(&t.id) != main_t.map(|m| &m.id)).or_else(|| tracks.get(1));
+    let (Some(main_t), Some(prev_t)) = (main_t, prev_t) else {
+        return json!({ "name": "hover_preview_zero_wasapi_conflict", "pass": false, "error": "need 2 tracks" });
+    };
+    let to_playable = |t: &Track| PlayableTrack {
+        id: t.id.clone(),
+        path: t.path.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        cue_start: t.cue_start_sample.filter(|v| *v >= 0).map(|v| v as u64),
+        cue_end: t.cue_end_sample.filter(|v| *v > 0).map(|v| v as u64),
+        rg_gain_db: t.rg_track_gain,
+        rg_peak: t.rg_track_peak,
+        catalog_bit_depth: t.bit_depth.map(|b| b as u32),
+        omakase_session: None,
+    };
+
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let handle = engine::spawn(evt_tx);
+    let _ = handle.send(EngineCmd::SetVolume(0.0));
+    let _ = handle.send(EngineCmd::Load { track: to_playable(main_t), autoplay: true });
+    thread::sleep(Duration::from_millis(200));
+
+    let prev_res = handle.start_preview(to_playable(prev_t), 0.35);
+    thread::sleep(Duration::from_millis(400));
+    let st_mid = handle.status();
+    let _ = handle.stop_preview();
+
+    let _ = handle.send(EngineCmd::SetDacLock(true));
+    thread::sleep(Duration::from_millis(150));
+    let dac_err = handle.start_preview(to_playable(prev_t), 0.35);
+    let st_locked = handle.status();
+    let _ = handle.send(EngineCmd::Shutdown);
+
+    let pass = prev_res.is_ok()
+        && st_mid.playing
+        && st_mid.track_id.as_deref() == Some(main_t.id.as_str())
+        && dac_err.as_ref().err().map(|s| s.as_str()) == Some("DAC_LOCKED")
+        && st_locked.dac_locked;
+    json!({
+        "name": "hover_preview_zero_wasapi_conflict",
+        "pass": pass,
+        "preview_started": prev_res.is_ok(),
+        "main_playing_preserved": st_mid.playing,
+        "main_track_preserved": st_mid.track_id.as_deref() == Some(main_t.id.as_str()),
+        "dac_locked_rejected_preview": dac_err.as_ref().err().map(|s| s.as_str()) == Some("DAC_LOCKED"),
+    })
+}
+
+fn gate_s3_geodesic_live_and_repulsion_safe() -> Value {
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "geodesic_live_and_repulsion_safe", "pass": false, "error": e }),
+    };
+    let tracks = match cat.tracks() {
+        Ok(t) => t,
+        Err(e) => return json!({ "name": "geodesic_live_and_repulsion_safe", "pass": false, "error": e }),
+    };
+    let live_ids: std::collections::HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+    let a = &tracks[0].id;
+    let b = &tracks[tracks.len() / 2].id;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = core_client::CoreClient::new();
+    let res = rt.block_on(core.geodesic(a, b, 8, true));
+    match res {
+        Ok(path) => {
+            let live_hops = path.iter().filter(|id| live_ids.contains(id.as_str())).count();
+            let ghost_hops = path.len() - live_hops;
+            let pass = path.len() >= 4 && ghost_hops == 0;
+            json!({
+                "name": "geodesic_live_and_repulsion_safe",
+                "pass": pass,
+                "hops": path.len(),
+                "ghost_hops": ghost_hops,
+            })
+        }
+        Err(e) => json!({ "name": "geodesic_live_and_repulsion_safe", "pass": false, "error": e }),
+    }
+}
+

@@ -42,8 +42,17 @@ export interface Track {
   atlas_id: number | null;
   atlas_uv: [number, number, number, number] | null;
   taste_prior: number | null;
+  release_id: string | null;
+  nearest_neg_pole_sim: number | null;
   play_count: number;
   rating: Stars | null;
+}
+
+export interface UmapPoint {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
 }
 
 export type OutputMode = "Shared" | "Bit-Perfect" | "DSP Pitch";
@@ -159,7 +168,9 @@ export const api = {
   listTracks: () => backend.call<Track[]>("list_tracks"),
   listScenes: () => backend.call<Record<string, unknown>[]>("list_scenes"),
   listPlaylists: () => backend.call<Playlist[]>("list_playlists"),
-  loadCoverAtlas: (atlasId: number) => backend.call<ArrayBuffer>("load_cover_atlas", { atlasId }),
+  loadCoverAtlas: (atlasId: number, mip?: 0 | 1 | 2) =>
+    backend.call<ArrayBuffer>("load_cover_atlas", { atlasId, mip: mip ?? null }),
+  loadUmapPoints: () => backend.call<UmapPoint[]>("load_umap_points"),
   loadWaveformPeaks: (trackId: string) => backend.call<ArrayBuffer>("load_waveform_peaks", { trackId }),
   diagnostics: () => backend.call<Diagnostics>("get_diagnostics"),
 
@@ -171,6 +182,9 @@ export const api = {
   setVolume: (volume: number) => backend.call<void>("set_volume", { volume }),
   setPitch: (pitch: number) => backend.call<void>("set_pitch", { pitch }),
   setDacLock: (locked: boolean) => backend.call<void>("set_dac_lock", { locked }),
+  previewTrack: (trackId: string, startRatio = 0.35) =>
+    backend.call<void>("preview_track", { trackId, startRatio }),
+  stopPreview: () => backend.call<void>("stop_preview"),
   engineStatus: () => backend.call<EngineStatus>("engine_status"),
 
   rateTrack: (trackId: string, stars: Stars | null) => backend.call<void>("rate_track", { trackId, stars }),
@@ -181,7 +195,8 @@ export const api = {
     backend.call<string>("stage_roulette", { trackId, kind, startMs, endMs }),
 
   semanticSearch: (query: string, k = 40) => backend.call<SearchHit[]>("semantic_search", { query, k }),
-  geodesic: (from: string, to: string, hops = 8) => backend.call<string[]>("geodesic", { from, to, hops }),
+  geodesic: (from: string, to: string, hops = 8, avoidNegativePoles = true) =>
+    backend.call<string[]>("geodesic", { from, to, hops, avoidNegativePoles }),
   coreSync: () => backend.call<unknown>("core_sync"),
   coreStatus: () => backend.call<CoreStatus>("core_status"),
 };
@@ -259,6 +274,8 @@ function createPreviewBackend(): Backend {
         atlas_id: atlas,
         atlas_uv: [(cell % 8) / 8, Math.floor(cell / 8) / 8, (cell % 8 + 1) / 8, (Math.floor(cell / 8) + 1) / 8],
         taste_prior: Math.min(1, prior + (rand() - 0.5) * 0.1),
+        release_id: `rel_${album.toLowerCase().replace(/\s+/g, "_")}`,
+        nearest_neg_pole_sim: rand() * 0.9,
         play_count: unheard ? 0 : Math.floor(rand() * 40),
         rating: rand() < 0.03 ? 5 : rand() < 0.01 ? 0.5 : null,
       });
@@ -381,6 +398,20 @@ function createPreviewBackend(): Backend {
       if (!atlasCache.has(atlasId)) atlasCache.set(atlasId, makeAtlas(atlasId));
       return atlasCache.get(atlasId);
     },
+    load_umap_points: () => {
+      const centers = Array.from({ length: 12 }, (_, i) => {
+        const a = (i / 12) * Math.PI * 2;
+        const r = 3.2 + (i % 3) * 1.4;
+        return [6 + Math.cos(a) * r, (i % 4 - 1.5) * 2.1, 8 + Math.sin(a) * r];
+      });
+      return tracks.map((t, i) => {
+        const c = centers[(t.genre ? t.genre.charCodeAt(0) : i) % centers.length];
+        const jx = (rand() - 0.5) * 2.4;
+        const jy = (rand() - 0.5) * 2.0;
+        const jz = (rand() - 0.5) * 2.4;
+        return { id: t.id, x: c[0] + jx, y: c[1] + jy, z: c[2] + jz };
+      });
+    },
     load_waveform_peaks: () => new ArrayBuffer(0),
     get_diagnostics: (): Diagnostics => ({
       anomalies: [
@@ -430,6 +461,10 @@ function createPreviewBackend(): Backend {
       status.container = locked ? (t?.bit_depth === 16 ? "16/16" : "32/24") : "32f";
       publish();
     },
+    preview_track: () => {
+      if (status.dac_locked) throw new Error("DAC_LOCKED");
+    },
+    stop_preview: () => {},
     engine_status: () => ({ ...status, mode: mode() }),
     rate_track: ({ trackId, stars }) => {
       const t = byId.get(trackId);

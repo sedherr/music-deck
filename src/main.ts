@@ -123,7 +123,8 @@ app.innerHTML = `
 
 const library = new LibraryView();
 library.mount($("#view-library"));
-new GalaxyView().mount($("#view-galaxy"));
+const galaxy = new GalaxyView();
+galaxy.mount($("#view-galaxy"));
 new RadioView().mount($("#view-radio"));
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>(".tab")];
@@ -134,6 +135,7 @@ function selectTab(tab: HTMLButtonElement) {
     t.tabIndex = on ? 0 : -1;
     $(`#${t.getAttribute("aria-controls")}`).hidden = !on;
   }
+  galaxy.setActive(tab === tabs[1]);
 }
 tabs.forEach((t, i) => {
   t.addEventListener("click", () => selectTab(t));
@@ -266,6 +268,9 @@ function runSearch() {
     }, 220);
   }
   renderResults();
+  if (tabs[1].getAttribute("aria-selected") === "true") {
+    galaxy.setSearchMatches(resultItems().map((t) => t.id), q);
+  }
 }
 
 function activate(i: number, reveal: boolean) {
@@ -274,8 +279,12 @@ function activate(i: number, reveal: boolean) {
   if (!t) return;
   closeSearch();
   if (reveal) {
-    selectTab(tabs[0]);
-    library.revealTrack(t.id);
+    if (tabs[1].getAttribute("aria-selected") === "true") {
+      galaxy.focusTrack(t.id, true);
+    } else {
+      selectTab(tabs[0]);
+      library.revealTrack(t.id);
+    }
   } else void playFrom(items.map((x) => x.id), i);
 }
 

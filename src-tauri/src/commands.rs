@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::audio::engine::{EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
 use crate::core_client::{CoreClient, CoreStatus, SearchHit};
-use crate::db::catalog::{Catalog, Track};
+use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
 use crate::db::telemetry::{OmakasePick, Telemetry};
 use crate::paths::{CATALOG_DB, TELEMETRY_DB};
@@ -120,8 +120,13 @@ pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<Playlist>> {
 }
 
 #[tauri::command]
-pub fn load_cover_atlas(state: State<'_, AppState>, atlas_id: i64) -> R<Response> {
-    Ok(Response::new(state.with_catalog(|c| c.load_cover_atlas(atlas_id))?))
+pub fn load_cover_atlas(state: State<'_, AppState>, atlas_id: i64, mip: Option<u8>) -> R<Response> {
+    Ok(Response::new(state.with_catalog(|c| c.load_cover_atlas(atlas_id, mip))?))
+}
+
+#[tauri::command]
+pub fn load_umap_points(state: State<'_, AppState>) -> R<Vec<UmapPoint>> {
+    state.with_catalog(|c| c.load_umap_points())
 }
 
 #[tauri::command]
@@ -214,6 +219,17 @@ pub fn set_dac_lock(state: State<'_, AppState>, locked: bool) -> R<()> {
 }
 
 #[tauri::command]
+pub fn preview_track(state: State<'_, AppState>, track_id: String, start_ratio: Option<f32>) -> R<()> {
+    let t = lookup(&state, &track_id)?;
+    state.engine.start_preview(playable(&t, None), start_ratio.unwrap_or(0.35))
+}
+
+#[tauri::command]
+pub fn stop_preview(state: State<'_, AppState>) -> R<()> {
+    state.engine.stop_preview()
+}
+
+#[tauri::command]
 pub fn engine_status(state: State<'_, AppState>) -> EngineStatus {
     state.engine.status()
 }
@@ -288,9 +304,84 @@ pub async fn semantic_search(state: State<'_, AppState>, query: String, k: Optio
 }
 
 #[tauri::command]
-pub async fn geodesic(state: State<'_, AppState>, from: String, to: String, hops: Option<usize>) -> R<Vec<String>> {
+pub async fn geodesic(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    hops: Option<usize>,
+    avoid_negative_poles: Option<bool>,
+) -> R<Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+
+    let avoid = avoid_negative_poles.unwrap_or(true);
+    let (by_id, indexed_ids, ratings) = {
+        let tracks = state.with_catalog(|c| c.tracks())?;
+        let umap_pts = state.with_catalog(|c| c.load_umap_points()).unwrap_or_default();
+        let ratings = state.with_telemetry(|t| t.ratings()).unwrap_or_default();
+        let by_id: HashMap<String, Track> = tracks.into_iter().map(|t| (t.id.clone(), t)).collect();
+        let indexed_ids: HashSet<String> = umap_pts.into_iter().map(|p| p.id).collect();
+        (by_id, indexed_ids, ratings)
+    };
+
+    let snap_indexed = |id: &str| -> String {
+        if indexed_ids.contains(id) {
+            return id.to_string();
+        }
+        let Some(src) = by_id.get(id) else {
+            return id.to_string();
+        };
+        if let Some(rid) = &src.release_id {
+            if let Some(t) = by_id.values().find(|t| indexed_ids.contains(&t.id) && t.release_id.as_ref() == Some(rid)) {
+                return t.id.clone();
+            }
+        }
+        if let Some(m) = &src.moniker {
+            if let Some(t) = by_id.values().find(|t| indexed_ids.contains(&t.id) && t.moniker.as_ref() == Some(m)) {
+                return t.id.clone();
+            }
+        }
+        if let Some(l) = &src.label {
+            if let Some(t) = by_id.values().find(|t| indexed_ids.contains(&t.id) && t.label.as_ref() == Some(l)) {
+                return t.id.clone();
+            }
+        }
+        if let Some(g) = &src.genre {
+            if let Some(t) = by_id.values().find(|t| indexed_ids.contains(&t.id) && t.genre.as_ref() == Some(g)) {
+                return t.id.clone();
+            }
+        }
+        id.to_string()
+    };
+
+    let q_from = snap_indexed(&from);
+    let q_to = snap_indexed(&to);
     let core = state.core.clone();
-    core.geodesic(&from, &to, hops.unwrap_or(8)).await
+    let raw_path = core.geodesic(&q_from, &q_to, hops.unwrap_or(8), avoid).await?;
+
+    let mut out = Vec::with_capacity(raw_path.len() + 2);
+    let mut seen = HashSet::new();
+    let push_unique = |id: String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    };
+
+    if by_id.contains_key(&from) {
+        push_unique(from.clone(), &mut out, &mut seen);
+    }
+    for id in raw_path {
+        if !by_id.contains_key(&id) || id == from || id == to {
+            continue;
+        }
+        if avoid && ratings.get(&id).copied().is_some_and(|r| r <= 1.0) {
+            continue;
+        }
+        push_unique(id, &mut out, &mut seen);
+    }
+    if by_id.contains_key(&to) {
+        push_unique(to, &mut out, &mut seen);
+    }
+    Ok(out)
 }
 
 #[tauri::command]

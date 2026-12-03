@@ -27,6 +27,11 @@ fn main() {
         let code = verify::run();
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--verify-stage3") {
+        attach_parent_console();
+        let code = verify::run_stage3();
+        std::process::exit(code);
+    }
 
     let (evt_tx, evt_rx) = mpsc::channel();
     let engine = audio::engine::spawn(evt_tx);
@@ -52,6 +57,7 @@ fn main() {
             commands::list_scenes,
             commands::list_playlists,
             commands::load_cover_atlas,
+            commands::load_umap_points,
             commands::load_waveform_peaks,
             commands::get_diagnostics,
             commands::play_track,
@@ -61,6 +67,8 @@ fn main() {
             commands::set_volume,
             commands::set_pitch,
             commands::set_dac_lock,
+            commands::preview_track,
+            commands::stop_preview,
             commands::engine_status,
             commands::rate_track,
             commands::surprise_me,

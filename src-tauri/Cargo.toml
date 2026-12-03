@@ -29,6 +29,7 @@ futures-util = "0.3"
 blake3 = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
+parquet = { version = "53", default-features = false, features = ["snap"] }
 # `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
 # console when the release binary is built with the GUI subsystem.
 windows = { version = "0.58", features = ["Media", "Media_Playback", "Foundation", "Win32_Foundation", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

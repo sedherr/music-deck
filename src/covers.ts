@@ -3,18 +3,23 @@
 
 import { api, type Track } from "./api";
 
-const bitmaps = new Map<number, Promise<ImageBitmap | null>>();
+const bitmaps = new Map<string, Promise<ImageBitmap | null>>();
 
-export function atlasBitmap(atlasId: number): Promise<ImageBitmap | null> {
-  let p = bitmaps.get(atlasId);
+export function atlasBitmapMip(atlasId: number, mip: 0 | 1 | 2 = 0): Promise<ImageBitmap | null> {
+  const key = `${atlasId}:${mip}`;
+  let p = bitmaps.get(key);
   if (!p) {
     p = api
-      .loadCoverAtlas(atlasId)
+      .loadCoverAtlas(atlasId, mip)
       .then((buf) => createImageBitmap(new Blob([buf], { type: "image/webp" })))
       .catch(() => null);
-    bitmaps.set(atlasId, p);
+    bitmaps.set(key, p);
   }
   return p;
+}
+
+export function atlasBitmap(atlasId: number): Promise<ImageBitmap | null> {
+  return atlasBitmapMip(atlasId, 0);
 }
 
 function placeholder(ctx: CanvasRenderingContext2D, w: number, h: number, t: Track | null, hidden: boolean) {

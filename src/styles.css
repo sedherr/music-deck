@@ -1444,3 +1444,300 @@ kbd {
     transition-duration: 0ms !important;
   }
 }
+
+/* ---------------------------------------------------------------------------- Stage 3: 3D Galaxy */
+
+.galaxy-view {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 45%, #0d111a 0%, #07090e 100%);
+}
+
+.galaxy-stage,
+.galaxy-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.galaxy-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.gx-landmark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(232, 236, 245, 0.88);
+  background: rgba(11, 14, 22, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(6px);
+  white-space: nowrap;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+.gx-landmark:hover,
+.gx-landmark.active {
+  color: #ffffff;
+  background: rgba(34, 42, 62, 0.85);
+  border-color: rgba(232, 198, 106, 0.72);
+}
+
+.galaxy-hud-top {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+  flex-wrap: wrap;
+}
+
+.galaxy-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: rgba(15, 18, 26, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  pointer-events: auto;
+}
+
+.seg {
+  display: inline-flex;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.seg-btn,
+.gx-pill,
+.gx-sp-btn,
+.gx-sc-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+  transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.seg-btn[aria-pressed="true"],
+.gx-pill[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--text);
+}
+
+.gx-pill:hover,
+.seg-btn:hover,
+.gx-sp-btn:hover,
+.gx-sc-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.gx-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.gx-lbl {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.gx-select {
+  background: var(--control);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.gx-spotlight {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(15, 18, 26, 0.88);
+  border: 1px solid rgba(232, 198, 106, 0.45);
+  backdrop-filter: blur(10px);
+}
+
+.gx-sp-title {
+  font-weight: 600;
+  color: var(--gold);
+}
+
+.gx-sp-meta {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.gx-hover-tag {
+  position: absolute;
+  pointer-events: none;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(12, 15, 22, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  white-space: nowrap;
+}
+
+.gx-star-card {
+  position: absolute;
+  width: 296px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(18, 21, 29, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.gx-sc-head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-bottom: 10px;
+}
+
+.gx-sc-cover {
+  width: 64px;
+  height: 64px;
+  border-radius: 6px;
+  flex: none;
+  background: #222;
+}
+
+.gx-sc-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.gx-sc-title {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gx-sc-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.gx-sc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gx-sc-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.gx-sc-btn.primary {
+  background: var(--gold);
+  color: #141414;
+  border-color: var(--gold);
+  font-weight: 600;
+}
+
+.gx-path-strip {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 18, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(12px);
+}
+
+.gx-ps-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.gx-ps-title {
+  font-weight: 600;
+  color: var(--gold);
+  margin-right: auto;
+}
+
+.gx-ps-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.gx-ps-chips {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  padding-bottom: 2px;
+}
+
+.gx-hop-chip {
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 12px;
+}
+
+.gx-hop-num {
+  color: var(--gold);
+  font-weight: 600;
+}
+
+.gx-hop-rm {
+  color: var(--text-3);
+  padding: 0 2px;
+}
+
+.gx-hop-rm:hover {
+  color: var(--text);
+}
