@@ -1,0 +1,480 @@
+//! `music-deck --verify-stage2`: Stage 2 external verification gates.
+//!
+//! * Gate 1 `wasapi_bit_perfect` — for 16/44.1, 24/48 and 24/96: negotiate a WASAPI
+//!   *exclusive* integer stream on the hardware DAC (virtual default endpoints are skipped),
+//!   require `valid_bits >= source_bits`, prove BLAKE3 parity of the pack -> unpack round trip
+//!   for a full-scale pseudo-random vector, and run the exclusive stream for 300 ms
+//!   (digital silence only — nothing audible is sent to the DAC).
+//! * Gate 2 `cue_sample_accurate_seek` — for `.cue`-sliced catalog tracks (falls back to plain
+//!   lossless tracks if none exist): BLAKE3 of frames after open/seek on a sliced decoder must
+//!   equal a linear full-file decode of `[start_sample + off, start_sample + off + W)`, and the
+//!   slice must stop exactly at `end_sample`.
+//! * Gate 3 `sqlite_concurrency_zero_busy` — 200 telemetry WAL writes, 50 read-only catalog
+//!   reads and a live `music-core` incremental sync, all concurrently; zero `SQLITE_BUSY`.
+//!
+//! Prints one JSON report to stdout; exit code 0 iff every gate passes.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::audio::decoder::{is_left_justified, TrackDecoder};
+use crate::audio::wasapi_out::{self, AudioOutput, OutKind};
+use crate::core_client;
+use crate::db::catalog::{Catalog, Track};
+use crate::db::telemetry::Telemetry;
+
+pub fn run() -> i32 {
+    let started = Instant::now();
+    let g1 = gate1_wasapi_bit_perfect();
+    let g2 = gate2_cue_seek();
+    let g3 = gate3_sqlite_concurrency();
+    let g4 = gate4_live_catalog_playlists_and_core();
+    let passed = [&g1, &g2, &g3, &g4].iter().all(|g| g["pass"].as_bool() == Some(true));
+    let report = json!({
+        "stage": 2,
+        "app": "music-deck",
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "pass": passed,
+        "gates": [g1, g2, g3, g4],
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    if passed {
+        0
+    } else {
+        1
+    }
+}
+
+fn hash_i32(samples: &[i32]) -> String {
+    let mut h = blake3::Hasher::new();
+    for s in samples {
+        h.update(&s.to_le_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+// ------------------------------------------------------------------ Gate 1
+
+fn test_vector(bits: u32, frames: usize, channels: usize) -> Vec<i32> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ bits as u64;
+    let shift = 32 - bits;
+    (0..frames * channels)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Include exact full-scale extremes at the start of the vector.
+            let v = match i {
+                0 => i32::MIN >> shift,
+                1 => i32::MAX >> shift,
+                _ => (x as i32) >> shift,
+            };
+            v << shift
+        })
+        .collect()
+}
+
+fn gate1_wasapi_bit_perfect() -> Value {
+    // COM objects must live on one MTA thread.
+    let h = thread::spawn(|| {
+        let _ = wasapi::initialize_mta();
+        let ep = match wasapi_out::select_endpoint(true) {
+            Ok(ep) => ep,
+            Err(e) => return json!({ "name": "wasapi_bit_perfect", "pass": false, "error": e }),
+        };
+        let mut cases = Vec::new();
+        for (bits, sr) in [(16u32, 44_100u32), (24, 48_000), (24, 96_000)] {
+            cases.push(bit_perfect_case(&ep, bits, sr));
+        }
+        let pass = !ep.is_virtual && cases.iter().all(|c| c["pass"].as_bool() == Some(true));
+        json!({
+            "name": "wasapi_bit_perfect",
+            "pass": pass,
+            "device": ep.name,
+            "device_is_virtual": ep.is_virtual,
+            "endpoint_note": ep.fallback_note,
+            "cases": cases,
+        })
+    });
+    h.join().unwrap_or_else(|_| json!({ "name": "wasapi_bit_perfect", "pass": false, "error": "gate thread panicked" }))
+}
+
+fn bit_perfect_case(ep: &wasapi_out::Endpoint, bits: u32, sr: u32) -> Value {
+    let label = format!("{bits}/{}", sr as f64 / 1000.0);
+    let mut out = match AudioOutput::open_exclusive(ep, sr, 2, bits) {
+        Ok(o) => o,
+        Err(e) => return json!({ "format": label, "pass": false, "error": e }),
+    };
+    let (store, valid) = match out.kind {
+        OutKind::Exclusive { store_bits, valid_bits } => (store_bits, valid_bits),
+        OutKind::SharedFloat => return json!({ "format": label, "pass": false, "error": "not exclusive" }),
+    };
+    let src = test_vector(bits, sr as usize / 4, 2);
+    let mut packed = Vec::new();
+    wasapi_out::pack_int(&src, store, &mut packed);
+    let back = wasapi_out::unpack_int(&packed, store);
+    let (h_src, h_back) = (hash_i32(&src), hash_i32(&back));
+
+    let target = (sr as usize * 3) / 10;
+    let mut written = 0usize;
+    let stream: Result<(), String> = (|| {
+        out.start()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while written < target && Instant::now() < deadline {
+            out.wait(200);
+            let n = out.available_frames()?;
+            out.write_silence(n)?;
+            written += n;
+        }
+        out.pause()
+    })();
+    let pass = valid >= bits && h_src == h_back && stream.is_ok() && written >= target;
+    json!({
+        "format": label,
+        "pass": pass,
+        "container": format!("{store}/{valid}"),
+        "buffer_frames": out.buffer_frames,
+        "src_blake3": h_src,
+        "packed_roundtrip_blake3": h_back,
+        "exclusive_frames_streamed": written,
+        "stream_error": stream.err(),
+    })
+}
+
+// ------------------------------------------------------------------ Gate 2
+
+const WINDOW: usize = 4096;
+
+fn decode_linear(path: &str, from_abs: u64, frames: usize, bits: Option<u32>) -> Result<(Vec<i32>, usize, u32), String> {
+    let mut d = TrackDecoder::open(path, None, None, bits)?;
+    let mut skip = Vec::new();
+    let mut remaining = from_abs as usize;
+    while remaining > 0 {
+        skip.clear();
+        let n = d.read(&mut skip, remaining.min(1 << 16))?;
+        if n == 0 {
+            return Err("file shorter than cue start".into());
+        }
+        remaining -= n;
+    }
+    let mut out = Vec::with_capacity(frames * d.channels);
+    while out.len() < frames * d.channels {
+        let need = frames - out.len() / d.channels;
+        if d.read(&mut out, need)? == 0 {
+            break;
+        }
+    }
+    Ok((out, d.channels, d.bit_depth))
+}
+
+fn cue_case(t: &Track) -> Value {
+    let bits = t.bit_depth.map(|b| b as u32);
+    let start = t.cue_start_sample.unwrap_or(0).max(0) as u64;
+    let end = t.cue_end_sample.filter(|e| *e as u64 > start).map(|e| e as u64);
+    let probe = match TrackDecoder::open(&t.path, Some(start), end, bits) {
+        Ok(d) => d,
+        Err(e) => return json!({ "track_id": t.id, "pass": false, "error": e }),
+    };
+    let sr = probe.sample_rate as u64;
+    let total = probe.total_frames().unwrap_or(sr * 20);
+    drop(probe);
+
+    let span = total.min(sr * 20) as usize;
+    if span < WINDOW * 2 {
+        return json!({ "track_id": t.id, "pass": false, "error": "slice too short" });
+    }
+    let (reference, ch, bit_depth) = match decode_linear(&t.path, start, span, bits) {
+        Ok(r) => r,
+        Err(e) => return json!({ "track_id": t.id, "pass": false, "error": e }),
+    };
+    let ref_frames = reference.len() / ch;
+
+    let mut checks = Vec::new();
+    let offsets = [0usize, sr as usize + 37, sr as usize * 7 + 1234, sr as usize * 13 + 4095, ref_frames.saturating_sub(WINDOW)];
+    for (i, off) in offsets.into_iter().filter(|o| o + WINDOW <= ref_frames).enumerate() {
+        let got = (|| -> Result<Vec<i32>, String> {
+            let mut d = TrackDecoder::open(&t.path, Some(start), end, bits)?;
+            if i > 0 {
+                d.seek_frame(off as u64)?;
+            }
+            let mut v = Vec::with_capacity(WINDOW * ch);
+            while v.len() < WINDOW * ch {
+                let need = WINDOW - v.len() / ch;
+                if d.read(&mut v, need)? == 0 {
+                    break;
+                }
+            }
+            Ok(v)
+        })();
+        let expect = &reference[off * ch..(off + WINDOW) * ch];
+        match got {
+            Ok(v) => {
+                let (he, hg) = (hash_i32(expect), hash_i32(&v));
+                checks.push(json!({
+                    "op": if i == 0 { "open" } else { "seek" },
+                    "offset_frames": off,
+                    "pass": he == hg,
+                    "expected_blake3": he,
+                    "actual_blake3": hg,
+                }));
+            }
+            Err(e) => checks.push(json!({ "op": "seek", "offset_frames": off, "pass": false, "error": e })),
+        }
+    }
+
+    // End bound: seeking W/2 before end_sample must yield exactly W/2 frames, then EOF.
+    let end_check = end.map(|e| {
+        let len = e - start;
+        let tail = (WINDOW as u64 / 2).min(len) as usize;
+        let r = (|| -> Result<usize, String> {
+            let mut d = TrackDecoder::open(&t.path, Some(start), Some(e), bits)?;
+            d.seek_frame(len - tail as u64)?;
+            let mut v = Vec::new();
+            let mut n = 0;
+            loop {
+                let k = d.read(&mut v, WINDOW)?;
+                if k == 0 {
+                    break;
+                }
+                n += k;
+            }
+            Ok(n)
+        })();
+        match r {
+            Ok(n) => json!({ "op": "end_bound", "pass": n == tail, "frames_after_seek": n, "expected": tail }),
+            Err(err) => json!({ "op": "end_bound", "pass": false, "error": err }),
+        }
+    });
+    if let Some(c) = end_check {
+        checks.push(c);
+    }
+    let justified = is_left_justified(&reference, bit_depth);
+    let pass = justified && !checks.is_empty() && checks.iter().all(|c| c["pass"].as_bool() == Some(true));
+    json!({
+        "track_id": t.id,
+        "title": t.title,
+        "start_sample": start,
+        "end_sample": end,
+        "sample_rate": sr,
+        "bit_depth": bit_depth,
+        "left_justified_integer_pcm": justified,
+        "pass": pass,
+        "checks": checks,
+    })
+}
+
+fn gate2_cue_seek() -> Value {
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "cue_sample_accurate_seek", "pass": false, "error": e }),
+    };
+    let mut tracks = cat.cue_tracks(3).unwrap_or_default();
+    let used_fallback = tracks.is_empty();
+    if used_fallback {
+        tracks = cat
+            .tracks()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                let p = t.path.to_ascii_lowercase();
+                (p.ends_with(".flac") || p.ends_with(".wav")) && t.duration_ms.unwrap_or(0) >= 25_000
+            })
+            .take(2)
+            .map(|mut t| {
+                let sr = t.sample_rate.unwrap_or(44_100).max(1);
+                t.cue_start_sample = Some(sr * 5);
+                t.cue_end_sample = Some(sr * 20);
+                t
+            })
+            .collect();
+    }
+    let cases: Vec<Value> = tracks.iter().map(cue_case).collect();
+    let pass = !cases.is_empty() && cases.iter().all(|c| c["pass"].as_bool() == Some(true));
+    json!({
+        "name": "cue_sample_accurate_seek",
+        "pass": pass,
+        "cue_tracks_found": !used_fallback,
+        "window_frames": WINDOW,
+        "cases": cases,
+    })
+}
+
+// ------------------------------------------------------------------ Gate 3
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::DatabaseBusy || f.code == rusqlite::ErrorCode::DatabaseLocked
+    )
+}
+
+fn gate3_sqlite_concurrency() -> Value {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let busy = Arc::new(AtomicUsize::new(0));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let writer = {
+        let (busy, errors, barrier, run_id) = (busy.clone(), errors.clone(), barrier.clone(), run_id.clone());
+        thread::spawn(move || -> (usize, Option<String>) {
+            let t = match Telemetry::open() {
+                Ok(t) => t,
+                Err(e) => {
+                    barrier.wait();
+                    return (0, Some(e));
+                }
+            };
+            let mode = t.journal_mode.clone();
+            barrier.wait();
+            let mut ok = 0;
+            for i in 0..200 {
+                match t.probe_write(&run_id, i) {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        if is_busy(&e) {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        errors.lock().unwrap().push(format!("write {i}: {e}"));
+                    }
+                }
+            }
+            let _ = t.probe_cleanup(&run_id);
+            (ok, Some(mode))
+        })
+    };
+
+    let reader = {
+        let (busy, errors, barrier) = (busy.clone(), errors.clone(), barrier.clone());
+        thread::spawn(move || -> (usize, Option<bool>) {
+            let c = match Catalog::open() {
+                Ok(c) => c,
+                Err(e) => {
+                    errors.lock().unwrap().push(e);
+                    barrier.wait();
+                    return (0, None);
+                }
+            };
+            // The catalog connection must refuse writes.
+            let read_only = c.conn().execute_batch("CREATE TABLE __music_deck_probe(x)").is_err();
+            barrier.wait();
+            let mut ok = 0;
+            for i in 0..50 {
+                match c.probe_page(i * 64) {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        if is_busy(&e) {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        errors.lock().unwrap().push(format!("read {i}: {e}"));
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            (ok, Some(read_only))
+        })
+    };
+
+    let sync = {
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            let t0 = Instant::now();
+            let r = core_client::sync_incremental_blocking();
+            (r, t0.elapsed().as_millis() as u64)
+        })
+    };
+
+    let (writes_ok, journal_mode) = writer.join().unwrap_or((0, Some("writer panicked".into())));
+    let (reads_ok, catalog_read_only) = reader.join().unwrap_or((0, None));
+    let (sync_res, sync_ms) = sync.join().unwrap_or((Err("sync thread panicked".into()), 0));
+    let busy_count = busy.load(Ordering::SeqCst);
+    let errs = errors.lock().map(|e| e.clone()).unwrap_or_default();
+    let wal = journal_mode.as_deref().map(|m| m.eq_ignore_ascii_case("wal")).unwrap_or(false);
+    let pass = busy_count == 0
+        && errs.is_empty()
+        && writes_ok == 200
+        && reads_ok == 50
+        && wal
+        && catalog_read_only == Some(true)
+        && sync_res.is_ok();
+    json!({
+        "name": "sqlite_concurrency_zero_busy",
+        "pass": pass,
+        "telemetry_journal_mode": journal_mode,
+        "telemetry_writes_ok": writes_ok,
+        "catalog_reads_ok": reads_ok,
+        "catalog_read_only_enforced": catalog_read_only,
+        "sqlite_busy": busy_count,
+        "errors": errs,
+        "music_core_sync": match &sync_res { Ok(v) => v.clone(), Err(e) => json!({ "error": e }) },
+        "music_core_sync_ms": sync_ms,
+    })
+}
+
+fn gate4_live_catalog_playlists_and_core() -> Value {
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => return json!({ "name": "live_catalog_playlists_and_core", "pass": false, "error": e }),
+    };
+    let tracks = match cat.tracks() {
+        Ok(t) => t,
+        Err(e) => return json!({ "name": "live_catalog_playlists_and_core", "pass": false, "error": e }),
+    };
+    let unique_ids: std::collections::HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+    let artists_pop = tracks.iter().filter(|t| !t.artist.is_empty() && t.artist != "Unknown Artist").count();
+    let albums_pop = tracks.iter().filter(|t| !t.album.is_empty()).count();
+    let atlases_pop = tracks.iter().filter(|t| t.atlas_id.is_some()).count();
+
+    let path_idx = cat.path_index().unwrap_or_default();
+    let pls = crate::db::playlists::import(&path_idx).unwrap_or_default();
+    let telepath_count = pls
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("Telepath"))
+        .map(|p| p.track_ids.len())
+        .unwrap_or(0);
+
+    let sem_res = (|| -> Result<usize, String> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let res = client
+            .post(format!("{}/search/semantic", core_client::CORE_BASE))
+            .json(&json!({ "query_text": "ambient synth", "k": 40, "avoid_negative_poles": true }))
+            .send()
+            .map_err(|e| e.to_string())?;
+        let v: Value = res.json().map_err(|e| e.to_string())?;
+        let hits = core_client::parse_hits(&v);
+        Ok(hits.iter().filter(|h| unique_ids.contains(h.track_id.as_str())).count())
+    })();
+
+    let sem_valid = sem_res.as_ref().copied().unwrap_or(0);
+    let pass = tracks.len() > 18_000
+        && unique_ids.len() == tracks.len()
+        && artists_pop > 17_500
+        && albums_pop > 17_500
+        && atlases_pop > 15_000
+        && pls.len() >= 7
+        && telepath_count >= 350
+        && sem_valid >= 5;
+
+    json!({
+        "name": "live_catalog_playlists_and_core",
+        "pass": pass,
+        "tracks": tracks.len(),
+        "unique_ids": unique_ids.len(),
+        "artists_populated": artists_pop,
+        "albums_populated": albums_pop,
+        "atlases_populated": atlases_pop,
+        "playlists_imported": pls.len(),
+        "telepath_resolved": telepath_count,
+        "semantic_valid_hits": sem_valid,
+        "semantic_error": sem_res.err(),
+    })
+}

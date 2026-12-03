@@ -1,0 +1,249 @@
+//! Single-writer `D:\Music_Index\telemetry.sqlite` (`PRAGMA journal_mode=WAL`).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
+
+use crate::paths::{self, TELEMETRY_DB};
+
+pub struct Telemetry {
+    conn: Connection,
+    pub journal_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OmakasePick {
+    pub session_id: String,
+    pub track_id: String,
+    pub prior_score: f64,
+}
+
+const MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS play_events (
+    event_id        TEXT PRIMARY KEY,
+    track_id        TEXT NOT NULL,
+    started_at      TEXT NOT NULL,
+    ended_at        TEXT,
+    listened_ms     INTEGER NOT NULL DEFAULT 0,
+    completion_ratio REAL NOT NULL DEFAULT 0.0,
+    skipped_at_ms   INTEGER,
+    listen_mode     TEXT NOT NULL DEFAULT 'library',
+    varispeed_ratio REAL NOT NULL DEFAULT 1.0
+);
+CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
+
+CREATE TABLE IF NOT EXISTS omakase_sessions (
+    session_id         TEXT PRIMARY KEY,
+    track_id           TEXT NOT NULL,
+    release_id         TEXT,
+    revealed_at        TEXT,
+    post_reveal_rating INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS staged_roulette_items (
+    item_id    TEXT PRIMARY KEY,
+    track_id   TEXT NOT NULL,
+    start_bar  INTEGER NOT NULL DEFAULT 0,
+    end_bar    INTEGER NOT NULL DEFAULT 8,
+    lane_hint  TEXT NOT NULL DEFAULT 'any',
+    created_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS track_ratings (
+    track_id   TEXT PRIMARY KEY,
+    stars      REAL NOT NULL CHECK (stars >= 0.0 AND stars <= 5.0),
+    source     TEXT NOT NULL DEFAULT 'manual',
+    updated_at TEXT NOT NULL
+);
+"#;
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+impl Telemetry {
+    pub fn open() -> Result<Self, String> {
+        let path = paths::assert_writable(TELEMETRY_DB)?;
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("telemetry open {}: {e}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000)).map_err(|e| e.to_string())?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .map_err(|e| format!("journal_mode=WAL: {e}"))?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(MIGRATIONS).map_err(|e| format!("telemetry migrate: {e}"))?;
+        Ok(Self { conn, journal_mode })
+    }
+
+    pub fn begin_play(&self, track_id: &str, listen_mode: &str, _omakase: Option<&str>) -> Result<String, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn
+            .execute(
+                "INSERT INTO play_events (event_id, track_id, started_at, listen_mode) VALUES (?1, ?2, ?3, ?4)",
+                params![id, track_id, now(), listen_mode],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn finish_play(&self, event_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> Result<(), String> {
+        let ratio = if duration_ms > 0 { (listened_ms as f64 / duration_ms as f64).min(1.0) } else { 0.0 };
+        let skipped_at = if completed { None } else { Some(listened_ms as i64) };
+        self.conn
+            .execute(
+                "UPDATE play_events SET ended_at = ?2, listened_ms = ?3, completion_ratio = ?4, skipped_at_ms = ?5 WHERE event_id = ?1",
+                params![event_id, now(), listened_ms as i64, ratio, skipped_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn play_counts(&self) -> Result<HashMap<String, i64>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT track_id, COUNT(*) FROM play_events
+                 WHERE skipped_at_ms IS NULL OR listened_ms >= 30000 OR completion_ratio >= 0.5
+                 GROUP BY track_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn ratings(&self) -> Result<HashMap<String, f64>, String> {
+        let mut st = self.conn.prepare("SELECT track_id, stars FROM track_ratings").map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn rate_track(&self, track_id: &str, stars: Option<f64>, source: &str) -> Result<(), String> {
+        match stars {
+            Some(s) => self.conn.execute(
+                "INSERT INTO track_ratings (track_id, stars, source, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(track_id) DO UPDATE SET stars = excluded.stars, source = excluded.source, updated_at = excluded.updated_at",
+                params![track_id, s.clamp(0.0, 5.0), source, now()],
+            ),
+            None => self.conn.execute("DELETE FROM track_ratings WHERE track_id = ?1", params![track_id]),
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn stage_roulette(&self, track_id: &str, _kind: &str, _start_ms: Option<i64>, _end_ms: Option<i64>) -> Result<String, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn
+            .execute(
+                "INSERT INTO staged_roulette_items (item_id, track_id, created_at) VALUES (?1, ?2, ?3)",
+                params![id, track_id, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn pick_surprise_track(
+        &self,
+        candidates: &[(String, f64)],
+        play_counts: &HashMap<String, i64>,
+        ratings: &HashMap<String, f64>,
+        exclude: Option<&str>,
+    ) -> Result<Option<OmakasePick>, String> {
+        let mut pool: Vec<(&str, f64, f64)> = Vec::with_capacity(candidates.len());
+        let mut total = 0.0;
+        for (id, prior) in candidates {
+            if exclude == Some(id.as_str()) {
+                continue;
+            }
+            if ratings.get(id).is_some_and(|s| *s <= 0.5) {
+                continue;
+            }
+            let p = if prior.is_finite() { prior.max(0.02) } else { 0.02 };
+            let unheard = play_counts.get(id).copied().unwrap_or(0) == 0;
+            let w = p * p * if unheard { 3.0 } else { 1.0 };
+            total += w;
+            pool.push((id.as_str(), *prior, w));
+        }
+        if pool.is_empty() || total <= 0.0 {
+            return Ok(None);
+        }
+        let seed = uuid::Uuid::new_v4().as_u128() as u64 | 1;
+        let mut x = seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let mut target = (x >> 11) as f64 / (1u64 << 53) as f64 * total;
+        let mut chosen = pool[pool.len() - 1];
+        for item in &pool {
+            target -= item.2;
+            if target <= 0.0 {
+                chosen = *item;
+                break;
+            }
+        }
+        let session_id = uuid::Uuid::new_v4().to_string();
+        self.conn
+            .execute(
+                "INSERT INTO omakase_sessions (session_id, track_id) VALUES (?1, ?2)",
+                params![session_id, chosen.0],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Some(OmakasePick { session_id, track_id: chosen.0.to_string(), prior_score: chosen.1 }))
+    }
+
+    pub fn reveal_omakase(&self, session_id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .execute(
+                "UPDATE omakase_sessions SET revealed_at = COALESCE(revealed_at, ?2) WHERE session_id = ?1",
+                params![session_id, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .query_row("SELECT track_id FROM omakase_sessions WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn rate_omakase(&self, session_id: &str, stars: f64) -> Result<Option<String>, String> {
+        let track_id: Option<String> = self
+            .conn
+            .query_row("SELECT track_id FROM omakase_sessions WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(tid) = &track_id {
+            self.conn
+                .execute(
+                    "UPDATE omakase_sessions SET post_reveal_rating = ?2 WHERE session_id = ?1",
+                    params![session_id, (stars * 2.0).round() as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            self.rate_track(tid, Some(stars), "omakase")?;
+        }
+        Ok(track_id)
+    }
+
+    pub fn probe_write(&self, run_id: &str, seq: usize) -> rusqlite::Result<()> {
+        let eid = format!("verify_probe_{run_id}_{seq}");
+        self.conn.execute(
+            "INSERT INTO play_events (event_id, track_id, started_at, listen_mode) VALUES (?1, 'verify_probe', ?2, 'verify')",
+            params![eid, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn probe_cleanup(&self, run_id: &str) -> rusqlite::Result<()> {
+        let pat = format!("verify_probe_{run_id}_%");
+        self.conn.execute("DELETE FROM play_events WHERE event_id LIKE ?1", params![pat])?;
+        Ok(())
+    }
+}

@@ -1,0 +1,362 @@
+//! Tauri IPC surface + engine event forwarding.
+
+use std::sync::mpsc::Receiver;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::ipc::Response;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::audio::engine::{EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
+use crate::core_client::{CoreClient, CoreStatus, SearchHit};
+use crate::db::catalog::{Catalog, Track};
+use crate::db::playlists::{self, Playlist};
+use crate::db::telemetry::{OmakasePick, Telemetry};
+use crate::paths::{CATALOG_DB, TELEMETRY_DB};
+
+type R<T> = Result<T, String>;
+
+pub struct AppState {
+    pub catalog: Mutex<Option<Catalog>>,
+    pub telemetry: Mutex<Option<Telemetry>>,
+    pub engine: EngineHandle,
+    pub core: CoreClient,
+    pub log: Mutex<Vec<Value>>,
+}
+
+impl AppState {
+    pub fn new(engine: EngineHandle, core: CoreClient) -> Self {
+        let st = Self {
+            catalog: Mutex::new(None),
+            telemetry: Mutex::new(None),
+            engine,
+            core,
+            log: Mutex::new(Vec::new()),
+        };
+        if let Err(e) = st.with_catalog(|_| Ok(())) {
+            st.push_log("catalog", &e);
+        }
+        if let Err(e) = st.with_telemetry(|_| Ok(())) {
+            st.push_log("telemetry", &e);
+        }
+        st
+    }
+
+    /// Runs `f` against the read-only catalog, (re)opening it lazily.
+    pub fn with_catalog<T>(&self, f: impl FnOnce(&Catalog) -> R<T>) -> R<T> {
+        let mut g = self.catalog.lock().map_err(|_| "catalog lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Catalog::open()?);
+        }
+        f(g.as_ref().expect("catalog"))
+    }
+
+    /// Runs `f` against the single telemetry writer connection.
+    pub fn with_telemetry<T>(&self, f: impl FnOnce(&Telemetry) -> R<T>) -> R<T> {
+        let mut g = self.telemetry.lock().map_err(|_| "telemetry lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Telemetry::open()?);
+        }
+        f(g.as_ref().expect("telemetry"))
+    }
+
+    pub fn push_log(&self, source: &str, message: &str) {
+        if let Ok(mut l) = self.log.lock() {
+            l.push(json!({ "at": chrono::Utc::now().to_rfc3339(), "source": source, "message": message }));
+            let excess = l.len().saturating_sub(200);
+            l.drain(..excess);
+        }
+    }
+}
+
+fn playable(t: &Track, omakase_session: Option<String>) -> PlayableTrack {
+    PlayableTrack {
+        id: t.id.clone(),
+        path: t.path.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        cue_start: t.cue_start_sample.filter(|v| *v >= 0).map(|v| v as u64),
+        cue_end: t.cue_end_sample.filter(|v| *v > 0).map(|v| v as u64),
+        rg_gain_db: t.rg_track_gain,
+        rg_peak: t.rg_track_peak,
+        catalog_bit_depth: t.bit_depth.map(|b| b as u32),
+        omakase_session,
+    }
+}
+
+fn lookup(state: &AppState, id: &str) -> R<Track> {
+    state.with_catalog(|c| c.track(id))?.ok_or_else(|| format!("track {id} not in catalog"))
+}
+
+// ------------------------------------------------------------------ library
+
+#[tauri::command]
+pub fn list_tracks(state: State<'_, AppState>) -> R<Vec<Track>> {
+    let (mut tracks, seeds) = state.with_catalog(|c| Ok((c.tracks()?, c.preference_seeds().unwrap_or_default())))?;
+    let (counts, ratings) = state
+        .with_telemetry(|t| Ok((t.play_counts()?, t.ratings()?)))
+        .unwrap_or_default();
+    for t in tracks.iter_mut() {
+        t.play_count = counts.get(&t.id).copied().unwrap_or(0);
+        t.rating = ratings.get(&t.id).copied();
+        if t.taste_prior.is_none() {
+            t.taste_prior = seeds.get(&t.id).copied();
+        }
+    }
+    Ok(tracks)
+}
+
+#[tauri::command]
+pub fn list_scenes(state: State<'_, AppState>) -> R<Vec<Value>> {
+    state.with_catalog(|c| c.scenes())
+}
+
+#[tauri::command]
+pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<Playlist>> {
+    let index = state.with_catalog(|c| c.path_index())?;
+    playlists::import(&index)
+}
+
+#[tauri::command]
+pub fn load_cover_atlas(state: State<'_, AppState>, atlas_id: i64) -> R<Response> {
+    Ok(Response::new(state.with_catalog(|c| c.load_cover_atlas(atlas_id))?))
+}
+
+#[tauri::command]
+pub fn load_waveform_peaks(state: State<'_, AppState>, track_id: String) -> R<Response> {
+    Ok(Response::new(state.with_catalog(|c| c.load_waveform_peaks(&track_id))?))
+}
+
+#[derive(Serialize)]
+pub struct Diagnostics {
+    anomalies: Vec<Value>,
+    engine: EngineStatus,
+    core: CoreStatus,
+    catalog: Value,
+    telemetry: Value,
+    log: Vec<Value>,
+}
+
+#[tauri::command]
+pub fn get_diagnostics(state: State<'_, AppState>) -> R<Diagnostics> {
+    let catalog = match state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))) {
+        Ok((n, tables)) => json!({ "path": CATALOG_DB, "mode": "read-only", "tracks": n, "tables": tables }),
+        Err(e) => json!({ "path": CATALOG_DB, "error": e }),
+    };
+    let telemetry = match state.with_telemetry(|t| Ok(t.journal_mode.clone())) {
+        Ok(m) => json!({ "path": TELEMETRY_DB, "journal_mode": m, "writer": "music-deck (single writer)" }),
+        Err(e) => json!({ "path": TELEMETRY_DB, "error": e }),
+    };
+    Ok(Diagnostics {
+        anomalies: state.with_catalog(|c| c.quarantine_anomalies()).unwrap_or_default(),
+        engine: state.engine.status(),
+        core: state.core.snapshot(),
+        catalog,
+        telemetry,
+        log: state.log.lock().map(|l| l.clone()).unwrap_or_default(),
+    })
+}
+
+// ------------------------------------------------------------------ transport
+
+#[tauri::command]
+pub fn play_track(
+    state: State<'_, AppState>,
+    track_id: String,
+    autoplay: Option<bool>,
+    omakase_session: Option<String>,
+) -> R<()> {
+    let t = lookup(&state, &track_id)?;
+    state.engine.send(EngineCmd::Load { track: playable(&t, omakase_session), autoplay: autoplay.unwrap_or(true) })
+}
+
+#[tauri::command]
+pub fn queue_next(state: State<'_, AppState>, track_id: Option<String>) -> R<()> {
+    let next = match track_id.as_deref() {
+        Some(id) => Some(playable(&lookup(&state, id)?, None)),
+        None => None,
+    };
+    state.engine.send(EngineCmd::QueueNext(next))
+}
+
+#[tauri::command]
+pub fn transport(state: State<'_, AppState>, action: String) -> R<()> {
+    let cmd = match action.as_str() {
+        "play" => EngineCmd::Play,
+        "pause" => EngineCmd::Pause,
+        "toggle" => EngineCmd::Toggle,
+        "stop" => EngineCmd::Stop,
+        other => return Err(format!("unknown transport action {other}")),
+    };
+    state.engine.send(cmd)
+}
+
+#[tauri::command]
+pub fn seek(state: State<'_, AppState>, position_ms: u64) -> R<()> {
+    state.engine.send(EngineCmd::Seek { ms: position_ms })
+}
+
+#[tauri::command]
+pub fn set_volume(state: State<'_, AppState>, volume: f32) -> R<()> {
+    state.engine.send(EngineCmd::SetVolume(volume))
+}
+
+#[tauri::command]
+pub fn set_pitch(state: State<'_, AppState>, pitch: f32) -> R<()> {
+    state.engine.send(EngineCmd::SetPitch(pitch))
+}
+
+#[tauri::command]
+pub fn set_dac_lock(state: State<'_, AppState>, locked: bool) -> R<()> {
+    state.engine.send(EngineCmd::SetDacLock(locked))
+}
+
+#[tauri::command]
+pub fn engine_status(state: State<'_, AppState>) -> EngineStatus {
+    state.engine.status()
+}
+
+// ------------------------------------------------------------------ taste
+
+#[tauri::command]
+pub fn rate_track(state: State<'_, AppState>, track_id: String, stars: Option<f64>) -> R<()> {
+    state.with_telemetry(|t| t.rate_track(&track_id, stars, "manual"))
+}
+
+/// Blind Omakase: picks (prior-weighted, 0.5★ banned) and starts playback with the
+/// session id attached so the UI keeps metadata hidden until reveal.
+#[tauri::command]
+pub fn surprise_me(state: State<'_, AppState>, exclude: Option<String>) -> R<Option<OmakasePick>> {
+    let candidates: Vec<(String, f64)> = state.with_catalog(|c| {
+        let seeds = c.preference_seeds().unwrap_or_default();
+        Ok(c.tracks()?
+            .into_iter()
+            .map(|t| {
+                let p = t.taste_prior.or_else(|| seeds.get(&t.id).copied()).unwrap_or(0.5);
+                (t.id, p)
+            })
+            .collect())
+    })?;
+    let pick = state.with_telemetry(|t| {
+        let counts = t.play_counts()?;
+        let ratings = t.ratings()?;
+        t.pick_surprise_track(&candidates, &counts, &ratings, exclude.as_deref())
+    })?;
+    if let Some(p) = &pick {
+        let t = lookup(&state, &p.track_id)?;
+        state.engine.send(EngineCmd::Load { track: playable(&t, Some(p.session_id.clone())), autoplay: true })?;
+    }
+    Ok(pick)
+}
+
+#[tauri::command]
+pub fn reveal_omakase(state: State<'_, AppState>, session_id: String) -> R<Option<String>> {
+    state.with_telemetry(|t| t.reveal_omakase(&session_id))
+}
+
+#[tauri::command]
+pub fn rate_omakase(state: State<'_, AppState>, session_id: String, stars: f64) -> R<()> {
+    state.with_telemetry(|t| t.rate_omakase(&session_id, stars).map(|_| ()))
+}
+
+#[tauri::command]
+pub fn stage_roulette(
+    state: State<'_, AppState>,
+    track_id: String,
+    kind: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> R<String> {
+    let kind = kind.unwrap_or_else(|| "track".into());
+    state.with_telemetry(|t| t.stage_roulette(&track_id, &kind, start_ms, end_ms))
+}
+
+// ------------------------------------------------------------------ music-core
+
+#[tauri::command]
+pub async fn semantic_search(state: State<'_, AppState>, query: String, k: Option<usize>) -> R<Vec<SearchHit>> {
+    let want = k.unwrap_or(50);
+    let fetch_k = (want * 3).max(60);
+    let core = state.core.clone();
+    let hits = core.semantic_search(&query, fetch_k).await?;
+    let live_ids: std::collections::HashSet<String> = state.with_catalog(|c| {
+        Ok(c.tracks()?.into_iter().map(|t| t.id).collect())
+    })?;
+    Ok(hits.into_iter().filter(|h| live_ids.contains(&h.track_id)).take(want).collect())
+}
+
+#[tauri::command]
+pub async fn geodesic(state: State<'_, AppState>, from: String, to: String, hops: Option<usize>) -> R<Vec<String>> {
+    let core = state.core.clone();
+    core.geodesic(&from, &to, hops.unwrap_or(8)).await
+}
+
+#[tauri::command]
+pub async fn core_sync(state: State<'_, AppState>) -> R<Value> {
+    let core = state.core.clone();
+    core.sync_incremental().await
+}
+
+#[tauri::command]
+pub fn core_status(state: State<'_, AppState>) -> CoreStatus {
+    state.core.snapshot()
+}
+
+// ------------------------------------------------------------------ events
+
+/// Forwards engine events to the WebView and records play/skip/retention telemetry.
+pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
+    let mut open_event: Option<(String, String)> = None;
+    for ev in rx {
+        match ev {
+            EngineEvent::Status(s) => {
+                let _ = app.emit("audio://status", s);
+            }
+            EngineEvent::Position { track_id, position_ms, duration_ms } => {
+                let _ = app.emit(
+                    "audio://position",
+                    json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
+                );
+            }
+            EngineEvent::TrackStarted { track_id, output_mode, omakase_session } => {
+                let state = app.state::<AppState>();
+                match state.with_telemetry(|t| t.begin_play(&track_id, &output_mode, omakase_session.as_deref())) {
+                    Ok(id) => open_event = Some((track_id.clone(), id)),
+                    Err(e) => state.push_log("telemetry", &e),
+                }
+                let _ = app.emit(
+                    "audio://track-started",
+                    json!({ "trackId": track_id, "outputMode": output_mode, "omakaseSession": omakase_session }),
+                );
+            }
+            EngineEvent::TrackEnded { track_id, listened_ms, duration_ms, completed } => {
+                if let Some((tid, eid)) = open_event.take() {
+                    if tid == track_id {
+                        let state = app.state::<AppState>();
+                        if let Err(e) =
+                            state.with_telemetry(|t| t.finish_play(&eid, listened_ms, duration_ms, completed))
+                        {
+                            state.push_log("telemetry", &e);
+                        }
+                    }
+                }
+                let _ = app.emit(
+                    "audio://track-ended",
+                    json!({ "trackId": track_id, "listenedMs": listened_ms, "durationMs": duration_ms, "completed": completed }),
+                );
+            }
+            EngineEvent::Spectrum(bands) => {
+                let _ = app.emit("audio://spectrum", bands);
+            }
+            EngineEvent::MediaKey(k) => {
+                let _ = app.emit("audio://media-key", k);
+            }
+            EngineEvent::Error(e) => {
+                app.state::<AppState>().push_log("audio", &e);
+                let _ = app.emit("audio://error", e);
+            }
+        }
+    }
+}

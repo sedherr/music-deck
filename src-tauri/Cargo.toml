@@ -1,0 +1,40 @@
+[package]
+name = "music-deck"
+version = "0.1.0"
+description = "music-deck — flagship bit-perfect desktop player (Stage 2)"
+edition = "2021"
+default-run = "music-deck"
+
+[[bin]]
+name = "music-deck"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+symphonia = { version = "0.5", features = ["all"] }
+wasapi = "0.17"
+rtrb = "0.3"
+rustfft = "6"
+biquad = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+blake3 = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+# `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
+# console when the release binary is built with the GUI subsystem.
+windows = { version = "0.58", features = ["Media", "Media_Playback", "Foundation", "Win32_System_Console"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

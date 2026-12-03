@@ -1,0 +1,231 @@
+// App-wide state: library, play queue, engine status and Blind Omakase session.
+
+import { api, on, type EngineStatus, type Track } from "./api";
+
+export interface OmakaseState {
+  sessionId: string;
+  trackId: string;
+  revealed: boolean;
+}
+
+export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols";
+
+class Store extends EventTarget {
+  tracks: Track[] = [];
+  byId = new Map<string, Track>();
+  status: EngineStatus | null = null;
+  positionMs = 0;
+  durationMs: number | null = null;
+  nowPlayingId: string | null = null;
+  queue: string[] = [];
+  queueIndex = -1;
+  omakase: OmakaseState | null = null;
+  spectrum: number[] = new Array(12).fill(0);
+  optionalCols = false;
+  /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
+  visibleIds: string[] = [];
+
+  emit(type: StoreEvent) {
+    this.dispatchEvent(new Event(type));
+  }
+
+  sub(type: StoreEvent, cb: () => void): () => void {
+    this.addEventListener(type, cb);
+    return () => this.removeEventListener(type, cb);
+  }
+
+  get nowPlaying(): Track | null {
+    return this.nowPlayingId != null ? this.byId.get(this.nowPlayingId) ?? null : null;
+  }
+
+  /** Always false: Surprise Me plays unplayed gems openly per settled /grill-me UX. */
+  get blind(): boolean {
+    return false;
+  }
+}
+
+export const store = new Store();
+
+export async function loadLibrary(): Promise<void> {
+  const tracks = await api.listTracks();
+  store.tracks = tracks;
+  store.byId = new Map(tracks.map((t) => [t.id, t]));
+  store.emit("tracks");
+}
+
+function syncQueueNext() {
+  const n = store.queue[store.queueIndex + 1];
+  api.queueNext(n ?? null).catch((e) => toast(String(e)));
+}
+
+export async function playFrom(ids: string[], index: number): Promise<void> {
+  if (!ids.length) return;
+  store.queue = ids.slice();
+  store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
+  store.omakase = null;
+  await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+}
+
+/** Inserts `ids` right after the current queue position (and re-arms gapless next). */
+export function enqueueAfterCurrent(ids: string[]) {
+  if (store.queueIndex < 0) {
+    void playFrom(ids, 0);
+    return;
+  }
+  store.queue.splice(store.queueIndex + 1, 0, ...ids);
+  syncQueueNext();
+}
+
+export async function next(): Promise<void> {
+  if (store.queueIndex + 1 < store.queue.length) {
+    store.queueIndex++;
+    await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+  }
+}
+
+export async function prev(): Promise<void> {
+  if (store.positionMs > 3000 || store.queueIndex <= 0) {
+    await api.seek(0);
+    return;
+  }
+  store.queueIndex--;
+  await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+}
+
+export async function togglePlay(): Promise<void> {
+  if (store.nowPlayingId == null) {
+    const ids = store.visibleIds.length ? store.visibleIds : store.tracks.map((t) => t.id);
+    await playFrom(ids, 0);
+    return;
+  }
+  await api.transport("toggle");
+}
+
+export async function surpriseMe(): Promise<void> {
+  const pick = await api.surpriseMe(store.nowPlayingId).catch((e) => {
+    toast(String(e));
+    return null;
+  });
+  if (!pick) return;
+  store.omakase = { sessionId: pick.session_id, trackId: pick.track_id, revealed: true };
+  store.queue = [pick.track_id];
+  store.queueIndex = 0;
+  store.emit("nowplaying");
+}
+
+export async function revealOmakase(): Promise<void> {
+  if (!store.omakase || store.omakase.revealed) return;
+  store.omakase.revealed = true;
+  await api.revealOmakase(store.omakase.sessionId).catch(() => null);
+  store.emit("nowplaying");
+}
+
+/** Thumbs: 5.0★ / 0.5★, toggling off clears. Omakase ratings go through the session. */
+export async function rate(kind: "up" | "down"): Promise<void> {
+  const t = store.nowPlaying;
+  if (!t) return;
+  const stars = kind === "up" ? 5 : 0.5;
+  if (store.omakase && store.omakase.trackId === t.id) {
+    if (!store.omakase.revealed) {
+      toast("Reveal the track before rating it");
+      return;
+    }
+    await api.rateOmakase(store.omakase.sessionId, stars);
+    t.rating = stars;
+  } else {
+    const nextStars = t.rating === stars ? null : stars;
+    await api.rateTrack(t.id, nextStars);
+    t.rating = nextStars;
+  }
+  store.emit("nowplaying");
+  store.emit("tracks-meta");
+}
+
+export function initStoreEvents(): void {
+  on("audio://status", (s) => {
+    store.status = s;
+    if (s.duration_ms != null) store.durationMs = s.duration_ms;
+    store.emit("status");
+  });
+  on("audio://position", (p) => {
+    store.positionMs = p.positionMs;
+    store.durationMs = p.durationMs;
+    store.emit("position");
+  });
+  on("audio://track-started", (e) => {
+    store.nowPlayingId = e.trackId;
+    store.positionMs = 0;
+    store.durationMs = store.byId.get(e.trackId)?.duration_ms ?? null;
+    const idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));
+    if (idx >= 0) store.queueIndex = idx;
+    else {
+      store.queue = [e.trackId];
+      store.queueIndex = 0;
+    }
+    if (e.omakaseSession) {
+      if (!store.omakase || store.omakase.sessionId !== e.omakaseSession) {
+        store.omakase = { sessionId: e.omakaseSession, trackId: e.trackId, revealed: true };
+      }
+    } else if (store.omakase && store.omakase.trackId !== e.trackId) {
+      store.omakase = null;
+    }
+    syncQueueNext();
+    store.emit("nowplaying");
+  });
+  on("audio://track-ended", (e) => {
+    const t = store.byId.get(e.trackId);
+    if (t && (e.completed || e.listenedMs >= 30000 || (e.durationMs > 0 && e.listenedMs / e.durationMs >= 0.5))) {
+      t.play_count += 1;
+      store.emit("tracks-meta");
+    }
+  });
+  on("audio://spectrum", (bands) => {
+    store.spectrum = bands;
+  });
+  on("audio://media-key", (k) => void (k === "next" ? next() : prev()));
+  on("audio://error", (e) => toast(e, "error"));
+}
+
+// ---------------------------------------------------------------------------- toast
+
+let toastHost: HTMLElement | null = null;
+
+export function toast(message: string, kind: "info" | "error" = "info"): void {
+  if (!toastHost) {
+    toastHost = document.createElement("div");
+    toastHost.className = "toasts";
+    toastHost.setAttribute("role", "status");
+    toastHost.setAttribute("aria-live", "polite");
+    document.body.append(toastHost);
+  }
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  toastHost.append(el);
+  setTimeout(() => el.classList.add("out"), 3600);
+  setTimeout(() => el.remove(), 4000);
+}
+
+// ---------------------------------------------------------------------------- formatting
+
+export function fmtTime(ms: number | null | undefined): string {
+  if (ms == null || !isFinite(ms)) return "–:––";
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+export function fmtRate(hz: number | null | undefined): string {
+  if (!hz) return "–";
+  const k = hz / 1000;
+  return `${Number.isInteger(k) ? k : k.toFixed(1)} kHz`;
+}
+
+export function codecLabel(codec: string | null | undefined, path?: string): string {
+  const c = (codec ?? path?.split(".").pop() ?? "").toLowerCase();
+  if (!c) return "—";
+  if (c.startsWith("pcm") || c === "wav") return "WAV";
+  return c.toUpperCase();
+}

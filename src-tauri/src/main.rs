@@ -1,0 +1,80 @@
+// Release builds use the GUI subsystem; `--verify-stage2` re-attaches to the parent console.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod commands;
+mod core_client;
+mod db;
+mod paths;
+mod verify;
+
+use std::sync::mpsc;
+
+use commands::AppState;
+
+fn attach_parent_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--verify-stage2") {
+        attach_parent_console();
+        let code = verify::run();
+        std::process::exit(code);
+    }
+
+    let (evt_tx, evt_rx) = mpsc::channel();
+    let engine = audio::engine::spawn(evt_tx);
+    let core = core_client::CoreClient::new();
+    let state = AppState::new(engine.clone(), core.clone());
+
+    tauri::Builder::default()
+        .manage(state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            {
+                let handle = handle.clone();
+                std::thread::Builder::new()
+                    .name("engine-events".into())
+                    .spawn(move || commands::forward_engine_events(handle, evt_rx))?;
+            }
+            core.spawn_boot(handle);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_tracks,
+            commands::list_scenes,
+            commands::list_playlists,
+            commands::load_cover_atlas,
+            commands::load_waveform_peaks,
+            commands::get_diagnostics,
+            commands::play_track,
+            commands::queue_next,
+            commands::transport,
+            commands::seek,
+            commands::set_volume,
+            commands::set_pitch,
+            commands::set_dac_lock,
+            commands::engine_status,
+            commands::rate_track,
+            commands::surprise_me,
+            commands::reveal_omakase,
+            commands::rate_omakase,
+            commands::stage_roulette,
+            commands::semantic_search,
+            commands::geodesic,
+            commands::core_sync,
+            commands::core_status,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build music-deck")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = engine.send(audio::engine::EngineCmd::Shutdown);
+            }
+        });
+}
