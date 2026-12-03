@@ -491,21 +491,31 @@ export class LibraryView {
     );
   }
 
-  private facetOf(t: Track): string {
+  private facetsOf(t: Track): string[] {
     const v = this.facetMode === "genre" ? t.genre : this.facetMode === "scene" ? t.scene : t.label;
-    return v?.trim() || "—";
+    const raw = v?.trim();
+    if (!raw) return ["—"];
+    if (this.facetMode === "label") return [raw];
+    const toks = Array.from(new Set(raw.split(";").map((s) => s.trim()).filter(Boolean)));
+    return toks.length ? toks : ["—"];
   }
 
-  private artistOf(t: Track): string {
-    const v = this.artistMode === "moniker" ? t.moniker ?? t.artist : t.creator ?? t.moniker ?? t.artist;
-    return v?.trim() || "—";
+  private artistsOf(t: Track): string[] {
+    if (this.artistMode === "creator") {
+      const raw = (t.creator ?? t.moniker ?? t.artist)?.trim();
+      if (!raw) return ["—"];
+      const toks = Array.from(new Set(raw.split(" · ").map((s) => s.trim()).filter(Boolean)));
+      return toks.length ? toks : ["—"];
+    }
+    return [(t.moniker ?? t.artist)?.trim() || "—"];
   }
 
-  private group(src: Track[], keyOf: (t: Track) => string, allLabel: string): CascadeItem[] {
+  private group(src: Track[], keysOf: (t: Track) => string[], allLabel: string): CascadeItem[] {
     const m = new Map<string, number>();
     for (const t of src) {
-      const k = keyOf(t);
-      m.set(k, (m.get(k) ?? 0) + 1);
+      for (const k of keysOf(t)) {
+        m.set(k, (m.get(k) ?? 0) + 1);
+      }
     }
     const items = [...m.entries()].map(([k, n]) => ({ key: k, label: k, count: n }));
     items.sort((a, b) => collator.compare(a.label, b.label));
@@ -523,14 +533,14 @@ export class LibraryView {
     }
 
     // Column 1: Genre | Scene | Label
-    const facetItems = this.group(base, (t) => this.facetOf(t), `All ${this.facetMode}s`);
+    const facetItems = this.group(base, (t) => this.facetsOf(t), `All ${this.facetMode}s`);
     if (this.facetSel != null && !facetItems.some((i) => i.key === this.facetSel)) this.facetSel = null;
-    const f1 = this.facetSel == null ? base : base.filter((t) => this.facetOf(t) === this.facetSel);
+    const f1 = this.facetSel == null ? base : base.filter((t) => this.facetsOf(t).includes(this.facetSel!));
 
     // Column 2: Artist (Moniker | Creator)
-    const artistItems = this.group(f1, (t) => this.artistOf(t), "All artists");
+    const artistItems = this.group(f1, (t) => this.artistsOf(t), "All artists");
     if (this.artistSel != null && !artistItems.some((i) => i.key === this.artistSel)) this.artistSel = null;
-    const f2 = this.artistSel == null ? f1 : f1.filter((t) => this.artistOf(t) === this.artistSel);
+    const f2 = this.artistSel == null ? f1 : f1.filter((t) => this.artistsOf(t).includes(this.artistSel!));
 
     // Column 3: Album (All | Unheard Gems)
     const albums = new Map<string, { label: string; sub: string; tracks: Track[] }>();

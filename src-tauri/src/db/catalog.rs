@@ -103,11 +103,16 @@ SELECT
   t.track_number,
   r.release_year,
   t.genre,
-  (SELECT sc.display_name FROM scene_members sm
+  (SELECT GROUP_CONCAT(dn, '; ') FROM (
+     SELECT DISTINCT sc.display_name AS dn
+     FROM scene_members sm
      JOIN scenes sc ON sc.scene_id = sm.scene_id
      WHERE (sm.member_type = 'moniker' AND sm.member_id = m.moniker_id)
-        OR (sm.member_type = 'creator' AND sm.member_id = c.creator_id)
-     LIMIT 1),
+        OR (sm.member_type = 'creator' AND sm.member_id IN (
+              SELECT cm2.creator_id FROM creator_monikers cm2 WHERE cm2.moniker_id = m.moniker_id
+            ))
+     ORDER BY sc.display_name
+   )),
   l.name,
   COALESCE(m.canonical_name, 'Unknown Artist'),
   COALESCE(GROUP_CONCAT(c.display_name, ' · '), m.canonical_name, 'Unknown Artist'),
