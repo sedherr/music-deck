@@ -353,10 +353,11 @@ pub async fn geodesic(
         id.to_string()
     };
 
+    let want_len = hops.unwrap_or(7).max(1) + 1;
     let q_from = snap_indexed(&from);
     let q_to = snap_indexed(&to);
     let core = state.core.clone();
-    let raw_path = core.geodesic(&q_from, &q_to, hops.unwrap_or(8), avoid).await?;
+    let raw_path = core.geodesic(&q_from, &q_to, want_len - 1, avoid).await?;
 
     let mut out = Vec::with_capacity(raw_path.len() + 2);
     let mut seen = HashSet::new();
@@ -370,7 +371,7 @@ pub async fn geodesic(
         push_unique(from.clone(), &mut out, &mut seen);
     }
     for id in raw_path {
-        if !by_id.contains_key(&id) || id == from || id == to {
+        if !by_id.contains_key(&id) || id == from || id == to || id == q_from || id == q_to {
             continue;
         }
         if avoid && ratings.get(&id).copied().is_some_and(|r| r <= 1.0) {
@@ -380,6 +381,9 @@ pub async fn geodesic(
     }
     if by_id.contains_key(&to) {
         push_unique(to, &mut out, &mut seen);
+    }
+    while out.len() > want_len && out.len() > 2 {
+        out.remove(out.len() / 2);
     }
     Ok(out)
 }

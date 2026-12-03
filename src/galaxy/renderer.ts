@@ -10,12 +10,6 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { atlasBitmapMip } from "../covers";
 import type { StarNode } from "./data";
 
-export interface LensState {
-  beacons: boolean;
-  gems: boolean;
-  dimRepelled: boolean;
-}
-
 const MAX_COVERS = 160;
 const ATLAS_COUNT = 7;
 
@@ -192,7 +186,7 @@ export class GalaxyRenderer {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           float dist = max(4.0, -mv.z);
           float boost = 1.0 + aHighlight * 0.85;
-          gl_PointSize = clamp((aSize * boost * 210.0 * uPixelRatio) / dist, 1.6, 36.0);
+          gl_PointSize = clamp((aSize * boost * 255.0 * uPixelRatio) / dist, 2.1, 38.0);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -204,8 +198,8 @@ export class GalaxyRenderer {
           vec2 uv = gl_PointCoord - 0.5;
           float d = length(uv) * 2.0;
           if (d > 1.0) discard;
-          float core = exp(-d * d * 7.0);
-          float halo = exp(-d * 3.0) * 0.45;
+          float core = exp(-d * d * 5.8);
+          float halo = exp(-d * 2.8) * 0.50;
           float spike = 0.0;
           if (vHighlight > 0.5 || vColor.r > 0.97) {
             spike = (exp(-abs(uv.x) * 28.0) + exp(-abs(uv.y) * 28.0)) * (1.0 - d) * 0.45;
@@ -222,7 +216,6 @@ export class GalaxyRenderer {
   }
 
   updateVisibility(
-    lens: LensState,
     spotlightSet: Set<number> | null,
     searchSet: Set<string> | null,
     nowPlayingId: string | null,
@@ -232,12 +225,8 @@ export class GalaxyRenderer {
     const n = this.nodes.length;
     for (let i = 0; i < n; i++) {
       const s = this.nodes[i];
-      let a = 0.82;
-      let h = 0.0;
-
-      if (lens.dimRepelled && s.isRepelled) a *= 0.22;
-      if (lens.beacons && !s.isBeacon) a *= 0.28;
-      if (lens.gems && !s.isUnheardGem) a *= 0.22;
+      let a = s.isBeacon ? 1.0 : s.isRepelled ? 0.18 : 0.90;
+      let h = s.isBeacon ? 0.45 : s.isUnheardGem ? 0.18 : 0.0;
 
       if (spotlightSet) {
         if (spotlightSet.has(i)) {
@@ -285,24 +274,42 @@ export class GalaxyRenderer {
     }
     if (nodes.length < 2) return;
 
-    const pts = nodes.map((n) => new THREE.Vector3(n.x, n.y, n.z));
-    const curve = new THREE.CatmullRomCurve3(pts);
-    const tubeGeo = new THREE.TubeGeometry(curve, Math.max(32, nodes.length * 16), 0.14, 8, false);
-    const tubeMat = new THREE.MeshBasicMaterial({
-      color: 0xe8c66a,
-      transparent: true,
-      opacity: 0.85,
-    });
-    this.pathGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+    const rawPts = nodes.map((n) => new THREE.Vector3(n.x, n.y, n.z));
+    const dedupPts: THREE.Vector3[] = [];
+    for (const p of rawPts) {
+      if (!dedupPts.length || dedupPts[dedupPts.length - 1].distanceTo(p) >= 0.35) {
+        dedupPts.push(p);
+      }
+    }
+    if (dedupPts.length >= 2) {
+      const controlPts: THREE.Vector3[] = [dedupPts[0]];
+      for (let i = 0; i < dedupPts.length - 1; i++) {
+        const p0 = dedupPts[i];
+        const p1 = dedupPts[i + 1];
+        const mid = p0.clone().lerp(p1, 0.5);
+        mid.y += Math.min(5.5, p0.distanceTo(p1) * 0.13);
+        controlPts.push(mid, p1);
+      }
+      const curve = new THREE.CatmullRomCurve3(controlPts, false, "centripetal", 0.5);
+      const tubeGeo = new THREE.TubeGeometry(curve, Math.max(48, dedupPts.length * 20), 0.075, 8, false);
+      const tubeMat = new THREE.MeshBasicMaterial({
+        color: 0xf2d479,
+        transparent: true,
+        opacity: 0.82,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      this.pathGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+    }
 
-    const ringGeo = new THREE.RingGeometry(0.42, 0.58, 24);
+    const ringGeo = new THREE.RingGeometry(0.24, 0.35, 24);
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.88,
     });
-    for (const p of pts) {
+    for (const p of rawPts) {
       const m = new THREE.Mesh(ringGeo, ringMat);
       m.position.copy(p);
       m.lookAt(this.camera.position);
@@ -319,14 +326,37 @@ export class GalaxyRenderer {
       }
     }
     if (memberNodes.length < 2) return;
-    const sample = memberNodes.slice(0, 48);
+    const sample = memberNodes.slice().sort((a, b) => b.magnitude - a.magnitude).slice(0, 120);
+    const maxD2 = 7.5 * 7.5;
+    const seenPairs = new Set<string>();
     const pts: number[] = [];
-    for (let i = 0; i < sample.length - 1; i++) {
-      pts.push(sample[i].x, sample[i].y, sample[i].z, sample[i + 1].x, sample[i + 1].y, sample[i + 1].z);
+
+    for (let i = 0; i < sample.length; i++) {
+      const a = sample[i];
+      const nbrs: { j: number; d2: number }[] = [];
+      for (let j = 0; j < sample.length; j++) {
+        if (i === j) continue;
+        const b = sample[j];
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const dz = a.z - b.z;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 0.04 && d2 <= maxD2) nbrs.push({ j, d2 });
+      }
+      nbrs.sort((u, v) => u.d2 - v.d2);
+      for (const { j } of nbrs.slice(0, 2)) {
+        const lo = Math.min(i, j);
+        const hi = Math.max(i, j);
+        const key = `${lo}:${hi}`;
+        if (seenPairs.has(key)) continue;
+        seenPairs.add(key);
+        pts.push(sample[lo].x, sample[lo].y, sample[lo].z, sample[hi].x, sample[hi].y, sample[hi].z);
+      }
     }
+    if (!pts.length) return;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    const mat = new THREE.LineBasicMaterial({ color: 0x7aa2f7, transparent: true, opacity: 0.18 });
+    const mat = new THREE.LineBasicMaterial({ color: 0x8fb4ff, transparent: true, opacity: 0.24 });
     this.spotlightGroup.add(new THREE.LineSegments(geo, mat));
   }
 

@@ -5,7 +5,7 @@ import { drawCover } from "../covers";
 import { enqueueAfterCurrent, playFrom, store, toast } from "../store";
 import { buildGalaxyDataset, type GalaxyDataset, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
-import { GalaxyRenderer, type LensState } from "../galaxy/renderer";
+import { GalaxyRenderer } from "../galaxy/renderer";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -28,7 +28,6 @@ export class GalaxyView {
   private active = false;
   private viewMode: "tracks" | "albums" = "tracks";
   private labelMode: LandmarkMode = "auto";
-  private lens: LensState = { beacons: false, gems: false, dimRepelled: true };
   private followPlaying = true;
   private auditionLatched = false;
   private altHeld = false;
@@ -42,9 +41,8 @@ export class GalaxyView {
   private previewingId: string | null = null;
   private lastDacToastAt = 0;
 
-  private pathAnchors: StarNode[] = [];
-  private pathHops = 8;
-  private pathAvoidNeg = true;
+  private bridgeEndpoints: [string, string] | null = null;
+  private pathTrackCount = 8;
   private pathTracks: Track[] = [];
   private pathOffline = false;
 
@@ -71,9 +69,6 @@ export class GalaxyView {
               <option value="off">Off</option>
             </select>
           </label>
-          <button type="button" class="gx-pill" id="gx-lens-beacons" aria-pressed="false">5.0★ beacons</button>
-          <button type="button" class="gx-pill" id="gx-lens-gems" aria-pressed="false">Unheard gems</button>
-          <button type="button" class="gx-pill" id="gx-lens-repel" aria-pressed="true">Dim 0.5★</button>
         </div>
 
         <div class="galaxy-bar">
@@ -117,7 +112,7 @@ export class GalaxyView {
     store.sub("tracks-meta", () => this.refreshVisibility());
     store.sub("nowplaying", () => {
       this.refreshVisibility();
-      if (this.active && this.followPlaying && store.nowPlayingId && !this.pathAnchors.length) {
+      if (this.active && this.followPlaying && store.nowPlayingId && !this.bridgeEndpoints) {
         this.focusTrack(store.nowPlayingId, false);
       }
     });
@@ -186,12 +181,21 @@ export class GalaxyView {
   private refreshVisibility() {
     if (!this.renderer) return;
     const pathIds = this.pathTracks.length ? new Set(this.pathTracks.map((t) => t.id)) : null;
-    this.renderer.updateVisibility(this.lens, this.spotlightSet, this.searchSet, store.nowPlayingId, pathIds);
+    this.renderer.updateVisibility(this.spotlightSet, this.searchSet, store.nowPlayingId, pathIds);
   }
 
   private onFrame(cam: any, dist: number) {
     const list = this.viewMode === "tracks" ? this.landmarksByMode.tracks : this.landmarksByMode.albums;
-    const visible = projectLandmarks(list, this.labelMode, cam, dist, this.stageEl.clientWidth, this.stageEl.clientHeight);
+    const visible = projectLandmarks(
+      list,
+      this.labelMode,
+      cam,
+      dist,
+      this.stageEl.clientWidth,
+      this.stageEl.clientHeight,
+      Boolean(this.spotlight),
+      Boolean(this.bridgeEndpoints),
+    );
     for (let i = 0; i < this.labelPool.length; i++) {
       const btn = this.labelPool[i];
       const item = visible[i];
@@ -257,18 +261,6 @@ export class GalaxyView {
     labelSel.addEventListener("change", () => {
       this.labelMode = labelSel.value as LandmarkMode;
     });
-
-    const bindLens = (sel: string, key: keyof LensState) => {
-      const b = this.el.querySelector<HTMLButtonElement>(sel)!;
-      b.addEventListener("click", () => {
-        this.lens[key] = !this.lens[key];
-        b.setAttribute("aria-pressed", String(this.lens[key]));
-        this.refreshVisibility();
-      });
-    };
-    bindLens("#gx-lens-beacons", "beacons");
-    bindLens("#gx-lens-gems", "gems");
-    bindLens("#gx-lens-repel", "dimRepelled");
 
     const btnAudition = this.el.querySelector<HTMLButtonElement>("#gx-audition")!;
     btnAudition.addEventListener("click", () => {
@@ -401,10 +393,9 @@ export class GalaxyView {
   private renderStarCard(node: StarNode, px: number, py: number) {
     const t = node.track;
     const canBridgeNow = store.nowPlayingId != null && store.nowPlayingId !== t.id;
-    const hasStart = this.pathAnchors.length > 0;
     const rect = this.stageEl.getBoundingClientRect();
     const left = Math.min(Math.max(12, px + 14), Math.max(12, rect.width - 310));
-    const top = Math.min(Math.max(56, py - 20), Math.max(56, rect.height - 230));
+    const top = Math.min(Math.max(56, py - 20), Math.max(56, rect.height - 200));
 
     this.starCard.hidden = false;
     this.starCard.style.left = `${left}px`;
@@ -422,9 +413,7 @@ export class GalaxyView {
       <div class="gx-sc-actions">
         <button type="button" class="gx-sc-btn primary" id="gx-sc-play">Play</button>
         <button type="button" class="gx-sc-btn" id="gx-sc-bridge" ${canBridgeNow ? "" : "disabled"}>Bridge from playing</button>
-        <button type="button" class="gx-sc-btn" id="gx-sc-path">${hasStart ? "Add stop" : "Start path here"}</button>
         <button type="button" class="gx-sc-btn" id="gx-sc-next">Queue next</button>
-        <button type="button" class="gx-sc-btn" id="gx-sc-jar">Sample Jar</button>
       </div>
     `;
 
@@ -437,27 +426,12 @@ export class GalaxyView {
       enqueueAfterCurrent(node.trackIds);
       toast(`Queued next: ${t.title}`);
     });
-    this.starCard.querySelector("#gx-sc-jar")?.addEventListener("click", () => {
-      void api.stageRoulette(t.id, "track").then(() => toast(`Saved to Sample Jar: ${t.title}`)).catch((e) => toast(String(e), "error"));
-    });
     this.starCard.querySelector("#gx-sc-bridge")?.addEventListener("click", () => {
       const curId = store.nowPlayingId;
       if (!curId || !this.dataset) return;
-      const curNode =
-        (this.viewMode === "tracks" ? this.dataset.trackById.get(curId) : this.dataset.albumByTrackId.get(curId)) ??
-        this.dataset.trackById.get(curId);
-      if (!curNode) return;
-      this.pathAnchors = [curNode, node];
+      this.bridgeEndpoints = [curId, node.id];
+      this.closeStarCard();
       void this.buildGeodesicPath();
-    });
-    this.starCard.querySelector("#gx-sc-path")?.addEventListener("click", () => {
-      this.pathAnchors.push(node);
-      if (this.pathAnchors.length >= 2) {
-        void this.buildGeodesicPath();
-      } else {
-        this.renderPathStrip();
-        toast(`Path start: ${t.title}. Click another star to connect.`);
-      }
     });
   }
 
@@ -466,30 +440,21 @@ export class GalaxyView {
   }
 
   private async buildGeodesicPath() {
-    if (this.pathAnchors.length < 2 || !this.dataset) return;
-    const legs = this.pathAnchors.length - 1;
-    const perLeg = Math.max(3, Math.round(this.pathHops / legs));
-    const combined: string[] = [];
+    if (!this.bridgeEndpoints || !this.dataset) return;
+    const [fromId, toId] = this.bridgeEndpoints;
+    const hops = Math.max(1, this.pathTrackCount - 1);
     this.pathOffline = false;
-
-    for (let i = 0; i < legs; i++) {
-      const a = this.pathAnchors[i];
-      const b = this.pathAnchors[i + 1];
-      try {
-        const seg = await api.geodesic(a.id, b.id, perLeg, this.pathAvoidNeg);
-        for (const id of seg) {
-          if (combined[combined.length - 1] !== id) combined.push(id);
-        }
-      } catch {
-        this.pathOffline = true;
-        const seg = this.offlineBridge(a, b, perLeg);
-        for (const id of seg) {
-          if (combined[combined.length - 1] !== id) combined.push(id);
-        }
-      }
+    let ids: string[];
+    try {
+      ids = await api.geodesic(fromId, toId, hops, true);
+    } catch {
+      this.pathOffline = true;
+      const a = this.dataset.trackById.get(fromId);
+      const b = this.dataset.trackById.get(toId);
+      ids = a && b ? this.offlineBridge(a, b, hops) : [fromId, toId];
     }
 
-    this.pathTracks = combined.map((id) => store.byId.get(id)).filter((t): t is Track => Boolean(t));
+    this.pathTracks = ids.map((id) => store.byId.get(id)).filter((t): t is Track => Boolean(t));
     const nodes = this.pathTracks
       .map((t) =>
         this.viewMode === "tracks" ? this.dataset!.trackById.get(t.id) : this.dataset!.albumByTrackId.get(t.id),
@@ -513,8 +478,7 @@ export class GalaxyView {
       let best: StarNode | null = null;
       let bestD2 = Infinity;
       for (const n of pool) {
-        if (used.has(n.id)) continue;
-        if (this.pathAvoidNeg && n.isRepelled) continue;
+        if (used.has(n.id) || n.isRepelled) continue;
         const d2 = (n.x - tx) ** 2 + (n.y - ty) ** 2 + (n.z - tz) ** 2;
         if (d2 < bestD2) {
           bestD2 = d2;
@@ -531,33 +495,30 @@ export class GalaxyView {
   }
 
   private renderPathStrip() {
-    if (!this.pathAnchors.length) {
+    if (!this.bridgeEndpoints) {
       this.pathStrip.hidden = true;
       return;
     }
     this.pathStrip.hidden = false;
-    const hopsOpts = [4, 6, 8, 12, 16]
-      .map((n) => `<option value="${n}" ${this.pathHops === n ? "selected" : ""}>${n} hops</option>`)
+    const countOpts = [6, 8, 12, 16]
+      .map((n) => `<option value="${n}" ${this.pathTrackCount === n ? "selected" : ""}>${n} tracks</option>`)
       .join("");
 
-    const chips = this.pathTracks.length
-      ? this.pathTracks
-          .map(
-            (t, i) => `
-          <div class="gx-hop-chip" data-i="${i}">
+    const chips = this.pathTracks
+      .map(
+        (t, i) => `
+          <div class="gx-hop-chip" data-tid="${esc(t.id)}">
             <span class="gx-hop-num">${i + 1}</span>
-            <span class="gx-hop-txt">${esc(t.title)}</span>
+            <span class="gx-hop-txt">${esc(t.title)} <span class="gx-hop-art">· ${esc(t.artist)}</span></span>
             <button type="button" class="gx-hop-rm" data-rm="${i}" aria-label="Remove ${esc(t.title)}">×</button>
           </div>`,
-          )
-          .join("")
-      : `<span class="muted">Select a destination star to draw the flight path.</span>`;
+      )
+      .join("");
 
     this.pathStrip.innerHTML = `
       <div class="gx-ps-head">
         <span class="gx-ps-title">Flight path${this.pathOffline ? " (Offline bridge)" : ""}</span>
-        <select id="gx-ps-hops" class="gx-select">${hopsOpts}</select>
-        <button type="button" class="gx-pill" id="gx-ps-avoid" aria-pressed="${this.pathAvoidNeg}">Avoid 0.5★</button>
+        <select id="gx-ps-hops" class="gx-select" aria-label="Track count">${countOpts}</select>
         <div class="gx-ps-actions">
           <button type="button" class="gx-sc-btn" id="gx-ps-bridge" ${this.pathTracks.length ? "" : "disabled"}>Bridge after current</button>
           <button type="button" class="gx-sc-btn primary" id="gx-ps-play" ${this.pathTracks.length ? "" : "disabled"}>Play journey</button>
@@ -568,11 +529,7 @@ export class GalaxyView {
     `;
 
     this.pathStrip.querySelector<HTMLSelectElement>("#gx-ps-hops")?.addEventListener("change", (e) => {
-      this.pathHops = Number((e.target as HTMLSelectElement).value);
-      void this.buildGeodesicPath();
-    });
-    this.pathStrip.querySelector("#gx-ps-avoid")?.addEventListener("click", () => {
-      this.pathAvoidNeg = !this.pathAvoidNeg;
+      this.pathTrackCount = Number((e.target as HTMLSelectElement).value);
       void this.buildGeodesicPath();
     });
     this.pathStrip.querySelector("#gx-ps-bridge")?.addEventListener("click", () => {
@@ -588,11 +545,18 @@ export class GalaxyView {
       if (ids.length) void playFrom(ids, 0);
     });
     this.pathStrip.querySelector("#gx-ps-clear")?.addEventListener("click", () => {
-      this.pathAnchors = [];
+      this.bridgeEndpoints = null;
       this.pathTracks = [];
       this.renderer?.setGeodesicPath([]);
       this.refreshVisibility();
       this.renderPathStrip();
+    });
+    this.pathStrip.querySelectorAll<HTMLElement>(".gx-hop-chip").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).closest("[data-rm]")) return;
+        const tid = chip.dataset.tid;
+        if (tid) this.focusTrack(tid, false);
+      });
     });
     this.pathStrip.querySelectorAll<HTMLButtonElement>("[data-rm]").forEach((btn) => {
       btn.addEventListener("click", () => {

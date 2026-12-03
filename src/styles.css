@@ -1741,3 +1741,19 @@ kbd {
 .gx-hop-rm:hover {
   color: var(--text);
 }
+
+.gx-hop-chip {
+  cursor: pointer;
+  max-width: 240px;
+}
+
+.gx-hop-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gx-hop-art {
+  color: var(--text-3);
+  font-weight: 400;
+}

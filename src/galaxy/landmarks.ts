@@ -30,6 +30,8 @@ export function buildLandmarks(nodes: StarNode[]): Landmark[] {
     b.albums.add(albumKey);
   };
 
+  const UMBRELLA_T1 = new Set(["electronic", "stage & screen"]);
+
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     const t = n.track;
@@ -37,13 +39,13 @@ export function buildLandmarks(nodes: StarNode[]): Landmark[] {
     if (t.scene) {
       for (const s of t.scene.split(";")) {
         const clean = s.trim();
-        if (clean) add(`t1:${clean.toLowerCase()}`, clean, 1, i, ak);
+        if (clean && !UMBRELLA_T1.has(clean.toLowerCase())) add(`t1:${clean.toLowerCase()}`, clean, 1, i, ak);
       }
     }
     if (t.genre) {
       for (const g of t.genre.split(";")) {
         const clean = g.trim();
-        if (clean) add(`t1:${clean.toLowerCase()}`, clean, 1, i, ak);
+        if (clean && !UMBRELLA_T1.has(clean.toLowerCase())) add(`t1:${clean.toLowerCase()}`, clean, 1, i, ak);
       }
     }
     if (t.label) {
@@ -121,6 +123,8 @@ export function projectLandmarks(
   camDist: number,
   width: number,
   height: number,
+  hasSpotlight = false,
+  hasPathStrip = false,
 ): ProjectedLandmark[] {
   if (mode === "off" || width <= 0 || height <= 0) return [];
 
@@ -147,7 +151,9 @@ export function projectLandmarks(
 
     const sx = (_v.x * 0.5 + 0.5) * width;
     const sy = (-_v.y * 0.5 + 0.5) * height;
-    if (sx < 40 || sx > width - 40 || sy < 52 || sy > height - 48) continue;
+    const bottomSafe = hasPathStrip ? height - 118 : height - 42;
+    if (sx < 40 || sx > width - 40 || sy < 62 || sy > bottomSafe) continue;
+    if (hasSpotlight && sy < 104 && Math.abs(sx - width * 0.5) < 230) continue;
 
     const w = Math.min(200, lm.label.length * 7.2 + 24);
     const h = 24;

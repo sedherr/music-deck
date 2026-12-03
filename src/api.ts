@@ -496,9 +496,18 @@ function createPreviewBackend(): Backend {
       }));
     },
     geodesic: ({ from, to, hops }) => {
-      const out: number[] = [];
-      for (let i = 1; i < (hops ?? 8); i++) out.push(1 + Math.floor(rand() * tracks.length));
-      return [from, ...out, to];
+      const targetLen = Math.max(2, (hops ?? 7) + 1);
+      const out: string[] = [String(from)];
+      const used = new Set<string>([String(from), String(to)]);
+      while (out.length < targetLen - 1) {
+        const cand = String(1 + Math.floor(rand() * tracks.length));
+        if (!used.has(cand)) {
+          used.add(cand);
+          out.push(cand);
+        }
+      }
+      out.push(String(to));
+      return out;
     },
     core_sync: () => ({ preview: true }),
     core_status: () => ({ reachable: false, ws_connected: false, last_sync: null, last_sync_at: null, last_error: "preview" }),
