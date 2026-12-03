@@ -128,7 +128,7 @@ export interface EventMap {
   "audio://track-started": TrackStartedEvent;
   "audio://track-ended": TrackEndedEvent;
   "audio://spectrum": number[];
-  "audio://media-key": "next" | "previous";
+  "audio://media-key": "next" | "previous" | "toggle";
   "audio://error": string;
   "core://event": unknown;
   "core://sync": unknown;

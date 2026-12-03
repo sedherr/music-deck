@@ -6,6 +6,7 @@ import { drawCover } from "./covers";
 import { icons } from "./icons";
 import {
   codecLabel,
+  dispatchMediaKey,
   fmtRate,
   fmtTime,
   initStoreEvents,
@@ -66,9 +67,9 @@ app.innerHTML = `
   </div>
 
   <div class="pb-left">
-    <button type="button" class="tbtn" id="btn-prev" aria-label="Previous" title="Previous (Ctrl+←)">${icons.prev}</button>
-    <button type="button" class="tbtn tbtn-play" id="btn-play" aria-label="Play" title="Play / Pause (Space)">${icons.play}</button>
-    <button type="button" class="tbtn" id="btn-next" aria-label="Next" title="Next (Ctrl+→)">${icons.next}</button>
+    <button type="button" class="tbtn" id="btn-prev" aria-label="Previous" title="Previous (F9 / Ctrl+←)">${icons.prev}</button>
+    <button type="button" class="tbtn tbtn-play" id="btn-play" aria-label="Play" title="Play / Pause (F10 / Space)">${icons.play}</button>
+    <button type="button" class="tbtn" id="btn-next" aria-label="Next" title="Next (F11 / Ctrl+→)">${icons.next}</button>
     <button type="button" class="surprise" id="btn-surprise" aria-label="Surprise me" title="Surprise me — Blind Omakase">${icons.sparkle}</button>
     <span class="pb-time"><span id="t-elapsed">0:00</span><span class="pb-time-sep"> / </span><span id="t-total">0:00</span></span>
   </div>
@@ -636,6 +637,23 @@ volume.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------------------- keyboard
 
 document.addEventListener("keydown", (e) => {
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+    if (e.key === "F9") {
+      e.preventDefault();
+      dispatchMediaKey("previous");
+      return;
+    }
+    if (e.key === "F10") {
+      e.preventDefault();
+      dispatchMediaKey("toggle");
+      return;
+    }
+    if (e.key === "F11") {
+      e.preventDefault();
+      dispatchMediaKey("next");
+      return;
+    }
+  }
   const target = e.target as HTMLElement;
   const typing = target.matches("input:not([type=range]), textarea, [contenteditable]");
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {

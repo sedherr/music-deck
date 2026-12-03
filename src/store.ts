@@ -141,6 +141,17 @@ export async function rate(kind: "up" | "down"): Promise<void> {
   store.emit("tracks-meta");
 }
 
+let lastMediaKeyAt = 0;
+
+export function dispatchMediaKey(k: "next" | "previous" | "toggle"): void {
+  const now = performance.now();
+  if (now - lastMediaKeyAt < 120) return;
+  lastMediaKeyAt = now;
+  if (k === "next") void next();
+  else if (k === "previous") void prev();
+  else void togglePlay();
+}
+
 export function initStoreEvents(): void {
   on("audio://status", (s) => {
     store.status = s;
@@ -182,7 +193,7 @@ export function initStoreEvents(): void {
   on("audio://spectrum", (bands) => {
     store.spectrum = bands;
   });
-  on("audio://media-key", (k) => void (k === "next" ? next() : prev()));
+  on("audio://media-key", dispatchMediaKey);
   on("audio://error", (e) => toast(e, "error"));
 }
 

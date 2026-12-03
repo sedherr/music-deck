@@ -5,6 +5,7 @@ mod audio;
 mod commands;
 mod core_client;
 mod db;
+mod hotkeys;
 mod paths;
 mod verify;
 
@@ -42,7 +43,8 @@ fn main() {
                     .name("engine-events".into())
                     .spawn(move || commands::forward_engine_events(handle, evt_rx))?;
             }
-            core.spawn_boot(handle);
+            core.spawn_boot(handle.clone());
+            hotkeys::spawn(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
