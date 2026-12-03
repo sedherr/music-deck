@@ -207,6 +207,8 @@ export class LibraryView {
   private albumList!: VirtualList<CascadeItem>;
   private cascadeHeads: Record<string, HTMLElement> = {};
 
+  private lastFollowedId: string | null = null;
+
   constructor() {
     // Rail
     const rail = h("aside", "rail", { "aria-label": "Playlists and cover" });
@@ -257,6 +259,17 @@ export class LibraryView {
       else this.table.invalidate();
     });
     store.sub("nowplaying", () => {
+      const pid = store.nowPlayingId ?? null;
+      if (pid && pid !== this.lastFollowedId) {
+        this.lastFollowedId = pid;
+        this.selectedId = pid;
+        const idx = this.rows.findIndex((t) => t.id === pid);
+        if (idx >= 0) {
+          this.table.scrollToIndex(idx, true);
+        } else {
+          this.revealTrack(pid);
+        }
+      }
       this.table.invalidate();
       this.paintCover();
     });
