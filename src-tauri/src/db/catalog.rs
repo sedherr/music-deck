@@ -3,7 +3,7 @@
 //! Opened with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `busy_timeout(5000ms)` and
 //! `PRAGMA query_only=1`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -50,6 +50,33 @@ pub struct Track {
     pub play_count: i64,
     /// Merged from telemetry (`track_ratings.stars`).
     pub rating: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RadioCatalogRow {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub release_id: Option<String>,
+    pub duration_ms: i64,
+    pub sample_rate: Option<i64>,
+    pub bit_depth: Option<i64>,
+    pub cue_start_sample: Option<u64>,
+    pub cue_end_sample: Option<u64>,
+    pub bpm: Option<f64>,
+    pub camelot_key: Option<String>,
+    pub tuning_cents_offset: Option<f64>,
+    pub lufs_integrated: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub downbeats_json: Option<String>,
+    pub vocal_presence_curve: Vec<u8>,
+    pub taste_prior: Option<f64>,
+    pub nearest_neg_pole_sim: Option<f64>,
+    pub scene: Option<String>,
+    pub label: Option<String>,
+    pub binge_cohort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +128,23 @@ pub struct Catalog {
     conn: Connection,
     pub schema: Schema,
 }
+
+const TRACK_SCENE_UNION_SQL: &str = "
+  (SELECT GROUP_CONCAT(dn, '; ') FROM (
+     SELECT DISTINCT sc.display_name AS dn
+     FROM scene_members sm
+     JOIN scenes sc ON sc.scene_id = sm.scene_id
+     WHERE (sm.member_type = 'moniker' AND sm.member_id = m.moniker_id)
+        OR (sm.member_type = 'creator' AND sm.member_id IN (
+              SELECT cm2.creator_id FROM creator_monikers cm2 WHERE cm2.moniker_id = m.moniker_id
+            ))
+     UNION
+     SELECT DISTINCT sc2.display_name AS dn
+     FROM track_scenes ts
+     JOIN scenes sc2 ON sc2.scene_id = ts.scene_id
+     WHERE ts.track_id = t.track_id
+     ORDER BY dn
+   ))";
 
 const TRACK_SELECT: &str = "
 SELECT
@@ -171,7 +215,16 @@ impl Catalog {
     }
 
     pub fn tracks(&self) -> Result<Vec<Track>, String> {
-        let sql = format!("{TRACK_SELECT} GROUP BY t.track_id ORDER BY COALESCE(m.canonical_name, ''), COALESCE(r.title, ''), COALESCE(t.track_number, 0), t.track_id");
+        let base = if self.schema.tables.contains_key("track_scenes") {
+            TRACK_SELECT.replacen(
+                "(SELECT GROUP_CONCAT(dn, '; ') FROM (\n     SELECT DISTINCT sc.display_name AS dn\n     FROM scene_members sm\n     JOIN scenes sc ON sc.scene_id = sm.scene_id\n     WHERE (sm.member_type = 'moniker' AND sm.member_id = m.moniker_id)\n        OR (sm.member_type = 'creator' AND sm.member_id IN (\n              SELECT cm2.creator_id FROM creator_monikers cm2 WHERE cm2.moniker_id = m.moniker_id\n            ))\n     ORDER BY sc.display_name\n   ))",
+                TRACK_SCENE_UNION_SQL,
+                1,
+            )
+        } else {
+            TRACK_SELECT.to_string()
+        };
+        let sql = format!("{base} GROUP BY t.track_id ORDER BY COALESCE(m.canonical_name, ''), COALESCE(r.title, ''), COALESCE(t.track_number, 0), t.track_id");
         let mut st = self.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         let rows = st.query_map([], row_to_track).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -399,40 +452,228 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let uv = s(28)?.and_then(|j| serde_json::from_str::<Vec<f64>>(&j).ok()).and_then(|v| {
         (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
     });
-    let rg_track_peak = f(22)?.map(|dbtp| 10_f64.powf(dbtp / 20.0));
-    Ok(Track {
-        id: s(0)?.unwrap_or_default(),
-        path,
-        title,
-        artist,
-        album: s(4)?.unwrap_or_default(),
-        album_artist: s(5)?,
-        track_no: n(6)?,
-        year: n(7)?.filter(|y| *y > 0),
-        genre: s(8)?,
-        scene: s(9)?,
-        label: s(10)?,
-        moniker: s(11)?,
-        creator: s(12)?,
-        duration_ms: n(13)?,
-        sample_rate: n(14)?,
-        bit_depth: n(15)?,
-        channels: n(16)?,
-        codec: s(17)?,
-        bpm: f(18)?,
-        musical_key: s(19)?,
-        dr: f(20)?,
-        rg_track_gain: f(21)?,
-        rg_track_peak,
-        cue_start_sample: n(23)?,
-        cue_end_sample: n(24)?,
-        script_variants_json: s(25)?,
-        atlas_id: n(26)?,
-        taste_prior: f(27)?,
-        atlas_uv: uv,
-        release_id: s(29)?,
-        nearest_neg_pole_sim: f(30)?,
-        play_count: 0,
-        rating: None,
-    })
-}
+        let rg_track_peak = f(22)?.map(|dbtp| 10_f64.powf(dbtp / 20.0));
+        Ok(Track {
+            id: s(0)?.unwrap_or_default(),
+            path,
+            title,
+            artist,
+            album: s(4)?.unwrap_or_default(),
+            album_artist: s(5)?,
+            track_no: n(6)?,
+            year: n(7)?.filter(|y| *y > 0),
+            genre: s(8)?,
+            scene: s(9)?,
+            label: s(10)?,
+            moniker: s(11)?,
+            creator: s(12)?,
+            duration_ms: n(13)?,
+            sample_rate: n(14)?,
+            bit_depth: n(15)?,
+            channels: n(16)?,
+            codec: s(17)?,
+            bpm: f(18)?,
+            musical_key: s(19)?,
+            dr: f(20)?,
+            rg_track_gain: f(21)?,
+            rg_track_peak,
+            cue_start_sample: n(23)?,
+            cue_end_sample: n(24)?,
+            script_variants_json: s(25)?,
+            atlas_id: n(26)?,
+            taste_prior: f(27)?,
+            atlas_uv: uv,
+            release_id: s(29)?,
+            nearest_neg_pole_sim: f(30)?,
+            play_count: 0,
+            rating: None,
+        })
+    }
+
+    const RADIO_SELECT: &str = "
+    SELECT
+      t.track_id,
+      t.canonical_path,
+      COALESCE(t.title, ''),
+      COALESCE(m.canonical_name, 'Unknown Artist'),
+      COALESCE(r.title, ''),
+      t.release_id,
+      COALESCE(t.duration_ms, 0),
+      t.sample_rate,
+      t.bit_depth,
+      CASE WHEN t.is_cue_slice = 1 THEN t.start_sample ELSE NULL END,
+      CASE WHEN t.is_cue_slice = 1 THEN t.end_sample ELSE NULL END,
+      t.bpm,
+      t.camelot_key,
+      t.tuning_cents_offset,
+      t.lufs_integrated,
+      t.true_peak_dbtp,
+      t.downbeats_json,
+      t.vocal_presence_curve,
+      t.taste_prior_score,
+      t.nearest_neg_pole_sim,
+      NULL AS scene_col,
+      l.name,
+      t.binge_cohort_date
+    FROM tracks t
+    LEFT JOIN releases r ON r.release_id = t.release_id
+    LEFT JOIN monikers m ON m.moniker_id = r.moniker_id
+    LEFT JOIN labels l ON l.label_id = r.label_id
+    ";
+
+    fn row_to_radio(r: &rusqlite::Row<'_>) -> rusqlite::Result<RadioCatalogRow> {
+        let s = |i: usize| -> rusqlite::Result<Option<String>> { Ok(v_str(r.get_ref(i)?)) };
+        let n = |i: usize| -> rusqlite::Result<Option<i64>> { Ok(v_i64(r.get_ref(i)?)) };
+        let f = |i: usize| -> rusqlite::Result<Option<f64>> { Ok(v_f64(r.get_ref(i)?)) };
+        let vox = match r.get_ref(17)? {
+            rusqlite::types::ValueRef::Blob(b) => b.to_vec(),
+            _ => Vec::new(),
+        };
+        Ok(RadioCatalogRow {
+            id: s(0)?.unwrap_or_default(),
+            path: s(1)?.unwrap_or_default(),
+            title: s(2)?.unwrap_or_default(),
+            artist: s(3)?.unwrap_or_default(),
+            album: s(4)?.unwrap_or_default(),
+            release_id: s(5)?,
+            duration_ms: n(6)?.unwrap_or(0),
+            sample_rate: n(7)?,
+            bit_depth: n(8)?,
+            cue_start_sample: n(9)?.filter(|v| *v >= 0).map(|v| v as u64),
+            cue_end_sample: n(10)?.filter(|v| *v > 0).map(|v| v as u64),
+            bpm: f(11)?,
+            camelot_key: s(12)?,
+            tuning_cents_offset: f(13)?,
+            lufs_integrated: f(14)?,
+            true_peak_dbtp: f(15)?,
+            downbeats_json: s(16)?,
+            vocal_presence_curve: vox,
+            taste_prior: f(18)?,
+            nearest_neg_pole_sim: f(19)?,
+            scene: s(20)?,
+            label: s(21)?,
+            binge_cohort: s(22)?,
+        })
+    }
+
+    impl Catalog {
+        pub fn radio_candidates(&self) -> Result<Vec<RadioCatalogRow>, String> {
+            let sql = format!("{} WHERE t.bpm IS NOT NULL AND t.camelot_key IS NOT NULL AND COALESCE(t.duration_ms, 0) >= 45000", RADIO_SELECT);
+            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = st.query_map([], row_to_radio).map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        }
+
+        pub fn radio_track(&self, id: &str) -> Result<Option<RadioCatalogRow>, String> {
+            let sql = format!("{} WHERE t.track_id = ?1", RADIO_SELECT);
+            let mut st = self.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+            let mut rows = st.query_map(params![id], row_to_radio).map_err(|e| e.to_string())?;
+            rows.next().transpose().map_err(|e| e.to_string())
+        }
+
+        pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<Value, String> {
+            let mut scenes = Vec::new();
+            if self.schema.tables.contains_key("track_scenes") {
+                let mut st = self.conn.prepare(
+                    "SELECT sc.scene_id, sc.display_name, COUNT(DISTINCT ts.track_id) AS c
+                     FROM scenes sc JOIN track_scenes ts ON ts.scene_id = sc.scene_id
+                     GROUP BY sc.scene_id HAVING c >= 15 ORDER BY c DESC"
+                ).map_err(|e| e.to_string())?;
+                for row in st.query_map([], |r| Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "label": r.get::<_, String>(1)?,
+                    "count": r.get::<_, i64>(2)?,
+                }))).map_err(|e| e.to_string())?.flatten() {
+                    scenes.push(row);
+                }
+            }
+            let mut labels = Vec::new();
+            {
+                let mut st = self.conn.prepare(
+                    "SELECT l.name, COUNT(*) AS c
+                     FROM tracks t JOIN releases r ON r.release_id = t.release_id JOIN labels l ON l.label_id = r.label_id
+                     WHERE l.name IS NOT NULL AND trim(l.name) != ''
+                     GROUP BY l.name HAVING c >= 20 ORDER BY c DESC LIMIT 30"
+                ).map_err(|e| e.to_string())?;
+                for row in st.query_map([], |r| {
+                    let name: String = r.get(0)?;
+                    Ok(serde_json::json!({ "id": name, "label": name, "count": r.get::<_, i64>(1)? }))
+                }).map_err(|e| e.to_string())?.flatten() {
+                    labels.push(row);
+                }
+            }
+            let mut cohorts = Vec::new();
+            {
+                let mut st = self.conn.prepare(
+                    "SELECT t.binge_cohort_date, t.track_id FROM tracks t WHERE t.binge_cohort_date IS NOT NULL AND trim(t.binge_cohort_date) != ''"
+                ).map_err(|e| e.to_string())?;
+                let mut counts: HashMap<String, (i64, i64)> = HashMap::new();
+                for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?.flatten() {
+                    let entry = counts.entry(row.0).or_insert((0, 0));
+                    entry.0 += 1;
+                    if play_counts.get(&row.1).copied().unwrap_or(0) == 0 {
+                        entry.1 += 1;
+                    }
+                }
+                let mut list: Vec<_> = counts.into_iter().collect();
+                list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+                for (c, (tot, unh)) in list.into_iter().take(24) {
+                    cohorts.push(serde_json::json!({ "id": c, "label": c, "count": tot, "unheard_count": unh }));
+                }
+            }
+            Ok(serde_json::json!({ "scenes": scenes, "labels": labels, "cohorts": cohorts }))
+        }
+
+        pub fn bar_window_for_position(&self, track_id: &str, pos_ms: u64, bars: u32) -> (i64, i64) {
+            let row: Option<(Option<f64>, Option<i64>, Option<String>)> = self.conn.query_row(
+                "SELECT bpm, duration_ms, downbeats_json FROM tracks WHERE track_id = ?1",
+                params![track_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).ok();
+            let Some((bpm, dur_ms, db_json)) = row else {
+                return (0, bars as i64);
+            };
+            let pos_s = pos_ms as f64 / 1000.0;
+            if let Some(j) = db_json {
+                if let Ok(mut dbs) = serde_json::from_str::<Vec<f64>>(&j) {
+                    if !dbs.is_empty() {
+                        let dur_s = dur_ms.unwrap_or(0) as f64 / 1000.0;
+                        let t_origin = (dur_s * 0.5 - 30.0).max(0.0);
+                        for d in &mut dbs {
+                            *d += t_origin;
+                        }
+                        let bar_idx = dbs.iter().position(|&d| d >= pos_s).unwrap_or(dbs.len().saturating_sub(1)) as i64;
+                        return (bar_idx.max(0), bar_idx.max(0) + bars as i64);
+                    }
+                }
+            }
+            let bar_s = 240.0 / bpm.unwrap_or(120.0).max(40.0);
+            let bar_idx = (pos_s / bar_s).floor().max(0.0) as i64;
+            (bar_idx, bar_idx + bars as i64)
+        }
+
+        pub fn banned_and_anchor_seeds(&self) -> Result<(HashSet<String>, HashSet<String>), String> {
+            let mut banned = HashSet::new();
+            let mut anchors = HashSet::new();
+            let mut st = self
+                .conn
+                .prepare(
+                    "SELECT t.track_id, ps.rating_stars
+                     FROM preference_seeds ps
+                     JOIN tracks t ON ps.matched_track_id = t.track_id
+                        OR (ps.matched_release_id IS NOT NULL AND ps.matched_release_id = t.release_id)",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                if row.1 <= 1.0 {
+                    banned.insert(row.0);
+                } else if row.1 >= 4.5 {
+                    anchors.insert(row.0);
+                }
+            }
+            Ok((banned, anchors))
+        }
+    }

@@ -9,6 +9,9 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::audio::engine::{EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
+use crate::audio::radio::{
+    plan_arc_sqlite, PreparedDeckTrack, RadioArcItem, RadioDeckAction, RadioParams, RadioStatePayload,
+};
 use crate::core_client::{CoreClient, CoreStatus, SearchHit};
 use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
@@ -286,7 +289,17 @@ pub fn stage_roulette(
     end_ms: Option<i64>,
 ) -> R<String> {
     let kind = kind.unwrap_or_else(|| "track".into());
-    state.with_telemetry(|t| t.stage_roulette(&track_id, &kind, start_ms, end_ms))
+    let (start_bar, end_bar) = if kind.starts_with("radio") || start_ms.is_some() {
+        let pos = start_ms.unwrap_or(0).max(0) as u64;
+        let (sb, eb) = state
+            .with_catalog(|c| Ok(c.bar_window_for_position(&track_id, pos, 8)))
+            .unwrap_or((0, 8));
+        (Some(sb), Some(eb))
+    } else {
+        (None, None)
+    };
+    let _ = end_ms;
+    state.with_telemetry(|t| t.stage_roulette(&track_id, &kind, start_bar, end_bar))
 }
 
 // ------------------------------------------------------------------ music-core
@@ -399,6 +412,134 @@ pub fn core_status(state: State<'_, AppState>) -> CoreStatus {
     state.core.snapshot()
 }
 
+// ------------------------------------------------------------------ pirate radio
+
+async fn plan_arc_with_fallback(
+    state: &AppState,
+    params: &RadioParams,
+    horizon: usize,
+    current_track_id: Option<&str>,
+    current_pitch_pct: Option<f32>,
+    current_half_time: bool,
+    exclude_ids: &[String],
+    disliked_track_id: Option<&str>,
+) -> R<(String, Vec<RadioArcItem>)> {
+    let body = json!({
+        "station": params.station,
+        "crate_type": params.crate_type,
+        "crate_value": params.crate_value,
+        "seed_track_id": params.seed_track_id,
+        "seed_query": params.seed_query,
+        "current_track_id": current_track_id,
+        "current_pitch_pct": current_pitch_pct,
+        "current_half_time": current_half_time,
+        "screw_bias_pct": params.screw_bias_pct,
+        "arc_drift": params.arc_drift,
+        "anchor_gravity": params.anchor_gravity,
+        "unheard_ratio": params.unheard_ratio,
+        "horizon": horizon,
+        "exclude_track_ids": exclude_ids,
+        "disliked_track_id": disliked_track_id,
+    });
+    if let Ok(v) = state.core.plan_radio_arc(body).await {
+        if let Some(arr) = v.get("arc").and_then(|x| serde_json::from_value::<Vec<RadioArcItem>>(x.clone()).ok()) {
+            if !arr.is_empty() {
+                let planner = v.get("planner").and_then(|x| x.as_str()).unwrap_or("clap_beam").to_string();
+                return Ok((planner, arr));
+            }
+        }
+    }
+    let (candidates, mut banned, mut anchors) = state.with_catalog(|c| {
+        let cand = c.radio_candidates()?;
+        let (b, a) = c.banned_and_anchor_seeds().unwrap_or_default();
+        Ok((cand, b, a))
+    })?;
+    for id in exclude_ids {
+        banned.insert(id.clone());
+    }
+    if let Some(did) = disliked_track_id {
+        banned.insert(did.to_string());
+    }
+    let (counts, ratings) = state.with_telemetry(|t| Ok((t.play_counts()?, t.ratings()?))).unwrap_or_default();
+    for (tid, stars) in ratings {
+        if stars <= 1.0 {
+            banned.insert(tid);
+        } else if stars >= 4.5 {
+            anchors.insert(tid);
+        }
+    }
+    let arc = plan_arc_sqlite(
+        &candidates,
+        &banned,
+        &anchors,
+        &counts,
+        params,
+        current_track_id,
+        current_pitch_pct,
+        current_half_time,
+        horizon,
+    );
+    Ok(("sqlite_fallback".into(), arc))
+}
+
+#[tauri::command]
+pub async fn radio_start(state: State<'_, AppState>, params: Option<RadioParams>) -> R<()> {
+    let p = params.unwrap_or_default();
+    let (planner, mut arc) = plan_arc_with_fallback(&state, &p, 8, None, None, false, &[], None).await?;
+    let a_meta = (!arc.is_empty()).then(|| arc.remove(0));
+    let b_meta = (!arc.is_empty()).then(|| arc.remove(0));
+    let prep = |meta: Option<RadioArcItem>| -> Option<PreparedDeckTrack> {
+        let m = meta?;
+        let row = state.with_catalog(|c| c.radio_track(&m.track_id)).ok().flatten()?;
+        let end_ms = (row.duration_ms.max(45_000) as u64).max(m.cue_out_ms.saturating_add(16_000));
+        PreparedDeckTrack::open_window(&row, m.clone(), 0, end_ms).ok()
+    };
+    let deck_a = prep(a_meta);
+    let deck_b = prep(b_meta);
+    state.engine.send(EngineCmd::RadioStart { params: p, planner, arc, deck_a, deck_b })
+}
+
+#[tauri::command]
+pub fn radio_stop(state: State<'_, AppState>) -> R<()> {
+    state.engine.send(EngineCmd::RadioStop)
+}
+
+#[tauri::command]
+pub async fn radio_update_params(state: State<'_, AppState>, params: RadioParams) -> R<()> {
+    let (planner, arc) = plan_arc_with_fallback(&state, &params, 6, None, None, false, &[], None).await?;
+    state.engine.send(EngineCmd::RadioSetArc { params, planner, arc })
+}
+
+#[tauri::command]
+pub fn radio_deck_control(state: State<'_, AppState>, action: RadioDeckAction) -> R<()> {
+    if let RadioDeckAction::DislikeCut { track_id: Some(ref tid) } = action {
+        let _ = state.with_telemetry(|t| t.rate_track(tid, Some(0.5), "pirate_radio"));
+    }
+    state.engine.send(EngineCmd::RadioDeckAction(action))
+}
+
+#[tauri::command]
+pub fn radio_status(state: State<'_, AppState>) -> RadioStatePayload {
+    state.engine.radio_status()
+}
+
+#[tauri::command]
+pub fn load_radio_peaks(state: State<'_, AppState>, track_id: String) -> R<Response> {
+    if let Some(peaks) = state.engine.deck_peaks(&track_id) {
+        return Ok(Response::new((*peaks).clone()));
+    }
+    Ok(Response::new(state.with_catalog(|c| c.load_waveform_peaks(&track_id))?))
+}
+
+#[tauri::command]
+pub async fn list_radio_crates(state: State<'_, AppState>) -> R<Value> {
+    if let Ok(v) = state.core.radio_crates().await {
+        return Ok(v);
+    }
+    let counts = state.with_telemetry(|t| t.play_counts()).unwrap_or_default();
+    state.with_catalog(|c| c.list_radio_crates(&counts))
+}
+
 // ------------------------------------------------------------------ events
 
 /// Forwards engine events to the WebView and records play/skip/retention telemetry.
@@ -415,9 +556,10 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
                 );
             }
-            EngineEvent::TrackStarted { track_id, output_mode, omakase_session } => {
+            EngineEvent::TrackStarted { track_id, output_mode, omakase_session, varispeed_ratio } => {
                 let state = app.state::<AppState>();
-                match state.with_telemetry(|t| t.begin_play(&track_id, &output_mode, omakase_session.as_deref())) {
+                let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" { "pirate_radio" } else { output_mode.as_str() };
+                match state.with_telemetry(|t| t.begin_play_with_ratio(&track_id, mode, varispeed_ratio, omakase_session.as_deref())) {
                     Ok(id) => open_event = Some((track_id.clone(), id)),
                     Err(e) => state.push_log("telemetry", &e),
                 }
@@ -444,6 +586,43 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
             }
             EngineEvent::Spectrum(bands) => {
                 let _ = app.emit("audio://spectrum", bands);
+            }
+            EngineEvent::RadioState(rs) => {
+                let _ = app.emit("radio://state", rs);
+            }
+            EngineEvent::RadioNeedReplenish {
+                gen,
+                params,
+                tail_track_id,
+                tail_pitch_pct,
+                tail_half_time,
+                exclude_ids,
+                disliked_track_id,
+            } => {
+                let app2 = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app2.state::<AppState>();
+                    let replace = disliked_track_id.is_some();
+                    if let Ok((planner, arc)) = plan_arc_with_fallback(
+                        &st,
+                        &params,
+                        8,
+                        tail_track_id.as_deref(),
+                        Some(tail_pitch_pct),
+                        tail_half_time,
+                        &exclude_ids,
+                        disliked_track_id.as_deref(),
+                    )
+                    .await
+                    {
+                        let _ = st.engine.send(EngineCmd::RadioAppendArc {
+                            gen,
+                            replace,
+                            planner,
+                            arc,
+                        });
+                    }
+                });
             }
             EngineEvent::MediaKey(k) => {
                 let _ = app.emit("audio://media-key", k);

@@ -652,3 +652,255 @@ fn gate_s3_geodesic_live_and_repulsion_safe() -> Value {
     }
 }
 
+pub fn run_stage4() -> i32 {
+    use crate::audio::engine::{self, EngineCmd};
+    use crate::audio::radio::{
+        align_downbeat_phase, delta_camelot, measure_lufs, plan_arc_sqlite, PreparedDeckTrack,
+        RadioArcItem, RadioBus, RadioParams, RADIO_SR,
+    };
+    use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Type, Q_BUTTERWORTH_F32};
+
+    let started = Instant::now();
+    let cat = match Catalog::open() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", json!({ "stage": 4, "pass": false, "error": e }));
+            return 1;
+        }
+    };
+    let (banned, anchors) = cat.banned_and_anchor_seeds().unwrap_or_default();
+    let candidates = match cat.radio_candidates() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", json!({ "stage": 4, "pass": false, "error": e }));
+            return 1;
+        }
+    };
+    let by_id: std::collections::HashMap<String, _> = candidates.iter().map(|r| (r.id.clone(), r)).collect();
+    let play_counts = Telemetry::open().and_then(|t| t.play_counts()).unwrap_or_default();
+
+    let params = RadioParams::default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = core_client::CoreClient::new();
+    let mut arc: Vec<RadioArcItem> = rt
+        .block_on(core.plan_radio_arc(json!({ "station": "screw", "horizon": 105 })))
+        .ok()
+        .and_then(|v| serde_json::from_value(v.get("arc")?.clone()).ok())
+        .unwrap_or_default();
+    let planner = if arc.len() >= 101 { "clap_beam" } else { "sqlite_fallback" };
+    if arc.len() < 101 {
+        arc = plan_arc_sqlite(&candidates, &banned, &anchors, &play_counts, &params, None, None, false, 105);
+    }
+
+    let fallback_arc = plan_arc_sqlite(&candidates, &banned, &anchors, &play_counts, &params, None, None, false, 16);
+    let fallback_ok = fallback_arc.len() >= 10 && fallback_arc.iter().all(|x| !banned.contains(&x.track_id));
+
+    let mut max_tp_dbtp = -120.0f32;
+    let mut max_lufs_delta = 0.0f32;
+    let mut max_phase_err_ms = 0.0f64;
+    let mut max_sub120_db = -120.0f32;
+    let mut max_vocal_overlap = 0.0f32;
+    let mut all_camelot_ok = true;
+    let mut zero_banned = true;
+    let mut tested = 0usize;
+
+    let lp120 = Coefficients::<f32>::from_params(Type::LowPass, (RADIO_SR as f32).hz(), 120.0f32.hz(), Q_BUTTERWORTH_F32).unwrap();
+
+    for w in arc.windows(2) {
+        if tested >= 100 {
+            break;
+        }
+        let (a_meta, b_meta) = (&w[0], &w[1]);
+        if banned.contains(&a_meta.track_id) || banned.contains(&b_meta.track_id) {
+            zero_banned = false;
+        }
+        if !b_meta.needs_bumper && delta_camelot(&a_meta.shifted_key, &b_meta.shifted_key) > 1 {
+            all_camelot_ok = false;
+        }
+        let (Some(ra), Some(rb)) = (by_id.get(&a_meta.track_id), by_id.get(&b_meta.track_id)) else {
+            continue;
+        };
+        let a_start = a_meta.cue_out_ms.saturating_sub(14_000);
+        let a_end = a_meta.cue_out_ms.saturating_add(14_000);
+        let b_start = b_meta.cue_in_ms.saturating_sub(2000);
+        let b_end = b_meta.cue_in_ms.saturating_add(20_000);
+        let (Ok(pa), Ok(pb)) = (
+            PreparedDeckTrack::open_window(ra, a_meta.clone(), a_start, a_end),
+            PreparedDeckTrack::open_window(rb, b_meta.clone(), b_start, b_end),
+        ) else {
+            continue;
+        };
+
+        let mut bus = RadioBus::new();
+        bus.deck_a.pitch_pct = a_meta.pitch_pct;
+        bus.deck_a.half_time = a_meta.half_time;
+        bus.deck_b.pitch_pct = b_meta.pitch_pct;
+        bus.deck_b.half_time = b_meta.half_time;
+        let (aligned_b, phase_err) = align_downbeat_phase(
+            &pa,
+            bus.deck_a.ratio(),
+            &pb,
+            bus.deck_b.ratio(),
+            a_meta.cue_out_ms,
+            b_meta.cue_in_ms,
+        );
+        max_phase_err_ms = max_phase_err_ms.max(phase_err);
+
+        bus.deck_a.pos_frames = (a_meta.cue_out_ms.saturating_sub(4000) as f64 * RADIO_SR as f64) / 1000.0;
+        bus.deck_b.pos_frames = aligned_b;
+        bus.deck_a.track = Some(pa);
+        bus.deck_b.track = Some(pb);
+
+        // Pre-warm 1.0s so filters & AGC settle
+        for _ in 0..RADIO_SR as usize {
+            let _ = bus.render_frame();
+        }
+
+        let pre_n = RADIO_SR as usize * 3;
+        let xfade_n = RADIO_SR as usize * 6;
+        let post_n = RADIO_SR as usize * 3;
+        let mut pre_pcm = Vec::with_capacity(pre_n * 2);
+        let mut xfade_pcm = Vec::with_capacity(xfade_n * 2);
+        let mut post_pcm = Vec::with_capacity(post_n * 2);
+        let mut vox_sum = 0.0f32;
+
+        for _ in 0..pre_n {
+            let (l, r, _) = bus.render_frame();
+            pre_pcm.push(l);
+            pre_pcm.push(r);
+        }
+        let a_xf_start = bus.deck_a.pos_frames;
+        let b_xf_start = bus.deck_b.pos_frames;
+        bus.agc = crate::audio::radio::BroadcastAgc::new(RADIO_SR);
+        bus.auto_xfade = true;
+        bus.xfade_pos = 0;
+        bus.xfade_len = xfade_n;
+        for _ in 0..xfade_n {
+            let (l, r, vox) = bus.render_frame();
+            xfade_pcm.push(l);
+            xfade_pcm.push(r);
+            vox_sum += vox;
+        }
+        bus.auto_xfade = false;
+        bus.crossfader = 1.0;
+        bus.bass_owner = 'B';
+        for _ in 0..post_n {
+            let (l, r, _) = bus.render_frame();
+            post_pcm.push(l);
+            post_pcm.push(r);
+        }
+
+        // Solo-A and Solo-B over the exact same crossfade window for true <120 Hz summing overshoot
+        let mut solo_a_pcm = Vec::with_capacity(xfade_n * 2);
+        let mut solo_b_pcm = Vec::with_capacity(xfade_n * 2);
+        bus.auto_xfade = false;
+        bus.agc = crate::audio::radio::BroadcastAgc::new(RADIO_SR);
+        bus.crossfader = 0.0;
+        bus.bass_owner = 'A';
+        bus.bass_blend = 0.0;
+        bus.deck_a.pos_frames = a_xf_start;
+        for _ in 0..xfade_n {
+            let (l, r, _) = bus.render_frame();
+            solo_a_pcm.push(l);
+            solo_a_pcm.push(r);
+        }
+        bus.crossfader = 1.0;
+        bus.bass_owner = 'B';
+        bus.bass_blend = 1.0;
+        bus.deck_b.pos_frames = b_xf_start;
+        for _ in 0..xfade_n {
+            let (l, r, _) = bus.render_frame();
+            solo_b_pcm.push(l);
+            solo_b_pcm.push(r);
+        }
+
+        let peak = pre_pcm
+            .iter()
+            .chain(xfade_pcm.iter())
+            .chain(post_pcm.iter())
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        let tp_db = 20.0 * peak.max(1e-6).log10();
+        max_tp_dbtp = max_tp_dbtp.max(tp_db);
+
+        let l_pre = measure_lufs(&pre_pcm, RADIO_SR);
+        let l_xf = measure_lufs(&xfade_pcm, RADIO_SR);
+        let l_post = measure_lufs(&post_pcm, RADIO_SR);
+        if l_pre > -55.0 && l_xf > -55.0 && l_post > -55.0 {
+            max_lufs_delta = max_lufs_delta.max((l_xf - l_pre).abs()).max((l_post - l_pre).abs());
+        }
+
+        let low_rms = |pcm: &[f32]| -> f32 {
+            let mut f1 = DirectForm2Transposed::<f32>::new(lp120);
+            let mut f2 = DirectForm2Transposed::<f32>::new(lp120);
+            let mut sq = 0.0f64;
+            let n = (pcm.len() / 2).max(1);
+            for i in 0..n {
+                let m = 0.5 * (pcm[i * 2] + pcm[i * 2 + 1]);
+                let lo = f2.run(f1.run(m));
+                sq += (lo * lo) as f64;
+            }
+            ((sq / n as f64).sqrt() as f32).max(1e-6)
+        };
+        let ref_low = low_rms(&solo_a_pcm).max(low_rms(&solo_b_pcm));
+        if ref_low > 0.003 {
+            let sub_over = 20.0 * (low_rms(&xfade_pcm) / ref_low).log10();
+            max_sub120_db = max_sub120_db.max(sub_over);
+        }
+        max_vocal_overlap = max_vocal_overlap.max(vox_sum / xfade_n.max(1) as f32);
+        tested += 1;
+    }
+
+    // DAC lock restore check
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let handle = engine::spawn(evt_tx);
+    let _ = handle.send(EngineCmd::SetDacLock(true));
+    thread::sleep(Duration::from_millis(80));
+    let _ = handle.send(EngineCmd::RadioStart {
+        params: params.clone(),
+        planner: planner.into(),
+        arc: Vec::new(),
+        deck_a: None,
+        deck_b: None,
+    });
+    thread::sleep(Duration::from_millis(120));
+    let unlocked_during_radio = !handle.status().dac_locked;
+    let _ = handle.send(EngineCmd::RadioStop);
+    thread::sleep(Duration::from_millis(80));
+    let restored_after_radio = handle.status().dac_locked;
+    let _ = handle.send(EngineCmd::Shutdown);
+    let dac_ok = unlocked_during_radio && restored_after_radio;
+
+    let pass = tested >= 100
+        && fallback_ok
+        && max_tp_dbtp <= -0.8
+        && max_lufs_delta <= 1.5
+        && max_phase_err_ms < 25.0
+        && max_sub120_db <= 1.0
+        && all_camelot_ok
+        && max_vocal_overlap < 0.15
+        && zero_banned
+        && dac_ok;
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "stage": 4,
+            "pass": pass,
+            "planner": planner,
+            "transitions_tested": tested,
+            "fallback_ok": fallback_ok,
+            "max_true_peak_dbtp": (max_tp_dbtp * 100.0).round() / 100.0,
+            "max_loudness_delta_lu": (max_lufs_delta * 100.0).round() / 100.0,
+            "max_downbeat_phase_err_ms": (max_phase_err_ms * 100.0).round() / 100.0,
+            "max_sub120_overshoot_db": (max_sub120_db * 100.0).round() / 100.0,
+            "all_harmonic_delta_camelot_le_1": all_camelot_ok,
+            "max_vocal_overlap": (max_vocal_overlap * 1000.0).round() / 1000.0,
+            "zero_05star_tracks": zero_banned,
+            "single_dac_owner_preserved": dac_ok,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+        .unwrap_or_default()
+    );
+    if pass { 0 } else { 1 }
+}
+

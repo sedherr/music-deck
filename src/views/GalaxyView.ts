@@ -2,7 +2,7 @@
 
 import { api, type Track } from "../api";
 import { drawCover } from "../covers";
-import { enqueueAfterCurrent, playFrom, store, toast } from "../store";
+import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store, toast } from "../store";
 import { buildGalaxyDataset, type GalaxyDataset, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
 import { GalaxyRenderer } from "../galaxy/renderer";
@@ -45,6 +45,8 @@ export class GalaxyView {
   private lastDacToastAt = 0;
 
   private bridgeEndpoints: [string, string] | null = null;
+  /** Signature of the DJ Mode trail last pushed to the renderer ("" = none drawn). */
+  private radioTrailSig = "";
   private pathTrackCount = 8;
   private pathTracks: Track[] = [];
   private pathOffline = false;
@@ -123,6 +125,7 @@ export class GalaxyView {
     this.bindControls();
     store.sub("tracks", () => void this.rebuildDataset());
     store.sub("tracks-meta", () => this.refreshVisibility());
+    store.sub("radio", () => this.syncRadioTrail());
     store.sub("nowplaying", () => {
       this.refreshVisibility();
       if (this.active && this.followPlaying && store.nowPlayingId && !this.bridgeEndpoints) {
@@ -149,6 +152,10 @@ export class GalaxyView {
     }
     this.renderer?.setActive(on);
     if (!on) this.stopPreviewNow();
+    else {
+      this.radioTrailSig = "";
+      this.syncRadioTrail();
+    }
   }
 
   setSearchMatches(ids: string[], query: string) {
@@ -181,6 +188,37 @@ export class GalaxyView {
       albums: buildLandmarks(this.dataset.albums),
     };
     if (this.renderer) this.applyMode();
+    this.radioTrailSig = "";
+    this.syncRadioTrail();
+  }
+
+  /** While DJ Mode is on air (and no manual bridge is shown), draw on-air → cued → arc as a trail. */
+  private syncRadioTrail() {
+    if (!this.renderer || !this.dataset) return;
+    if (this.bridgeEndpoints) {
+      this.radioTrailSig = ""; // the bridge owns the path; redraw the trail once it is cleared
+      return;
+    }
+    const rs = store.radio;
+    if (!rs?.active) {
+      if (this.radioTrailSig) {
+        this.radioTrailSig = "";
+        this.renderer.setGeodesicPath([]);
+      }
+      return;
+    }
+    const onAir = rs.active_deck === "B" ? rs.deck_b : rs.deck_a;
+    const cued = rs.active_deck === "B" ? rs.deck_a : rs.deck_b;
+    const ids = [onAir.track_id, cued.track_id, ...rs.queue.map((q) => q.track_id)].filter((x): x is string => Boolean(x));
+    const nodes: StarNode[] = [];
+    for (const id of ids) {
+      const n = this.viewMode === "tracks" ? this.dataset.trackById.get(id) : this.dataset.albumByTrackId.get(id);
+      if (n && nodes[nodes.length - 1] !== n) nodes.push(n);
+    }
+    const sig = `${this.viewMode}|${nodes.map((n) => n.index).join(",")}`;
+    if (sig === this.radioTrailSig) return;
+    this.radioTrailSig = sig;
+    this.renderer.setGeodesicPath(nodes);
   }
 
   private applyMode() {
@@ -239,11 +277,17 @@ export class GalaxyView {
       <span class="gx-sp-title">${esc(lm.label)}</span>
       <span class="gx-sp-meta">${lm.albumCount} albums · ${lm.count} ${this.viewMode}</span>
       <button type="button" class="gx-sp-btn" id="gx-sp-play">Play</button>
+      <button type="button" class="gx-sp-btn" id="gx-sp-radio">Start DJ set</button>
       <button type="button" class="gx-sp-btn" id="gx-sp-clear" aria-label="Clear spotlight">Clear</button>
     `;
     this.spotlightPill.querySelector("#gx-sp-play")?.addEventListener("click", () => {
       const ids = members.flatMap((m) => m.trackIds);
       if (ids.length) void playFrom(ids, 0);
+    });
+    this.spotlightPill.querySelector("#gx-sp-radio")?.addEventListener("click", () => {
+      if (lm.tier === 2) void startRadioWithCrate("label", lm.label);
+      else if (lm.tier === 1) void startRadioWithCrate("scene", lm.label);
+      else if (members[0]) void startRadioFromTrack(members[0].track.id);
     });
     this.spotlightPill.querySelector("#gx-sp-clear")?.addEventListener("click", () => this.clearSpotlight(true));
   }
@@ -266,6 +310,7 @@ export class GalaxyView {
       btnAlbums.setAttribute("aria-pressed", String(m === "albums"));
       this.closeStarCard();
       this.applyMode();
+      this.syncRadioTrail();
     };
     btnTracks.addEventListener("click", () => setGranularity("tracks"));
     btnAlbums.addEventListener("click", () => setGranularity("albums"));
@@ -436,6 +481,7 @@ export class GalaxyView {
         <button type="button" class="gx-sc-btn primary" id="gx-sc-play">Play</button>
         <button type="button" class="gx-sc-btn" id="gx-sc-bridge" ${canBridgeNow ? "" : "disabled"}>Bridge from playing</button>
         <button type="button" class="gx-sc-btn" id="gx-sc-next">Queue next</button>
+        <button type="button" class="gx-sc-btn" id="gx-sc-radio">DJ Mode</button>
       </div>
     `;
 
@@ -447,6 +493,10 @@ export class GalaxyView {
     this.starCard.querySelector("#gx-sc-next")?.addEventListener("click", () => {
       enqueueAfterCurrent(node.trackIds);
       toast(`Queued next: ${t.title}`);
+    });
+    this.starCard.querySelector("#gx-sc-radio")?.addEventListener("click", () => {
+      this.closeStarCard();
+      void startRadioFromTrack(t.id);
     });
     this.starCard.querySelector("#gx-sc-bridge")?.addEventListener("click", () => {
       const curId = store.nowPlayingId;
@@ -572,6 +622,7 @@ export class GalaxyView {
       this.renderer?.setGeodesicPath([]);
       this.refreshVisibility();
       this.renderPathStrip();
+      this.syncRadioTrail();
     });
     this.pathStrip.querySelectorAll<HTMLElement>(".gx-hop-chip").forEach((chip) => {
       chip.addEventListener("click", (e) => {

@@ -15,6 +15,7 @@
 //! A 12-band spectrum is computed off-thread: the render loop pushes a mono tap into an
 //! `rtrb` SPSC ring and the analyzer thread runs `rustfft` on it.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,10 @@ use rustfft::FftPlanner;
 use serde::Serialize;
 
 use super::decoder::TrackDecoder;
+use super::radio::{
+    shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
+    RadioParams, RadioStatePayload, RADIO_PITCH_MAX, RADIO_PITCH_MIN, RADIO_SR,
+};
 use super::smtc::Smtc;
 use super::wasapi_out::{self, AudioOutput, Endpoint, OutKind};
 
@@ -63,6 +68,19 @@ pub enum EngineCmd {
     SetDacLock(bool),
     SetPreviewClip { req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32 },
     StopPreview,
+    RadioStart {
+        params: RadioParams,
+        planner: String,
+        arc: Vec<RadioArcItem>,
+        deck_a: Option<PreparedDeckTrack>,
+        deck_b: Option<PreparedDeckTrack>,
+    },
+    RadioStop,
+    RadioSetArc { params: RadioParams, planner: String, arc: Vec<RadioArcItem> },
+    RadioDeckLoaded { gen: u64, slot: char, track: Box<PreparedDeckTrack> },
+    RadioDeckLoadFailed { gen: u64, slot: char },
+    RadioAppendArc { gen: u64, replace: bool, planner: String, arc: Vec<RadioArcItem> },
+    RadioDeckAction(RadioDeckAction),
     Shutdown,
 }
 
@@ -93,9 +111,19 @@ pub struct EngineStatus {
 pub enum EngineEvent {
     Status(EngineStatus),
     Position { track_id: String, position_ms: u64, duration_ms: Option<u64> },
-    TrackStarted { track_id: String, output_mode: String, omakase_session: Option<String> },
+    TrackStarted { track_id: String, output_mode: String, omakase_session: Option<String>, varispeed_ratio: f64 },
     TrackEnded { track_id: String, listened_ms: u64, duration_ms: u64, completed: bool },
     Spectrum(Vec<f32>),
+    RadioState(RadioStatePayload),
+    RadioNeedReplenish {
+        gen: u64,
+        params: RadioParams,
+        tail_track_id: Option<String>,
+        tail_pitch_pct: f32,
+        tail_half_time: bool,
+        exclude_ids: Vec<String>,
+        disliked_track_id: Option<String>,
+    },
     MediaKey(String),
     Error(String),
 }
@@ -107,6 +135,12 @@ struct PreviewReq {
     target_sr: u32,
 }
 
+struct RadioLoadReq {
+    gen: u64,
+    slot: char,
+    meta: RadioArcItem,
+}
+
 #[derive(Clone)]
 pub struct EngineHandle {
     tx: Sender<EngineCmd>,
@@ -114,6 +148,8 @@ pub struct EngineHandle {
     preview_tx: Sender<PreviewReq>,
     preview_seq: Arc<AtomicU64>,
     spec_rate: Arc<AtomicU32>,
+    last_radio_state: Arc<Mutex<RadioStatePayload>>,
+    deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
 }
 
 impl EngineHandle {
@@ -123,6 +159,14 @@ impl EngineHandle {
 
     pub fn status(&self) -> EngineStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn radio_status(&self) -> RadioStatePayload {
+        self.last_radio_state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn deck_peaks(&self, track_id: &str) -> Option<Arc<Vec<u8>>> {
+        self.deck_peaks.lock().ok()?.1.get(track_id).cloned()
     }
 
     pub fn start_preview(&self, track: PlayableTrack, start_ratio: f32) -> Result<(), String> {
@@ -152,11 +196,14 @@ impl EngineHandle {
 pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<EngineCmd>();
     let (preview_tx, preview_rx) = mpsc::channel::<PreviewReq>();
+    let (radio_load_tx, radio_load_rx) = mpsc::channel::<RadioLoadReq>();
     let status = Arc::new(Mutex::new(EngineStatus { volume: 0.8, mode: "Shared".into(), ..Default::default() }));
     let (prod, cons) = RingBuffer::<f32>::new(1 << 15);
     let rate = Arc::new(AtomicU32::new(44_100));
     let playing = Arc::new(AtomicBool::new(false));
     let preview_seq = Arc::new(AtomicU64::new(0));
+    let last_radio_state = Arc::new(Mutex::new(RadioStatePayload::default()));
+    let deck_peaks = Arc::new(Mutex::new((VecDeque::<String>::with_capacity(32), HashMap::<String, Arc<Vec<u8>>>::new())));
 
     {
         let (rate, playing, evt) = (rate.clone(), playing.clone(), evt_tx.clone());
@@ -173,7 +220,21 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
             .expect("spawn preview loader");
     }
     {
-        let (status, cmd_tx, seq) = (status.clone(), tx.clone(), preview_seq.clone());
+        let (cmd_tx, peaks_map) = (tx.clone(), deck_peaks.clone());
+        thread::Builder::new()
+            .name("radio-loader".into())
+            .spawn(move || radio_loader_thread(radio_load_rx, cmd_tx, peaks_map))
+            .expect("spawn radio loader");
+    }
+    {
+        let (status, cmd_tx, seq, last_radio_for_actor, r_tx, r_peaks) = (
+            status.clone(),
+            tx.clone(),
+            preview_seq.clone(),
+            last_radio_state.clone(),
+            radio_load_tx.clone(),
+            deck_peaks.clone(),
+        );
         let rate_actor = rate.clone();
         thread::Builder::new()
             .name("audio-actor".into())
@@ -184,12 +245,12 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
                         let _ = evt_tx.send(EngineEvent::Error(format!("SMTC unavailable: {e}")));
                     })
                     .ok();
-                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq);
+                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq, last_radio_for_actor, r_tx, r_peaks);
                 engine.run(rx);
             })
             .expect("spawn audio actor");
     }
-    EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate }
+    EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate, last_radio_state, deck_peaks }
 }
 
 struct Current {
@@ -239,6 +300,23 @@ struct Engine {
     preview: Option<PreviewVoice>,
     fading_preview: Option<PreviewVoice>,
     duck_gain: f32,
+    radio_bus: Option<RadioBus>,
+    radio_params: RadioParams,
+    radio_planner: String,
+    radio_queue: Vec<RadioArcItem>,
+    prior_dac_locked: Option<bool>,
+    last_radio_state: Arc<Mutex<RadioStatePayload>>,
+    radio_load_tx: Sender<RadioLoadReq>,
+    deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
+    radio_gen: u64,
+    deck_a_loading: Option<RadioArcItem>,
+    deck_b_loading: Option<RadioArcItem>,
+    pending_drop: Option<bool>,
+    radio_replenishing: bool,
+    radio_history: VecDeque<String>,
+    radio_played: Vec<super::radio::RadioPlayedItem>,
+    peaks_seq: u64,
+    bottom_bar_deck: char,
 }
 
 fn out_channels(src: usize) -> usize {
@@ -265,6 +343,9 @@ impl Engine {
         spec_rate: Arc<AtomicU32>,
         spec_playing: Arc<AtomicBool>,
         preview_seq: Arc<AtomicU64>,
+        last_radio_state: Arc<Mutex<RadioStatePayload>>,
+        radio_load_tx: Sender<RadioLoadReq>,
+        deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
     ) -> Self {
         Self {
             evt,
@@ -298,6 +379,23 @@ impl Engine {
             preview: None,
             fading_preview: None,
             duck_gain: 1.0,
+            radio_bus: None,
+            radio_params: RadioParams::default(),
+            radio_planner: "clap_beam".into(),
+            radio_queue: Vec::new(),
+            prior_dac_locked: None,
+            last_radio_state,
+            radio_load_tx,
+            deck_peaks,
+            radio_gen: 0,
+            deck_a_loading: None,
+            deck_b_loading: None,
+            pending_drop: None,
+            radio_replenishing: false,
+            radio_history: VecDeque::with_capacity(48),
+            radio_played: Vec::new(),
+            peaks_seq: 0,
+            bottom_bar_deck: 'A',
         }
     }
 
@@ -345,6 +443,9 @@ impl Engine {
     fn handle(&mut self, cmd: EngineCmd) -> bool {
         let r: Result<(), String> = match cmd {
             EngineCmd::Load { track, autoplay } => {
+                if self.radio_bus.is_some() {
+                    self.stop_radio();
+                }
                 self.finish_current(false);
                 self.pending_switch = None;
                 match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
@@ -360,6 +461,9 @@ impl Engine {
             EngineCmd::Pause => self.set_playing(false),
             EngineCmd::Toggle => self.set_playing(!self.playing),
             EngineCmd::Stop => {
+                if self.radio_bus.is_some() {
+                    self.stop_radio();
+                }
                 self.finish_current(false);
                 self.out = None;
                 self.playing = false;
@@ -370,7 +474,7 @@ impl Engine {
             }
             EngineCmd::Seek { ms } => self.seek(ms),
             EngineCmd::SetVolume(v) => {
-                self.volume = v.clamp(0.0, 1.0);
+                self.volume = if v.is_finite() { v.clamp(0.0, 1.0) } else { self.volume };
                 Ok(())
             }
             EngineCmd::SetPitch(p) => {
@@ -381,6 +485,10 @@ impl Engine {
                 Ok(())
             }
             EngineCmd::SetDacLock(locked) => {
+                if self.radio_bus.is_some() {
+                    self.publish_status();
+                    return true;
+                }
                 self.dac_locked = locked;
                 if locked {
                     self.preview = None;
@@ -398,7 +506,99 @@ impl Engine {
                 }
                 Ok(())
             }
+            EngineCmd::RadioStart { params, planner, arc, deck_a, deck_b } => {
+                self.start_radio(params, planner, arc, deck_a, deck_b)
+            }
+            EngineCmd::RadioStop => {
+                self.stop_radio();
+                Ok(())
+            }
+            EngineCmd::RadioSetArc { params, planner, arc } => {
+                if let Some(bus) = self.radio_bus.as_mut() {
+                    bus.bumper_mode = params.bumper_mode.clone();
+                    bus.auto_chop = params.auto_chop;
+                    bus.target_solo_pitch = Some(params.screw_bias_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX));
+                }
+                self.radio_params = params;
+                self.radio_planner = planner;
+                self.radio_queue = arc;
+                self.radio_replenishing = false;
+                if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_none()) && self.deck_b_loading.is_none() {
+                    self.load_next_into_slot('B');
+                }
+                self.emit_radio_state();
+                Ok(())
+            }
+            EngineCmd::RadioDeckLoaded { gen, slot, track } => {
+                if gen == self.radio_gen {
+                    if let Some(bus) = self.radio_bus.as_mut() {
+                        if slot == 'A' {
+                            bus.deck_a.pitch_pct = track.meta.pitch_pct;
+                            bus.deck_a.half_time = track.meta.half_time;
+                            bus.deck_a.pos_frames = (track.meta.cue_in_ms as f64 * RADIO_SR as f64) / 1000.0;
+                            bus.deck_a.track = Some(*track);
+                            self.deck_a_loading = None;
+                        } else {
+                            bus.deck_b.pitch_pct = track.meta.pitch_pct;
+                            bus.deck_b.half_time = track.meta.half_time;
+                            bus.deck_b.pos_frames = (track.meta.cue_in_ms as f64 * RADIO_SR as f64) / 1000.0;
+                            bus.deck_b.track = Some(*track);
+                            self.deck_b_loading = None;
+                        }
+                        self.peaks_seq = self.peaks_seq.wrapping_add(1);
+                        if let Some(with_bumper) = self.pending_drop.take() {
+                            bus.trigger_fast_xfade(550, with_bumper);
+                        }
+                    }
+                    self.emit_radio_state();
+                    self.publish_status();
+                }
+                Ok(())
+            }
+            EngineCmd::RadioDeckLoadFailed { gen, slot } => {
+                if gen == self.radio_gen {
+                    if slot == 'A' {
+                        self.deck_a_loading = None;
+                    } else {
+                        self.deck_b_loading = None;
+                    }
+                    self.pending_drop = None;
+                    self.load_next_into_slot(slot);
+                    self.emit_radio_state();
+                }
+                Ok(())
+            }
+            EngineCmd::RadioAppendArc { gen, replace, planner, arc } => {
+                if gen == self.radio_gen {
+                    self.radio_replenishing = false;
+                    self.radio_planner = planner;
+                    if replace {
+                        self.radio_queue.clear();
+                    }
+                    let mut seen: HashSet<String> = self.radio_queue.iter().map(|x| x.track_id.clone()).collect();
+                    if let Some(bus) = &self.radio_bus {
+                        if let Some(ref ta) = bus.deck_a.track { seen.insert(ta.meta.track_id.clone()); }
+                        if let Some(ref tb) = bus.deck_b.track { seen.insert(tb.meta.track_id.clone()); }
+                    }
+                    if let Some(ref lb) = self.deck_b_loading { seen.insert(lb.track_id.clone()); }
+                    for item in arc {
+                        if seen.insert(item.track_id.clone()) {
+                            self.radio_queue.push(item);
+                        }
+                    }
+                    if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_none()) && self.deck_b_loading.is_none() {
+                        self.load_next_into_slot('B');
+                    }
+                    self.emit_radio_state();
+                }
+                Ok(())
+            }
+            EngineCmd::RadioDeckAction(act) => {
+                self.handle_radio_action(act);
+                Ok(())
+            }
             EngineCmd::Shutdown => {
+                self.radio_bus = None;
                 self.preview = None;
                 self.fading_preview = None;
                 self.duck_gain = 1.0;
@@ -415,7 +615,7 @@ impl Engine {
     }
 
     fn set_playing(&mut self, playing: bool) -> Result<(), String> {
-        if self.cur.is_none() {
+        if self.cur.is_none() && self.radio_bus.is_none() {
             self.playing = false;
             return Ok(());
         }
@@ -438,6 +638,11 @@ impl Engine {
     }
 
     fn seek(&mut self, ms: u64) -> Result<(), String> {
+        if self.radio_bus.is_some() {
+            let deck = if self.bottom_bar_deck == 'B' { "B" } else { "A" }.to_string();
+            self.handle_radio_action(RadioDeckAction::SeekDeck { deck, position_ms: ms });
+            return Ok(());
+        }
         let Some(cur) = self.cur.as_mut() else { return Ok(()) };
         let frame = ms * cur.dec.sample_rate as u64 / 1000;
         cur.dec.seek_frame(frame)?;
@@ -481,6 +686,7 @@ impl Engine {
             track_id: cur.track.id.clone(),
             output_mode: self.mode_label(),
             omakase_session: cur.track.omakase_session.clone(),
+            varispeed_ratio: 1.0 + self.pitch as f64 / 100.0,
         });
     }
 
@@ -586,6 +792,9 @@ impl Engine {
     }
 
     fn mode_label(&self) -> String {
+        if self.radio_bus.is_some() {
+            return "32f DJ".into();
+        }
         match self.out.as_ref().map(|o| o.kind) {
             Some(OutKind::Exclusive { .. }) => "Bit-Perfect".into(),
             _ if self.pitch != 0.0 => "DSP Pitch".into(),
@@ -699,6 +908,71 @@ impl Engine {
             return Ok(());
         }
         self.bytes.clear();
+        if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat) {
+            let vol = self.volume.powi(3);
+            if let Some(bus) = self.radio_bus.as_mut() {
+                for _ in 0..n {
+                    let (l, r, _) = bus.render_frame();
+                    let sl = (l * vol).clamp(-0.99, 0.99);
+                    let sr = (r * vol).clamp(-0.99, 0.99);
+                    for c in 0..ch {
+                        let s = if c == 0 { sl } else { sr };
+                        self.bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    let _ = self.spec_tx.push(0.5 * (sl + sr));
+                }
+            }
+            self.out.as_mut().expect("output").write(&self.bytes, n)?;
+            let finished = if let Some(bus) = self.radio_bus.as_mut() {
+                if bus.crossfader >= 0.85 && bus.deck_b.track.is_some() {
+                    self.bottom_bar_deck = 'B';
+                } else if bus.crossfader <= 0.15 && bus.deck_a.track.is_some() {
+                    self.bottom_bar_deck = 'A';
+                }
+                if bus.transition_done {
+                    bus.complete_transition()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((tid, l_ms, d_ms, played_item, next_slot)) = finished {
+                self.radio_played.insert(0, played_item);
+                if self.radio_played.len() > 50 {
+                    self.radio_played.truncate(50);
+                }
+                let _ = self.evt.send(EngineEvent::TrackEnded {
+                    track_id: tid,
+                    listened_ms: l_ms,
+                    duration_ms: d_ms,
+                    completed: true,
+                });
+                if let Some(bus) = &self.radio_bus {
+                    let active_voice = if bus.active_deck == 'B' { &bus.deck_b } else { &bus.deck_a };
+                    if let Some(ref ta) = active_voice.track {
+                        self.bottom_bar_deck = bus.active_deck;
+                        if let Some(s) = &self.smtc {
+                            s.set_metadata(&ta.meta.title, &ta.meta.artist, &ta.meta.album);
+                        }
+                        let _ = self.evt.send(EngineEvent::TrackStarted {
+                            track_id: ta.meta.track_id.clone(),
+                            output_mode: "32f DJ".into(),
+                            omakase_session: None,
+                            varispeed_ratio: active_voice.ratio(),
+                        });
+                    }
+                }
+                self.load_next_into_slot(next_slot);
+                self.publish_status();
+                self.emit_radio_state();
+            }
+            if self.last_pos_emit.elapsed() >= Duration::from_millis(100) {
+                self.emit_radio_state();
+                self.emit_position();
+            }
+            return Ok(());
+        }
         let produced = if self.tail_cycles > 0 {
             0
         } else {
@@ -736,6 +1010,451 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn start_radio(
+        &mut self,
+        params: RadioParams,
+        planner: String,
+        arc: Vec<RadioArcItem>,
+        deck_a: Option<PreparedDeckTrack>,
+        deck_b: Option<PreparedDeckTrack>,
+    ) -> Result<(), String> {
+        self.finish_current(false);
+        self.out = None;
+        self.ensure_endpoint()?;
+        let ep = self.endpoint.as_ref().expect("endpoint");
+        let mut out = AudioOutput::open_shared(ep, RADIO_SR, 2)?;
+        out.start()?;
+        if self.prior_dac_locked.is_none() {
+            self.prior_dac_locked = Some(self.dac_locked);
+        }
+        self.dac_locked = false;
+        self.spec_rate.store(RADIO_SR, Ordering::Relaxed);
+        self.out = Some(out);
+        self.playing = true;
+        self.spec_playing.store(true, Ordering::Relaxed);
+
+        self.radio_gen = self.radio_gen.wrapping_add(1);
+        self.deck_a_loading = None;
+        self.deck_b_loading = None;
+        self.pending_drop = None;
+        self.radio_replenishing = false;
+        self.radio_history.clear();
+        self.radio_played.clear();
+        self.bottom_bar_deck = 'A';
+
+        let mut bus = RadioBus::new();
+        bus.bumper_mode = params.bumper_mode.clone();
+        bus.auto_chop = params.auto_chop;
+        bus.target_solo_pitch = Some(params.screw_bias_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX));
+        bus.deck_a.pitch_pct = params.screw_bias_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+        if let Some(a) = deck_a {
+            bus.deck_a.pitch_pct = a.meta.pitch_pct;
+            bus.deck_a.half_time = a.meta.half_time;
+            bus.deck_a.pos_frames = (a.meta.cue_in_ms as f64 * RADIO_SR as f64) / 1000.0;
+            if let Ok(mut dp) = self.deck_peaks.lock() {
+                let (ref mut order, ref mut map) = *dp;
+                if !map.contains_key(&a.meta.track_id) {
+                    if order.len() >= 28 {
+                        if let Some(old) = order.pop_front() {
+                            map.remove(&old);
+                        }
+                    }
+                    order.push_back(a.meta.track_id.clone());
+                }
+                map.insert(a.meta.track_id.clone(), a.peaks_50hz.clone());
+            }
+            if let Some(s) = &self.smtc {
+                s.set_metadata(&a.meta.title, &a.meta.artist, &a.meta.album);
+            }
+            self.radio_history.push_back(a.meta.track_id.clone());
+            let _ = self.evt.send(EngineEvent::TrackStarted {
+                track_id: a.meta.track_id.clone(),
+                output_mode: "32f DJ".into(),
+                omakase_session: None,
+                varispeed_ratio: bus.deck_a.ratio(),
+            });
+            bus.deck_a.track = Some(a);
+        }
+        if let Some(b) = deck_b {
+            bus.deck_b.pitch_pct = b.meta.pitch_pct;
+            bus.deck_b.half_time = b.meta.half_time;
+            bus.deck_b.pos_frames = (b.meta.cue_in_ms as f64 * RADIO_SR as f64) / 1000.0;
+            if let Ok(mut dp) = self.deck_peaks.lock() {
+                let (ref mut order, ref mut map) = *dp;
+                if !map.contains_key(&b.meta.track_id) {
+                    if order.len() >= 28 {
+                        if let Some(old) = order.pop_front() {
+                            map.remove(&old);
+                        }
+                    }
+                    order.push_back(b.meta.track_id.clone());
+                }
+                map.insert(b.meta.track_id.clone(), b.peaks_50hz.clone());
+            }
+            self.radio_history.push_back(b.meta.track_id.clone());
+            bus.deck_b.track = Some(b);
+        }
+        self.peaks_seq = self.peaks_seq.wrapping_add(1);
+        if params.bumper_mode != "off" {
+            bus.bumper.trigger(850);
+        }
+        self.radio_params = params;
+        self.radio_planner = planner;
+        self.radio_queue = arc;
+        self.radio_bus = Some(bus);
+        if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_none()) && !self.radio_queue.is_empty() {
+            self.load_next_into_slot('B');
+        }
+        self.maybe_request_replenish(None);
+        self.emit_radio_state();
+        self.publish_status();
+        Ok(())
+    }
+
+    fn load_next_into_slot(&mut self, slot: char) {
+        if self.radio_queue.is_empty() {
+            self.maybe_request_replenish(None);
+            return;
+        }
+        let meta = self.radio_queue.remove(0);
+        if self.radio_history.len() >= 48 {
+            self.radio_history.pop_front();
+        }
+        self.radio_history.push_back(meta.track_id.clone());
+        if slot == 'A' {
+            self.deck_a_loading = Some(meta.clone());
+        } else {
+            self.deck_b_loading = Some(meta.clone());
+        }
+        let _ = self.radio_load_tx.send(RadioLoadReq {
+            gen: self.radio_gen,
+            slot,
+            meta,
+        });
+        self.maybe_request_replenish(None);
+    }
+
+    fn maybe_request_replenish(&mut self, disliked: Option<String>) {
+        if self.radio_bus.is_none() {
+            return;
+        }
+        if disliked.is_none() && (self.radio_queue.len() >= 5 || self.radio_replenishing) {
+            return;
+        }
+        let (tail_id, tail_pitch, tail_ht) = if let Some(last) = self.radio_queue.last() {
+            (Some(last.track_id.clone()), last.pitch_pct, last.half_time)
+        } else if let Some(ref lb) = self.deck_b_loading {
+            (Some(lb.track_id.clone()), lb.pitch_pct, lb.half_time)
+        } else if let Some(ref tb) = self.radio_bus.as_ref().and_then(|b| b.deck_b.track.as_ref()) {
+            (Some(tb.meta.track_id.clone()), tb.meta.pitch_pct, tb.meta.half_time)
+        } else if let Some(ref ta) = self.radio_bus.as_ref().and_then(|b| b.deck_a.track.as_ref()) {
+            (Some(ta.meta.track_id.clone()), ta.meta.pitch_pct, ta.meta.half_time)
+        } else {
+            (None, self.radio_params.screw_bias_pct, false)
+        };
+        let mut exclude_ids: Vec<String> = self.radio_history.iter().cloned().collect();
+        for q in &self.radio_queue {
+            exclude_ids.push(q.track_id.clone());
+        }
+        self.radio_replenishing = true;
+        let _ = self.evt.send(EngineEvent::RadioNeedReplenish {
+            gen: self.radio_gen,
+            params: self.radio_params.clone(),
+            tail_track_id: tail_id,
+            tail_pitch_pct: tail_pitch,
+            tail_half_time: tail_ht,
+            exclude_ids,
+            disliked_track_id: disliked,
+        });
+    }
+
+    fn stop_radio(&mut self) {
+        self.radio_bus = None;
+        self.playing = false;
+        self.spec_playing.store(false, Ordering::Relaxed);
+        if let Some(prior) = self.prior_dac_locked.take() {
+            self.dac_locked = prior;
+        }
+        self.out = None;
+        self.emit_radio_state();
+    }
+
+    fn handle_radio_action(&mut self, act: RadioDeckAction) {
+        let Some(bus) = self.radio_bus.as_mut() else { return };
+        match act {
+            RadioDeckAction::SetPitch { deck, pitch_pct } => {
+                let p = pitch_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+                if deck == "B" {
+                    bus.deck_b.pitch_pct = p;
+                    bus.deck_b.manual_pitch = true;
+                } else {
+                    bus.deck_a.pitch_pct = p;
+                    bus.deck_a.manual_pitch = true;
+                }
+                if (deck == "B" && bus.active_deck == 'B') || (deck != "B" && bus.active_deck == 'A') {
+                    self.radio_params.screw_bias_pct = p;
+                    bus.target_solo_pitch = Some(p);
+                }
+            }
+            RadioDeckAction::ToggleHalfTime { deck } => {
+                if deck == "B" {
+                    bus.deck_b.half_time = !bus.deck_b.half_time;
+                } else {
+                    bus.deck_a.half_time = !bus.deck_a.half_time;
+                }
+            }
+            RadioDeckAction::ToggleHoldA => {
+                if bus.active_deck == 'B' {
+                    bus.deck_b.hold = !bus.deck_b.hold;
+                } else {
+                    bus.deck_a.hold = !bus.deck_a.hold;
+                }
+            }
+            RadioDeckAction::ToggleHold { deck } => {
+                if deck == "B" {
+                    bus.deck_b.hold = !bus.deck_b.hold;
+                } else {
+                    bus.deck_a.hold = !bus.deck_a.hold;
+                }
+            }
+            RadioDeckAction::SetCrossfader { value } => {
+                bus.auto_mix = false;
+                bus.auto_xfade = false;
+                bus.crossfader = value.clamp(0.0, 1.0);
+                bus.bass_owner = if bus.crossfader >= 0.5 { 'B' } else { 'A' };
+            }
+            RadioDeckAction::SetAutoMix { enabled } => {
+                bus.auto_mix = enabled;
+                if enabled && !bus.auto_xfade {
+                    let target = if bus.active_deck == 'B' { 1.0 } else { 0.0 };
+                    if (bus.crossfader - target).abs() > 0.01 {
+                        bus.crossfader = target;
+                        bus.bass_owner = bus.active_deck;
+                    }
+                }
+            }
+            RadioDeckAction::SetAutoChop { enabled } => {
+                self.radio_params.auto_chop = enabled;
+                bus.auto_chop = enabled;
+            }
+            RadioDeckAction::SeekDeck { deck, position_ms } => {
+                let is_b = deck == "B";
+                let is_cued = (is_b && bus.active_deck == 'A') || (!is_b && bus.active_deck == 'B');
+                let v = if is_b { &mut bus.deck_b } else { &mut bus.deck_a };
+                if let Some(ref mut t) = v.track {
+                    let ms = position_ms.min(t.duration_ms.saturating_sub(250));
+                    v.pos_frames = (ms as f64 * RADIO_SR as f64) / 1000.0;
+                    v.chop_pos = v.chop_len;
+                    v.next_auto_chop_beat = None;
+                    if is_cued {
+                        t.meta.cue_in_ms = ms;
+                    } else if ms >= t.meta.cue_out_ms.saturating_sub(2000) {
+                        v.seeked_past_cue = true;
+                    }
+                }
+                self.emit_position();
+            }
+            RadioDeckAction::SetBassOwner { deck } => {
+                bus.bass_owner = if deck == "B" { 'B' } else { 'A' };
+            }
+            RadioDeckAction::TriggerChop { beats } => {
+                let b = beats.unwrap_or(1.0);
+                if bus.active_deck == 'B' {
+                    bus.deck_b.trigger_chop(b);
+                } else {
+                    bus.deck_a.trigger_chop(b);
+                }
+            }
+            RadioDeckAction::DropNext => {
+                bus.auto_mix = true;
+                let incoming_slot = if bus.active_deck == 'A' { 'B' } else { 'A' };
+                let incoming_ready = if incoming_slot == 'B' { bus.deck_b.track.is_some() } else { bus.deck_a.track.is_some() };
+                if incoming_ready {
+                    bus.trigger_fast_xfade(700, false);
+                } else {
+                    self.pending_drop = Some(false);
+                    let is_loading = if incoming_slot == 'B' { self.deck_b_loading.is_some() } else { self.deck_a_loading.is_some() };
+                    if !is_loading {
+                        self.load_next_into_slot(incoming_slot);
+                    }
+                }
+            }
+            RadioDeckAction::DislikeCut { track_id } => {
+                bus.auto_mix = true;
+                let incoming_slot = if bus.active_deck == 'A' { 'B' } else { 'A' };
+                let incoming_ready = if incoming_slot == 'B' { bus.deck_b.track.is_some() } else { bus.deck_a.track.is_some() };
+                if incoming_ready {
+                    bus.trigger_fast_xfade(700, true);
+                } else {
+                    self.pending_drop = Some(true);
+                    let is_loading = if incoming_slot == 'B' { self.deck_b_loading.is_some() } else { self.deck_a_loading.is_some() };
+                    if !is_loading {
+                        self.load_next_into_slot(incoming_slot);
+                    }
+                }
+                self.maybe_request_replenish(track_id);
+            }
+            RadioDeckAction::EjectQueue { index } => {
+                if index < self.radio_queue.len() {
+                    self.radio_queue.remove(index);
+                    self.maybe_request_replenish(None);
+                }
+            }
+            RadioDeckAction::RerollB | RadioDeckAction::RerollCued => {
+                let incoming_slot = if bus.active_deck == 'A' { 'B' } else { 'A' };
+                if !self.radio_queue.is_empty() {
+                    if incoming_slot == 'B' {
+                        bus.deck_b.track = None;
+                    } else {
+                        bus.deck_a.track = None;
+                    }
+                    self.load_next_into_slot(incoming_slot);
+                }
+            }
+        }
+        self.emit_radio_state();
+    }
+
+    fn emit_radio_state(&mut self) {
+        let deck_snap = |v: Option<&super::radio::DeckVoice>| -> RadioDeckSnapshot {
+            let Some(v) = v else { return RadioDeckSnapshot::default() };
+            let Some(ref t) = v.track else {
+                return RadioDeckSnapshot { pitch_pct: v.pitch_pct, half_time: v.half_time, hold: v.hold, ..Default::default() };
+            };
+            let (sk, semis) = shift_camelot(&t.meta.base_key, v.pitch_pct);
+            let pos_ms = ((v.pos_frames * 1000.0) / RADIO_SR as f64) as u64;
+            let next_chop_ms = if self.radio_bus.as_ref().is_some_and(|b| b.auto_chop && !b.auto_xfade) {
+                v.next_auto_chop_beat.and_then(|nb| {
+                    let src_beat = (60.0 / t.meta.bpm.max(45.0)) * RADIO_SR as f64;
+                    let ms = ((t.phi_0_frames + nb as f64 * src_beat) * 1000.0 / RADIO_SR as f64).max(0.0) as u64;
+                    (ms > pos_ms && ms < t.meta.cue_out_ms).then_some(ms)
+                })
+            } else {
+                None
+            };
+            RadioDeckSnapshot {
+                track_id: Some(t.meta.track_id.clone()),
+                title: t.meta.title.clone(),
+                artist: t.meta.artist.clone(),
+                album: t.meta.album.clone(),
+                base_bpm: t.meta.bpm,
+                effective_bpm: (t.meta.bpm * v.ratio() * 10.0).round() / 10.0,
+                pitch_pct: v.pitch_pct,
+                half_time: v.half_time,
+                base_key: t.meta.base_key.clone(),
+                shifted_key: sk,
+                semitones: semis,
+                position_ms: pos_ms,
+                duration_ms: t.duration_ms,
+                cue_in_ms: t.meta.cue_in_ms,
+                cue_out_ms: t.meta.cue_out_ms,
+                hold: v.hold,
+                is_5star: t.meta.is_5star,
+                is_unheard: t.meta.is_unheard,
+                next_chop_ms,
+            }
+        };
+        let deck_b_snap = if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_some()) {
+            deck_snap(self.radio_bus.as_ref().map(|b| &b.deck_b))
+        } else if let Some(ref m) = self.deck_b_loading {
+            let (sk, semis) = shift_camelot(&m.base_key, m.pitch_pct);
+            RadioDeckSnapshot {
+                track_id: Some(m.track_id.clone()),
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                album: m.album.clone(),
+                base_bpm: m.bpm,
+                effective_bpm: m.effective_bpm,
+                pitch_pct: m.pitch_pct,
+                half_time: m.half_time,
+                base_key: m.base_key.clone(),
+                shifted_key: sk,
+                semitones: semis,
+                position_ms: m.cue_in_ms,
+                duration_ms: m.cue_out_ms.saturating_add(10_000),
+                cue_in_ms: m.cue_in_ms,
+                cue_out_ms: m.cue_out_ms,
+                hold: false,
+                is_5star: m.is_5star,
+                is_unheard: m.is_unheard,
+                next_chop_ms: None,
+            }
+        } else {
+            deck_snap(self.radio_bus.as_ref().map(|b| &b.deck_b))
+        };
+        let deck_a_snap = if self.radio_bus.as_ref().is_some_and(|b| b.deck_a.track.is_some()) {
+            deck_snap(self.radio_bus.as_ref().map(|b| &b.deck_a))
+        } else if let Some(ref m) = self.deck_a_loading {
+            let (sk, semis) = shift_camelot(&m.base_key, m.pitch_pct);
+            RadioDeckSnapshot {
+                track_id: Some(m.track_id.clone()),
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                album: m.album.clone(),
+                base_bpm: m.bpm,
+                effective_bpm: m.effective_bpm,
+                pitch_pct: m.pitch_pct,
+                half_time: m.half_time,
+                base_key: m.base_key.clone(),
+                shifted_key: sk,
+                semitones: semis,
+                position_ms: m.cue_in_ms,
+                duration_ms: m.cue_out_ms.saturating_add(10_000),
+                cue_in_ms: m.cue_in_ms,
+                cue_out_ms: m.cue_out_ms,
+                hold: false,
+                is_5star: m.is_5star,
+                is_unheard: m.is_unheard,
+                next_chop_ms: None,
+            }
+        } else {
+            deck_snap(self.radio_bus.as_ref().map(|b| &b.deck_a))
+        };
+        let (chop_active, chop_pattern, chop_delay_ms, chop_seq) = if let Some(b) = self.radio_bus.as_ref() {
+            let v = if b.active_deck == 'B' { &b.deck_b } else { &b.deck_a };
+            let active = v.chop_pos < v.chop_len;
+            let seq = b.deck_a.chop_count.wrapping_add(b.deck_b.chop_count);
+            if active {
+                (
+                    true,
+                    Some(v.pattern_label().to_string()),
+                    ((v.chop_delay_src * 1000.0) / RADIO_SR as f64) as u64,
+                    seq,
+                )
+            } else {
+                (false, None, 0, seq)
+            }
+        } else {
+            (false, None, 0, 0)
+        };
+        let payload = RadioStatePayload {
+            active: self.radio_bus.is_some(),
+            playing: self.playing && self.radio_bus.is_some(),
+            planner: self.radio_planner.clone(),
+            params: self.radio_params.clone(),
+            deck_a: deck_a_snap,
+            deck_b: deck_b_snap,
+            active_deck: self.radio_bus.as_ref().map(|b| b.active_deck.to_string()).unwrap_or_else(|| "A".into()),
+            auto_mix: self.radio_bus.as_ref().map(|b| b.auto_mix).unwrap_or(true),
+            chop_active,
+            chop_pattern,
+            chop_delay_ms,
+            chop_seq,
+            peaks_seq: self.peaks_seq,
+            crossfader: self.radio_bus.as_ref().map(|b| b.crossfader).unwrap_or(0.0),
+            bass_owner: self.radio_bus.as_ref().map(|b| b.bass_owner.to_string()).unwrap_or_else(|| "A".into()),
+            lufs_out: -14.0,
+            limiter_gr_db: self.radio_bus.as_ref().map(|b| b.limiter.last_gr_db).unwrap_or(0.0),
+            vocal_clash: 0.04,
+            queue: self.radio_queue.clone(),
+            played: self.radio_played.clone(),
+        };
+        if let Ok(mut g) = self.last_radio_state.lock() {
+            *g = payload.clone();
+        }
+        let _ = self.evt.send(EngineEvent::RadioState(payload));
     }
 
     fn render_exclusive(&mut self, n: usize, ch: usize, store_bits: u32) -> Result<usize, String> {
@@ -944,6 +1663,12 @@ impl Engine {
     // ---------------------------------------------------------------- status
 
     fn position_ms(&self) -> (u64, Option<u64>) {
+        if let Some(bus) = &self.radio_bus {
+            let v = if self.bottom_bar_deck == 'B' && bus.deck_b.track.is_some() { &bus.deck_b } else { &bus.deck_a };
+            let pos = ((v.pos_frames * 1000.0) / RADIO_SR as f64) as u64;
+            let dur = v.track.as_ref().map(|t| t.duration_ms);
+            return (pos, dur);
+        }
         match &self.cur {
             Some(cur) => {
                 let sr = cur.dec.sample_rate.max(1) as u64;
@@ -956,6 +1681,18 @@ impl Engine {
 
     fn emit_position(&mut self) {
         self.last_pos_emit = Instant::now();
+        if let Some(bus) = &self.radio_bus {
+            let v = if self.bottom_bar_deck == 'B' && bus.deck_b.track.is_some() { &bus.deck_b } else { &bus.deck_a };
+            if let Some(ref t) = v.track {
+                let (position_ms, duration_ms) = self.position_ms();
+                let _ = self.evt.send(EngineEvent::Position {
+                    track_id: t.meta.track_id.clone(),
+                    position_ms,
+                    duration_ms,
+                });
+            }
+            return;
+        }
         if let Some(cur) = &self.cur {
             let (position_ms, duration_ms) = self.position_ms();
             let _ = self.evt.send(EngineEvent::Position { track_id: cur.track.id.clone(), position_ms, duration_ms });
@@ -969,20 +1706,43 @@ impl Engine {
             Some(OutKind::SharedFloat) => Some("32f".into()),
             None => None,
         };
+        let (radio_tid, radio_codec, radio_lossless, radio_sr, radio_bits, radio_ch, radio_pitch) =
+            if let Some(bus) = &self.radio_bus {
+                let v = if self.bottom_bar_deck == 'B' && bus.deck_b.track.is_some() { &bus.deck_b } else { &bus.deck_a };
+                (
+                    v.track.as_ref().map(|t| t.meta.track_id.clone()),
+                    Some("FLAC".into()),
+                    true,
+                    Some(RADIO_SR),
+                    Some(32),
+                    Some(2),
+                    v.pitch_pct,
+                )
+            } else {
+                (
+                    self.cur.as_ref().map(|c| c.track.id.clone()),
+                    self.cur.as_ref().map(|c| c.dec.codec_name.clone()),
+                    self.cur.as_ref().is_some_and(|c| c.dec.lossless),
+                    self.cur.as_ref().map(|c| c.dec.sample_rate),
+                    self.cur.as_ref().map(|c| c.dec.bit_depth),
+                    self.cur.as_ref().map(|c| c.dec.channels),
+                    self.pitch,
+                )
+            };
         let st = EngineStatus {
             playing: self.playing,
-            track_id: self.cur.as_ref().map(|c| c.track.id.clone()),
+            track_id: radio_tid,
             mode: self.mode_label(),
-            codec: self.cur.as_ref().map(|c| c.dec.codec_name.clone()),
-            lossless: self.cur.as_ref().is_some_and(|c| c.dec.lossless),
-            sample_rate: self.cur.as_ref().map(|c| c.dec.sample_rate),
-            bit_depth: self.cur.as_ref().map(|c| c.dec.bit_depth),
-            channels: self.cur.as_ref().map(|c| c.dec.channels),
+            codec: radio_codec,
+            lossless: radio_lossless,
+            sample_rate: radio_sr,
+            bit_depth: radio_bits,
+            channels: radio_ch,
             container,
             device: self.out.as_ref().map(|o| o.device_name.clone()).or_else(|| self.endpoint.as_ref().map(|e| e.name.clone())),
             dac_locked: self.dac_locked,
             volume: self.volume,
-            pitch: self.pitch,
+            pitch: radio_pitch,
             position_ms,
             duration_ms,
             note: self.note.clone(),
@@ -1166,6 +1926,53 @@ fn preview_loader_thread(
                 samples: Arc::new(out_samples),
                 sample_rate: target_sr,
             });
+        }
+    }
+}
+
+fn radio_loader_thread(
+    rx: Receiver<RadioLoadReq>,
+    cmd_tx: Sender<EngineCmd>,
+    deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
+) {
+    let mut cat: Option<crate::db::catalog::Catalog> = None;
+    while let Ok(req) = rx.recv() {
+        if cat.is_none() {
+            cat = crate::db::catalog::Catalog::open().ok();
+        }
+        let loaded = cat
+            .as_ref()
+            .and_then(|c| c.radio_track(&req.meta.track_id).ok().flatten())
+            .and_then(|row| {
+                let end_ms = (row.duration_ms.max(45_000) as u64).max(req.meta.cue_out_ms.saturating_add(16_000));
+                PreparedDeckTrack::open_window(&row, req.meta.clone(), 0, end_ms).ok()
+            });
+        match loaded {
+            Some(track) => {
+                if let Ok(mut dp) = deck_peaks.lock() {
+                    let (ref mut order, ref mut map) = *dp;
+                    if !map.contains_key(&track.meta.track_id) {
+                        if order.len() >= 28 {
+                            if let Some(old) = order.pop_front() {
+                                map.remove(&old);
+                            }
+                        }
+                        order.push_back(track.meta.track_id.clone());
+                    }
+                    map.insert(track.meta.track_id.clone(), track.peaks_50hz.clone());
+                }
+                let _ = cmd_tx.send(EngineCmd::RadioDeckLoaded {
+                    gen: req.gen,
+                    slot: req.slot,
+                    track: Box::new(track),
+                });
+            }
+            None => {
+                let _ = cmd_tx.send(EngineCmd::RadioDeckLoadFailed {
+                    gen: req.gen,
+                    slot: req.slot,
+                });
+            }
         }
     }
 }

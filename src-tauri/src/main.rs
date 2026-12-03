@@ -32,11 +32,17 @@ fn main() {
         let code = verify::run_stage3();
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--verify-stage4") {
+        attach_parent_console();
+        let code = verify::run_stage4();
+        std::process::exit(code);
+    }
 
     let (evt_tx, evt_rx) = mpsc::channel();
     let engine = audio::engine::spawn(evt_tx);
     let core = core_client::CoreClient::new();
     let state = AppState::new(engine.clone(), core.clone());
+    let core_exit = core.clone();
 
     tauri::Builder::default()
         .manage(state)
@@ -79,12 +85,20 @@ fn main() {
             commands::geodesic,
             commands::core_sync,
             commands::core_status,
+            commands::radio_start,
+            commands::radio_stop,
+            commands::radio_update_params,
+            commands::radio_deck_control,
+            commands::radio_status,
+            commands::load_radio_peaks,
+            commands::list_radio_crates,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 let _ = engine.send(audio::engine::EngineCmd::Shutdown);
+                core_exit.shutdown_daemon();
             }
         });
 }

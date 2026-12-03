@@ -82,12 +82,22 @@ impl Telemetry {
         Ok(Self { conn, journal_mode })
     }
 
-    pub fn begin_play(&self, track_id: &str, listen_mode: &str, _omakase: Option<&str>) -> Result<String, String> {
+    pub fn begin_play(&self, track_id: &str, listen_mode: &str, omakase: Option<&str>) -> Result<String, String> {
+        self.begin_play_with_ratio(track_id, listen_mode, 1.0, omakase)
+    }
+
+    pub fn begin_play_with_ratio(
+        &self,
+        track_id: &str,
+        listen_mode: &str,
+        varispeed_ratio: f64,
+        _omakase: Option<&str>,
+    ) -> Result<String, String> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn
             .execute(
-                "INSERT INTO play_events (event_id, track_id, started_at, listen_mode) VALUES (?1, ?2, ?3, ?4)",
-                params![id, track_id, now(), listen_mode],
+                "INSERT INTO play_events (event_id, track_id, started_at, listen_mode, varispeed_ratio) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, track_id, now(), listen_mode, varispeed_ratio],
             )
             .map_err(|e| e.to_string())?;
         Ok(id)
@@ -141,12 +151,18 @@ impl Telemetry {
         .map_err(|e| e.to_string())
     }
 
-    pub fn stage_roulette(&self, track_id: &str, _kind: &str, _start_ms: Option<i64>, _end_ms: Option<i64>) -> Result<String, String> {
+    pub fn stage_roulette(
+        &self,
+        track_id: &str,
+        lane_hint: &str,
+        start_bar: Option<i64>,
+        end_bar: Option<i64>,
+    ) -> Result<String, String> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn
             .execute(
-                "INSERT INTO staged_roulette_items (item_id, track_id, created_at) VALUES (?1, ?2, ?3)",
-                params![id, track_id, now()],
+                "INSERT INTO staged_roulette_items (item_id, track_id, start_bar, end_bar, lane_hint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, track_id, start_bar.unwrap_or(0), end_bar.unwrap_or(8), lane_hint, now()],
             )
             .map_err(|e| e.to_string())?;
         Ok(id)

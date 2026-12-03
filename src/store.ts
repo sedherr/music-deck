@@ -1,6 +1,6 @@
 // App-wide state: library, play queue, engine status and Blind Omakase session.
 
-import { api, on, type EngineStatus, type Track } from "./api";
+import { api, on, type EngineStatus, type RadioStatePayload, type Track } from "./api";
 
 export interface OmakaseState {
   sessionId: string;
@@ -8,7 +8,7 @@ export interface OmakaseState {
   revealed: boolean;
 }
 
-export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols";
+export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols" | "radio" | "radio-seed";
 
 class Store extends EventTarget {
   tracks: Track[] = [];
@@ -22,6 +22,7 @@ class Store extends EventTarget {
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
   optionalCols = false;
+  radio: RadioStatePayload | null = null;
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
 
@@ -77,6 +78,10 @@ export function enqueueAfterCurrent(ids: string[]) {
 }
 
 export async function next(): Promise<void> {
+  if (store.status?.mode === "32f DJ") {
+    await api.radioDeckControl({ action: "drop_next" }).catch((e) => toast(String(e), "error"));
+    return;
+  }
   if (store.queueIndex + 1 < store.queue.length) {
     store.queueIndex++;
     await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
@@ -122,6 +127,11 @@ export async function revealOmakase(): Promise<void> {
 
 /** Thumbs: 5.0★ / 0.5★, toggling off clears. Omakase ratings go through the session. */
 export async function rate(kind: "up" | "down"): Promise<void> {
+  if (kind === "down" && store.radio?.active) {
+    await api.radioDeckControl({ action: "dislike_cut", track_id: store.nowPlayingId });
+    toast("Marked 0.5★ — cutting to Deck B");
+    return;
+  }
   const t = store.nowPlaying;
   if (!t) return;
   const stars = kind === "up" ? 5 : 0.5;
@@ -152,10 +162,44 @@ export function dispatchMediaKey(k: "next" | "previous" | "toggle"): void {
   else void togglePlay();
 }
 
+export async function startRadioFromTrack(trackId: string): Promise<void> {
+  store.emit("radio-seed");
+  await api
+    .radioStart({
+      station: "seed",
+      seed_track_id: trackId,
+      seed_query: null,
+      screw_bias_pct: -14,
+      arc_drift: 0.4,
+      anchor_gravity: 0.5,
+      unheard_ratio: 0.4,
+      bumper_mode: "cuts",
+    })
+    .catch((e) => toast(String(e), "error"));
+}
+
+/** Start a DJ set on a crate (scene / label / binge cohort) — e.g. from a Galaxy landmark. */
+export async function startRadioWithCrate(crateType: "scene" | "label" | "cohort", crateValue: string): Promise<void> {
+  store.emit("radio-seed");
+  await api
+    .radioStart({
+      station: "screw",
+      crate_type: crateType,
+      crate_value: crateValue,
+      seed_track_id: null,
+      seed_query: null,
+    })
+    .catch((e) => toast(String(e), "error"));
+}
+
 export function initStoreEvents(): void {
   on("audio://status", (s) => {
     store.status = s;
     if (s.duration_ms != null) store.durationMs = s.duration_ms;
+    if (s.mode === "32f DJ" && s.track_id && s.track_id !== store.nowPlayingId) {
+      store.nowPlayingId = s.track_id;
+      store.emit("nowplaying");
+    }
     store.emit("status");
   });
   on("audio://position", (p) => {
@@ -195,6 +239,10 @@ export function initStoreEvents(): void {
   });
   on("audio://media-key", dispatchMediaKey);
   on("audio://error", (e) => toast(e, "error"));
+  on("radio://state", (rs) => {
+    store.radio = rs;
+    store.emit("radio");
+  });
 }
 
 // ---------------------------------------------------------------------------- toast

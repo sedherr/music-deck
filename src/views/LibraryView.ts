@@ -3,7 +3,7 @@
 import { api, type Playlist, type Track } from "../api";
 import { drawCover } from "../covers";
 import { icons } from "../icons";
-import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, store, toast } from "../store";
+import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, startRadioFromTrack, store, toast } from "../store";
 
 const ROW_H = 26;
 const CASCADE_ROW_H = 22;
@@ -812,6 +812,7 @@ export class LibraryView {
       hint: canBridge ? "geodesic" : "nothing playing",
     });
     item("Save to Sample Jar (Ableton)", () => void this.stageToJar(t), { hint: "roulette" });
+    item("Start DJ set from track", () => void startRadioFromTrack(t.id), { hint: "dj" });
     sep();
     item(
       "Toggle optional columns: BPM · Key · DR",

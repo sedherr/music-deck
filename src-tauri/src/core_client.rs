@@ -38,6 +38,7 @@ pub struct SearchHit {
 pub struct CoreClient {
     http: reqwest::Client,
     pub status: Arc<Mutex<CoreStatus>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
 }
 
 impl Default for CoreClient {
@@ -87,7 +88,7 @@ impl CoreClient {
             .connect_timeout(Duration::from_secs(2))
             .build()
             .expect("reqwest client");
-        Self { http, status: Arc::new(Mutex::new(CoreStatus::default())) }
+        Self { http, status: Arc::new(Mutex::new(CoreStatus::default())), child: Arc::new(Mutex::new(None)) }
     }
 
     pub fn snapshot(&self) -> CoreStatus {
@@ -159,10 +160,95 @@ impl CoreClient {
         Ok(parse_path(&v))
     }
 
-    /// Boot sequence: incremental sync, then a reconnecting event stream.
+    pub async fn radio_crates(&self) -> Result<Value, String> {
+        let url = format!("{CORE_BASE}/radio/crates");
+        let res = self.http.get(&url).send().await.map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("music-core /radio/crates -> {status}"));
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub async fn plan_radio_arc(&self, body: Value) -> Result<Value, String> {
+        let url = format!("{CORE_BASE}/radio/plan-arc");
+        let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 12_000 } else { 2_500 };
+        let res = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_millis(timeout_ms))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        self.note(|s| s.reachable = true);
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("music-core /radio/plan-arc -> {status}: {}", text.chars().take(200).collect::<String>()));
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub async fn ensure_daemon_running(&self) {
+        let health_url = format!("{CORE_BASE}/health");
+        if self.http.get(&health_url).timeout(Duration::from_millis(700)).send().await.is_ok_and(|r| r.status().is_success()) {
+            self.note(|s| s.reachable = true);
+            return;
+        }
+        let core_dir = std::path::PathBuf::from(
+            std::env::var("MUSIC_CORE_DIR")
+                .unwrap_or_else(|_| r"C:\Users\sebas\.gemini\antigravity\scratch\music-core".to_string()),
+        );
+        let exe = core_dir.join(r".venv\Scripts\music-core.exe");
+        let mut cmd = if exe.exists() {
+            let mut c = std::process::Command::new(exe);
+            c.arg("serve");
+            c
+        } else {
+            let py = core_dir.join(r".venv\Scripts\python.exe");
+            let mut c = std::process::Command::new(py);
+            c.args(["-m", "music_core.cli", "serve"]);
+            c
+        };
+        cmd.current_dir(&core_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(child) = cmd.spawn() {
+            if let Ok(mut g) = self.child.lock() {
+                *g = Some(child);
+            }
+            for _ in 0..36 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if self.http.get(&health_url).timeout(Duration::from_millis(500)).send().await.is_ok_and(|r| r.status().is_success()) {
+                    self.note(|s| s.reachable = true);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn shutdown_daemon(&self) {
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(mut c) = g.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Boot sequence: ensure daemon is running, incremental sync, then a reconnecting event stream.
     pub fn spawn_boot(&self, app: AppHandle) {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
+            me.ensure_daemon_running().await;
             match me.sync_incremental().await {
                 Ok(v) => {
                     let _ = app.emit("core://sync", v);

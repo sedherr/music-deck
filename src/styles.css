@@ -1823,3 +1823,607 @@ kbd {
   color: var(--text-3);
   font-weight: 400;
 }
+
+/* ============================================================== pirate radio (Layout B × LibraryView) */
+
+.radio-view {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.radio-top {
+  background: var(--chrome);
+  border-bottom: 1px solid var(--hairline);
+  padding: 8px 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.radio-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.radio-power {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: 1px solid var(--active-border);
+  background: var(--control);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.radio-power.on {
+  background: var(--active);
+  border-color: var(--red-a);
+}
+
+.rd-seed {
+  height: 26px;
+  width: 220px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--control);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.radio-bus-meta {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.radio-dials {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(140px, 1fr));
+  gap: 14px;
+}
+
+.rd-dial {
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.rd-dial-top {
+  display: flex;
+  justify-content: space-between;
+}
+
+.radio-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  min-height: 0;
+}
+
+.radio-main {
+  display: grid;
+  grid-template-rows: minmax(128px, 1fr) auto 42px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.radio-waves {
+  position: relative;
+  background: var(--surface);
+  border-bottom: 1px solid var(--hairline);
+  min-height: 0;
+}
+
+#rd-wave-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+
+#rd-wave-canvas.scrubbing {
+  cursor: grabbing;
+}
+
+/* One frosted pill per lane (A top-left of the upper lane, B top-left of the lower) so they never collide. */
+.rd-wave-hud {
+  position: absolute;
+  inset: 0;
+  font-size: 12px;
+  color: var(--text-2);
+  pointer-events: none;
+}
+
+.rd-wave-hud span {
+  position: absolute;
+  left: 10px;
+  max-width: calc(100% - 20px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: rgba(20, 20, 20, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 2px 8px;
+  border-radius: 4px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+#rd-wave-a {
+  top: 6px;
+}
+
+#rd-wave-b {
+  top: calc(50% + 6px);
+}
+
+.rd-wave-hud i,
+.rd-wave-hud b {
+  font-style: normal;
+  font-weight: inherit;
+}
+
+.rd-wave-hud .rd-hud-chop {
+  margin-left: 6px;
+  color: #e8c66a;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+#rd-autochop.chopping,
+.rd-chop.chopping {
+  border-color: #e8c66a;
+  color: #e8c66a;
+  box-shadow: 0 0 0 1px rgba(232, 198, 106, 0.35), 0 0 10px rgba(232, 198, 106, 0.28);
+}
+
+.radio-decks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.radio-deck {
+  padding: 10px 14px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.radio-deck:first-child {
+  border-right: 1px solid var(--hairline);
+}
+
+.rd-deck-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rd-cover {
+  width: 44px;
+  height: 44px;
+  border-radius: 3px;
+  background: var(--control);
+  flex: none;
+}
+
+.rd-deck-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.rd-deck-title {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-deck-sub {
+  color: var(--text-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-deck-readout {
+  text-align: right;
+  flex: none;
+}
+
+.rd-bpm {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.rd-key {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.rd-pitch-lbl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 52px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.rd-pitch-lbl output {
+  text-align: right;
+  color: var(--text);
+}
+
+.rd-deck-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.rd-cut {
+  color: #ff6b81;
+}
+
+.rd-actions-spacer {
+  flex: 1;
+}
+
+.radio-mixer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 14px;
+  background: var(--chrome);
+}
+
+.rd-xfade {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  max-width: 360px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.radio-arc {
+  display: grid;
+  grid-template-rows: 28px minmax(0, 1fr);
+  border-left: 1px solid var(--hairline);
+  background: var(--surface);
+  min-height: 0;
+}
+
+.radio-arc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: var(--chrome);
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.radio-arc-list {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.rd-arc-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) 22px;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 8px;
+}
+
+.rd-arc-row.odd {
+  background: #1c1c1c;
+}
+
+.rd-arc-num {
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: right;
+}
+
+.rd-arc-meta {
+  min-width: 0;
+}
+
+.rd-arc-title {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-arc-sub {
+  color: var(--text-3);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-star {
+  color: var(--gold);
+}
+
+.rd-eject {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.rd-eject:hover {
+  color: var(--red-b);
+}
+
+/* Modern Web Guidance: native range slider styling */
+input[type="range"].rd-slider {
+  --slider-track-size: 4px;
+  --slider-thumb-size: 12px;
+  --slider-track-color: #3d3d3d;
+  --slider-fill-color: #b4b4b4;
+  --slider-thumb-color: #e8e8e8;
+  --attr-min: attr(min type(<number>), 0);
+  --attr-max: attr(max type(<number>), 100);
+  --control-value: attr(value type(<number>), 50);
+  --slider-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+  appearance: none;
+  inline-size: 100%;
+  block-size: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  input[type="range"].rd-slider {
+    --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
+  }
+}
+
+input[type="range"].rd-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: linear-gradient(to right, var(--slider-fill-color) var(--slider-progress), var(--slider-track-color) var(--slider-progress));
+}
+
+input[type="range"].rd-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border-radius: 50%;
+  background: var(--slider-thumb-color);
+}
+
+input[type="range"].rd-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--slider-track-color);
+}
+
+input[type="range"].rd-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].rd-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 0;
+  border-radius: 50%;
+  background: var(--slider-thumb-color);
+}
+
+input[type="range"].rd-slider:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.radio-view .rd-bumper,
+.radio-view .rd-drop,
+.radio-view .rd-deck-actions .pill {
+  background: var(--control);
+  border: 1px solid var(--hairline);
+  color: var(--text-2);
+}
+
+.radio-view .rd-bumper:hover,
+.radio-view .rd-drop:hover,
+.radio-view .rd-deck-actions .pill:hover {
+  border-color: var(--active-border);
+  color: var(--text);
+}
+
+.radio-view .rd-deck-actions .pill[aria-pressed='true'] {
+  background: var(--active);
+  border-color: var(--active-border);
+  color: var(--text);
+}
+
+.radio-view .rd-deck-actions .rd-cut {
+  color: #ff6b81;
+  border-color: rgba(255, 0, 51, 0.35);
+}
+
+.radio-view .rd-deck-actions .rd-cut:hover {
+  border-color: var(--red-a);
+  color: #ffffff;
+}
+
+.radio-view .rd-deck-actions .pill:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.radio-view .rd-deck-actions .pill:disabled:hover {
+  border-color: var(--hairline);
+  color: var(--text-2);
+}
+
+.radio-view .rd-deck-actions .rd-chop[aria-pressed='true'] {
+  border-color: var(--red-a);
+  color: #ffffff;
+}
+
+/* Crate select + switch pills in the top bar / mixer */
+.rd-crate {
+  height: 26px;
+  max-width: 220px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--control);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.rd-crate:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+}
+
+.radio-view .rd-toggle {
+  background: var(--control);
+  border: 1px solid var(--hairline);
+  color: var(--text-3);
+}
+
+.radio-view .rd-toggle:hover {
+  color: var(--text);
+  border-color: var(--active-border);
+}
+
+.radio-view .rd-toggle[aria-checked='true'] {
+  background: var(--active);
+  border-color: var(--active-border);
+  color: var(--text);
+}
+
+.rd-xfade-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  max-width: 420px;
+}
+
+/* On-air deck */
+.rd-onair {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 0, 51, 0.55);
+  color: #ff6b81;
+  font-size: 10px;
+  line-height: 15px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
+.rd-onair[hidden] {
+  display: none;
+}
+
+.radio-deck.on-air {
+  box-shadow: inset 0 2px 0 var(--red-a);
+}
+
+/* Broadcast log rail: Upcoming | Played */
+.rd-rail-tabs {
+  display: flex;
+  gap: 2px;
+  height: 100%;
+}
+
+.rd-rail-tab {
+  padding: 0 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  border-bottom: 1px solid transparent;
+}
+
+.rd-rail-tab:hover {
+  color: var(--text);
+}
+
+.rd-rail-tab[aria-selected='true'] {
+  color: var(--text);
+  border-bottom-color: var(--text-2);
+}
+
+.rd-rail-tab:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+.rd-played-row {
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+
+.rd-played-row .rd-arc-title,
+.rd-played-row .rd-arc-sub {
+  display: block;
+}
+
+.rd-played-row:hover {
+  background: var(--active);
+}
+
+.rd-played-row:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+.rd-arc-go {
+  color: var(--text-3);
+  text-align: center;
+}
+
+.rd-played-row:hover .rd-arc-go {
+  color: var(--text);
+}
+
+.rd-arc-empty {
+  padding: 14px 10px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.rd-tag {
+  padding: 0 3px;
+  border-radius: 2px;
+  border: 1px solid var(--hairline);
+  color: var(--gold);
+  font-size: 10px;
+}

@@ -37,7 +37,7 @@ app.innerHTML = `
   <nav class="tabs" role="tablist" aria-label="Views">
     <button type="button" role="tab" class="tab" id="tab-library" aria-selected="true" aria-controls="view-library">Library</button>
     <button type="button" role="tab" class="tab" id="tab-galaxy" aria-selected="false" aria-controls="view-galaxy" tabindex="-1">3D Galaxy</button>
-    <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">Pirate Radio</button>
+    <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">DJ Mode</button>
   </nav>
   <div class="search" role="search">
     <span class="search-icon">${icons.search}</span>
@@ -125,7 +125,9 @@ const library = new LibraryView();
 library.mount($("#view-library"));
 const galaxy = new GalaxyView();
 galaxy.mount($("#view-galaxy"));
-new RadioView().mount($("#view-radio"));
+const radio = new RadioView();
+radio.mount($("#view-radio"));
+store.sub("radio-seed", () => selectTab(tabs[2]));
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>(".tab")];
 function selectTab(tab: HTMLButtonElement) {
@@ -482,6 +484,14 @@ function renderNowPlaying() {
     title.textContent = t.title;
     sub.textContent = [t.artist, t.album, t.year].filter(Boolean).join(" · ");
   }
+  const rs = store.radio;
+  if (store.status?.mode === "32f DJ" && rs?.active) {
+    if (rs.crossfader > 0.15 && rs.crossfader < 0.85 && rs.deck_a.track_id && rs.deck_b.track_id) {
+      title.textContent = `${rs.deck_a.title} → ${rs.deck_b.title}`;
+      const pctB = Math.round(rs.crossfader * 100);
+      sub.textContent = `Blending ${100 - pctB}% A / ${pctB}% B · ${rs.deck_b.effective_bpm.toFixed(1)} BPM · DJ Mode`;
+    }
+  }
   $("#pb-np").setAttribute("aria-label", blind ? "Reveal Omakase track" : t ? `Now playing: ${t.title} by ${t.artist}` : "Nothing playing");
   const isUp = t?.rating === 5;
   const isDown = t?.rating === 0.5;
@@ -533,6 +543,17 @@ store.sub("nowplaying", () => {
   renderPosition();
 });
 store.sub("tracks-meta", renderNowPlaying);
+// DJ Mode: radio://state arrives ~10 Hz; only repaint the now-playing block when the
+// blend readout (or the deck pair) actually changes.
+let lastBlendKey = "";
+store.sub("radio", () => {
+  const rs = store.radio;
+  const blending = !!rs?.active && rs.crossfader > 0.15 && rs.crossfader < 0.85 && !!rs.deck_a.track_id && !!rs.deck_b.track_id;
+  const key = blending ? `${rs!.deck_a.track_id}|${rs!.deck_b.track_id}|${Math.round(rs!.crossfader * 100)}|${rs!.deck_b.effective_bpm}` : "solo";
+  if (key === lastBlendKey) return;
+  lastBlendKey = key;
+  renderNowPlaying();
+});
 
 // Scrubber: hover timestamp, click / drag to seek, arrow keys ±5 s.
 const msAt = (clientX: number) => {
