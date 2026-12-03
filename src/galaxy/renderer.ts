@@ -7,11 +7,7 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { atlasBitmapMip } from "../covers";
 import type { StarNode } from "./data";
-
-const MAX_COVERS = 160;
-const ATLAS_COUNT = 7;
 
 export class GalaxyRenderer {
   readonly canvas: HTMLCanvasElement;
@@ -29,15 +25,9 @@ export class GalaxyRenderer {
   private alphaAttr: THREE.BufferAttribute | null = null;
   private highlightAttr: THREE.BufferAttribute | null = null;
 
-  private coverMesh: THREE.InstancedMesh | null = null;
-  private coverTex: THREE.DataArrayTexture | null = null;
-  private coverMat: THREE.ShaderMaterial | null = null;
-  private coverUvAttr: THREE.InstancedBufferAttribute | null = null;
-  private coverLayerAttr: THREE.InstancedBufferAttribute | null = null;
-  private coverAlphaAttr: THREE.InstancedBufferAttribute | null = null;
-
   private pathGroup = new THREE.Group();
   private spotlightGroup = new THREE.Group();
+  private hoverRing: THREE.Mesh;
 
   private active = false;
   private rafId = 0;
@@ -96,8 +86,17 @@ export class GalaxyRenderer {
     this.scene.add(this.spotlightGroup);
     this.scene.add(this.pathGroup);
 
-    this.initCoverInstancedMesh();
-    void this.loadAtlasArray();
+    const hGeo = new THREE.RingGeometry(0.32, 0.44, 24);
+    const hMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85,
+      depthTest: false,
+    });
+    this.hoverRing = new THREE.Mesh(hGeo, hMat);
+    this.hoverRing.visible = false;
+    this.scene.add(this.hoverRing);
 
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(host);
@@ -186,7 +185,7 @@ export class GalaxyRenderer {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           float dist = max(4.0, -mv.z);
           float boost = 1.0 + aHighlight * 0.85;
-          gl_PointSize = clamp((aSize * boost * 255.0 * uPixelRatio) / dist, 2.1, 38.0);
+          gl_PointSize = clamp((aSize * boost * 235.0 * uPixelRatio) / dist, 2.0, 20.0);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -293,16 +292,16 @@ export class GalaxyRenderer {
       const curve = new THREE.CatmullRomCurve3(controlPts, false, "centripetal", 0.5);
       const tubeGeo = new THREE.TubeGeometry(curve, Math.max(48, dedupPts.length * 20), 0.075, 8, false);
       const tubeMat = new THREE.MeshBasicMaterial({
-        color: 0xf2d479,
+        color: 0xdbe6ff,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.80,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
       this.pathGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
     }
 
-    const ringGeo = new THREE.RingGeometry(0.24, 0.35, 24);
+    const ringGeo = new THREE.RingGeometry(0.22, 0.32, 24);
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
@@ -424,155 +423,14 @@ export class GalaxyRenderer {
     return best;
   }
 
-  private initCoverInstancedMesh() {
-    const geo = new THREE.PlaneGeometry(1, 1);
-    const uvRects = new Float32Array(MAX_COVERS * 4);
-    const layers = new Float32Array(MAX_COVERS);
-    const alphas = new Float32Array(MAX_COVERS);
-    this.coverUvAttr = new THREE.InstancedBufferAttribute(uvRects, 4);
-    this.coverLayerAttr = new THREE.InstancedBufferAttribute(layers, 1);
-    this.coverAlphaAttr = new THREE.InstancedBufferAttribute(alphas, 1);
-    geo.setAttribute("aUvRect", this.coverUvAttr);
-    geo.setAttribute("aLayer", this.coverLayerAttr);
-    geo.setAttribute("aCovAlpha", this.coverAlphaAttr);
-
-    const placeholder = new Uint8Array(4 * 4 * ATLAS_COUNT * 4);
-    this.coverTex = new THREE.DataArrayTexture(placeholder, 4, 4, ATLAS_COUNT);
-    this.coverTex.format = THREE.RGBAFormat;
-    this.coverTex.type = THREE.UnsignedByteType;
-    this.coverTex.minFilter = THREE.LinearFilter;
-    this.coverTex.magFilter = THREE.LinearFilter;
-    this.coverTex.needsUpdate = true;
-
-    this.coverMat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      uniforms: {
-        uAtlases: { value: this.coverTex },
-      },
-      vertexShader: `
-        attribute vec4 aUvRect;
-        attribute float aLayer;
-        attribute float aCovAlpha;
-        varying vec2 vUv;
-        varying vec4 vUvRect;
-        varying float vLayer;
-        varying float vAlpha;
-        void main() {
-          vUv = uv;
-          vUvRect = aUvRect;
-          vLayer = aLayer;
-          vAlpha = aCovAlpha;
-          vec4 mv = modelViewMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          float scale = length(vec3(instanceMatrix[0][0], instanceMatrix[0][1], instanceMatrix[0][2]));
-          mv.xy += position.xy * scale;
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: `
-        precision highp sampler2DArray;
-        uniform sampler2DArray uAtlases;
-        varying vec2 vUv;
-        varying vec4 vUvRect;
-        varying float vLayer;
-        varying float vAlpha;
-        void main() {
-          if (vAlpha <= 0.01) discard;
-          vec2 p = abs(vUv - 0.5) * 2.0;
-          float edge = max(p.x, p.y);
-          if (edge > 0.98) discard;
-          vec2 uv = mix(vUvRect.xy, vUvRect.zw, vec2(vUv.x, 1.0 - vUv.y));
-          vec4 tex = texture(uAtlases, vec3(uv, vLayer));
-          gl_FragColor = vec4(tex.rgb, vAlpha);
-        }
-      `,
-    });
-
-    this.coverMesh = new THREE.InstancedMesh(geo, this.coverMat, MAX_COVERS);
-    this.coverMesh.count = 0;
-    this.coverMesh.frustumCulled = false;
-    this.scene.add(this.coverMesh);
-  }
-
-  private async loadAtlasArray() {
-    const uploadMip = async (mip: 2 | 1, size: number) => {
-      const bitmaps = await Promise.all(
-        Array.from({ length: ATLAS_COUNT }, (_, id) => atlasBitmapMip(id, mip)),
-      );
-      const valid = bitmaps.some(Boolean);
-      if (!valid || !this.coverMat) return;
-      const data = new Uint8Array(size * size * ATLAS_COUNT * 4);
-      const c = new OffscreenCanvas(size, size);
-      const ctx = c.getContext("2d")!;
-      for (let i = 0; i < ATLAS_COUNT; i++) {
-        const bmp = bitmaps[i];
-        if (!bmp) continue;
-        ctx.clearRect(0, 0, size, size);
-        ctx.drawImage(bmp, 0, 0, size, size);
-        const img = ctx.getImageData(0, 0, size, size).data;
-        data.set(img, i * size * size * 4);
-      }
-      const tex = new THREE.DataArrayTexture(data, size, size, ATLAS_COUNT);
-      tex.format = THREE.RGBAFormat;
-      tex.type = THREE.UnsignedByteType;
-      tex.minFilter = THREE.LinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.needsUpdate = true;
-      this.coverTex?.dispose();
-      this.coverTex = tex;
-      this.coverMat.uniforms.uAtlases.value = tex;
-    };
-
-    await uploadMip(2, 1024);
-    await uploadMip(1, 2048);
-  }
-
-  private updateNearestCovers(camDist: number) {
-    if (!this.coverMesh || !this.coverUvAttr || !this.coverLayerAttr || !this.coverAlphaAttr) return;
-    if (camDist > 72 || this.nodes.length === 0) {
-      this.coverMesh.count = 0;
+  setHoveredStar(node: StarNode | null) {
+    if (!node) {
+      this.hoverRing.visible = false;
       return;
     }
-
-    const cx = this.camera.position.x;
-    const cy = this.camera.position.y;
-    const cz = this.camera.position.z;
-    const candidates: { idx: number; d2: number }[] = [];
-    const maxD2 = 42 * 42;
-
-    for (let i = 0; i < this.nodes.length; i++) {
-      if (this.alphaArr[i] < 0.25) continue;
-      const s = this.nodes[i];
-      if (s.track.atlas_id == null || !s.track.atlas_uv) continue;
-      const dx = s.x - cx;
-      const dy = s.y - cy;
-      const dz = s.z - cz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < maxD2) candidates.push({ idx: i, d2 });
-    }
-    candidates.sort((a, b) => a.d2 - b.d2);
-    const count = Math.min(MAX_COVERS, candidates.length);
-    this.coverMesh.count = count;
-
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < count; i++) {
-      const s = this.nodes[candidates[i].idx];
-      const d = Math.sqrt(candidates[i].d2);
-      const fade = THREE.MathUtils.clamp(1 - (d - 14) / 26, 0, 1) * this.alphaArr[candidates[i].idx];
-      dummy.position.set(s.x, s.y, s.z);
-      dummy.scale.setScalar(s.isBeacon ? 1.7 : 1.35);
-      dummy.updateMatrix();
-      this.coverMesh.setMatrixAt(i, dummy.matrix);
-
-      const uv = s.track.atlas_uv!;
-      this.coverUvAttr.setXYZW(i, uv[0], uv[1], uv[2], uv[3]);
-      this.coverLayerAttr.setX(i, s.track.atlas_id ?? 0);
-      this.coverAlphaAttr.setX(i, fade);
-    }
-    this.coverMesh.instanceMatrix.needsUpdate = true;
-    this.coverUvAttr.needsUpdate = true;
-    this.coverLayerAttr.needsUpdate = true;
-    this.coverAlphaAttr.needsUpdate = true;
+    this.hoverRing.position.set(node.x, node.y, node.z);
+    this.hoverRing.lookAt(this.camera.position);
+    this.hoverRing.visible = true;
   }
 
   private loop = () => {
@@ -589,8 +447,10 @@ export class GalaxyRenderer {
 
     this.controls.update();
     const camDist = this.camera.position.distanceTo(this.controls.target);
-    this.updateNearestCovers(camDist);
 
+    if (this.hoverRing.visible) {
+      this.hoverRing.lookAt(this.camera.position);
+    }
     for (const c of this.pathGroup.children) {
       if (c instanceof THREE.Mesh && c.geometry instanceof THREE.RingGeometry) {
         c.lookAt(this.camera.position);
@@ -605,7 +465,8 @@ export class GalaxyRenderer {
     this.setActive(false);
     this.ro.disconnect();
     this.controls.dispose();
-    this.coverTex?.dispose();
+    this.hoverRing.geometry.dispose();
+    (this.hoverRing.material as THREE.Material).dispose();
     this.renderer.dispose();
   }
 }

@@ -17,6 +17,9 @@ export class GalaxyView {
   private labelsLayer!: HTMLElement;
   private labelPool: HTMLButtonElement[] = [];
   private hoverTag!: HTMLElement;
+  private htCover!: HTMLCanvasElement;
+  private htTitle!: HTMLElement;
+  private htSub!: HTMLElement;
   private starCard!: HTMLElement;
   private spotlightPill!: HTMLElement;
   private pathStrip!: HTMLElement;
@@ -87,6 +90,16 @@ export class GalaxyView {
     this.stageEl = this.el.querySelector("#galaxy-stage")!;
     this.labelsLayer = this.el.querySelector("#galaxy-labels")!;
     this.hoverTag = this.el.querySelector("#gx-hover-tag")!;
+    this.hoverTag.innerHTML = `
+      <canvas class="gx-ht-cover" width="36" height="36"></canvas>
+      <div class="gx-ht-meta">
+        <div class="gx-ht-title"></div>
+        <div class="gx-ht-sub"></div>
+      </div>
+    `;
+    this.htCover = this.hoverTag.querySelector(".gx-ht-cover")!;
+    this.htTitle = this.hoverTag.querySelector(".gx-ht-title")!;
+    this.htSub = this.hoverTag.querySelector(".gx-ht-sub")!;
     this.starCard = this.el.querySelector("#gx-star-card")!;
     this.spotlightPill = this.el.querySelector("#gx-spotlight")!;
     this.pathStrip = this.el.querySelector("#gx-path-strip")!;
@@ -316,22 +329,30 @@ export class GalaxyView {
 
     canvas.addEventListener("pointermove", (e) => {
       if (!this.active || !this.renderer) return;
+      const prevId = this.hoveredNode?.id ?? null;
       const node = this.renderer.pickStar(e.clientX, e.clientY);
       this.hoveredNode = node;
       canvas.style.cursor = node ? "pointer" : "grab";
 
       if (!node) {
         this.hoverTag.hidden = true;
+        this.renderer.setHoveredStar(null);
         if (this.previewingId) this.stopPreviewNow();
         clearTimeout(this.previewTimer);
         return;
       }
 
+      if (node.id !== prevId) {
+        this.renderer.setHoveredStar(node);
+        this.htTitle.textContent = node.track.title;
+        this.htSub.textContent = [node.track.artist, node.track.album].filter(Boolean).join(" · ");
+        void drawCover(this.htCover, node.track, false, 2);
+      }
+
       const rect = this.stageEl.getBoundingClientRect();
       this.hoverTag.hidden = false;
-      this.hoverTag.textContent = `${node.track.title} · ${node.track.artist}`;
-      this.hoverTag.style.left = `${Math.min(rect.width - 220, Math.max(12, e.clientX - rect.left + 14))}px`;
-      this.hoverTag.style.top = `${Math.min(rect.height - 36, Math.max(54, e.clientY - rect.top - 12))}px`;
+      this.hoverTag.style.left = `${Math.min(rect.width - 270, Math.max(12, e.clientX - rect.left + 14))}px`;
+      this.hoverTag.style.top = `${Math.min(rect.height - 56, Math.max(54, e.clientY - rect.top - 12))}px`;
 
       if (this.altHeld || this.auditionLatched) {
         this.schedulePreview(node);
@@ -341,6 +362,7 @@ export class GalaxyView {
     canvas.addEventListener("pointerleave", () => {
       this.hoveredNode = null;
       this.hoverTag.hidden = true;
+      this.renderer?.setHoveredStar(null);
       this.stopPreviewNow();
     });
 

@@ -4,11 +4,8 @@
 - **`music-deck`** (`c:\Users\sebas\.gemini\antigravity\scratch\music-deck`):
   - **Stage 2 MVP** (`--verify-stage2` passed): bit-perfect WASAPI Exclusive (`16/44.1`, `24/48`, `24/96`), `.cue` sample-accurate seek, SQLite WAL split.
   - **Stage 3 (3D CLAP Sonic Galaxy Tab)** (`--verify-stage3` passed):
-    - `D:\Music_Index\umap_3d.parquet` loaded in Rust (`parquet` crate, `15,774` live projected tracks with `2,835` purged ghosts filtered out; `2,302` unprojected live tracks placed in deterministic release/moniker/label/genre halos).
-    - `DataArrayTexture` (`mip2` `1024×1024` boot -> `mip1` `2048×2048` upgrade across `7` atlases = `117.44 MB` VRAM) + Airy-disk starfield (`src/galaxy/renderer.ts`).
-    - 3-tier Planetarium Star-Chart landmarks (`src/galaxy/landmarks.ts`) with diffuse-tag filtering, screen-space collision culling, and Constellation Spotlight.
-    - Off-thread `preview-loader` + smooth `-14 dB` ducking & 45 ms hover-to-hover crossfade in `src-tauri/src/audio/engine.rs` (`DAC_LOCKED` respected).
-    - Geodesic Constellation Flight-Path builder (`src/views/GalaxyView.ts`) with `avoid_negative_poles`, sibling snapping for unprojected tracks, and offline 3D k-NN fallback.
+    - `D:\Music_Index\umap_3d.parquet` and `clap_512d.usearch` refreshed over `18,060` live tracks (`0` purged ghosts, `codec_probe_auc_after: 0.2913`) with full `bpm`, `lufs_integrated`, `camelot_key`, `downbeats_json`, and `vocal_presence_curve`.
+    - Sleek `4px` architectural charcoal HUD (`src/views/GalaxyView.ts`, `src/styles.css`), crisp Airy-disk starfield (`src/galaxy/renderer.ts`), hover reticle + `36×36` cover micro-card, 3-tier Planetarium Star-Chart landmarks (`src/galaxy/landmarks.ts`), off-thread `preview-loader` (`src-tauri/src/audio/engine.rs`), and exact-count `6/8/12/16` 512-D geodesics.
 
 ## 2. Stage 4 Goal: 2-Deck "Screw-to-Slush" Pirate Radio Mode
 Replace the placeholder in `src/views/RadioView.ts` with an autonomous **2-Deck SL-1200 Pirate Radio** mode backed by `music-core` (`POST /v1/radio/plan-arc`) and `music-deck`'s Rust DSP bus:

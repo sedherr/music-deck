@@ -1471,28 +1471,47 @@ kbd {
   overflow: hidden;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .gx-landmark {
   position: absolute;
   top: 0;
   left: 0;
   pointer-events: auto;
-  padding: 3px 9px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 3px;
   font-size: 12px;
   font-weight: 500;
-  color: rgba(232, 236, 245, 0.88);
-  background: rgba(11, 14, 22, 0.56);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(6px);
+  color: rgba(220, 224, 232, 0.86);
+  background: transparent;
+  border: 1px solid transparent;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96), 0 0 8px rgba(7, 9, 14, 0.95);
   white-space: nowrap;
   transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
 }
 
+.gx-landmark::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-right: 6px;
+  vertical-align: middle;
+  background: rgba(232, 232, 232, 0.55);
+}
+
 .gx-landmark:hover,
 .gx-landmark.active {
-  color: #ffffff;
-  background: rgba(34, 42, 62, 0.85);
-  border-color: rgba(232, 198, 106, 0.72);
+  color: var(--text);
+  background: rgba(33, 33, 33, 0.92);
+  border-color: var(--active-border);
+}
+
+.gx-landmark:hover::before,
+.gx-landmark.active::before {
+  background: var(--text);
 }
 
 .galaxy-hud-top {
@@ -1511,30 +1530,33 @@ kbd {
 .galaxy-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border-radius: 8px;
-  background: rgba(15, 18, 26, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  gap: 4px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  background: rgba(25, 25, 25, 0.90);
+  border: 1px solid var(--hairline);
   backdrop-filter: blur(10px);
   pointer-events: auto;
 }
 
 .seg {
   display: inline-flex;
-  background: rgba(255, 255, 255, 0.05);
-  border-radius: 6px;
-  padding: 2px;
+  background: var(--control);
+  border: 1px solid var(--hairline);
+  border-radius: 3px;
+  padding: 1px;
 }
 
 .seg-btn,
 .gx-pill,
 .gx-sp-btn,
 .gx-sc-btn {
-  padding: 4px 10px;
-  border-radius: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 3px;
   font-size: 12px;
   color: var(--text-2);
+  border: 1px solid transparent;
   transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
 }
 
@@ -1542,6 +1564,7 @@ kbd {
 .gx-pill[aria-pressed="true"] {
   background: var(--active);
   color: var(--text);
+  border-color: var(--active-border);
 }
 
 .gx-pill:hover,
@@ -1549,7 +1572,7 @@ kbd {
 .gx-sp-btn:hover,
 .gx-sc-btn:hover {
   color: var(--text);
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--control);
 }
 
 .gx-select-wrap {
@@ -1565,11 +1588,12 @@ kbd {
 }
 
 .gx-select {
+  height: 26px;
   background: var(--control);
   color: var(--text);
   border: 1px solid var(--hairline);
-  border-radius: 5px;
-  padding: 3px 6px;
+  border-radius: 3px;
+  padding: 0 6px;
   font-size: 12px;
 }
 
@@ -1581,16 +1605,16 @@ kbd {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: rgba(15, 18, 26, 0.88);
-  border: 1px solid rgba(232, 198, 106, 0.45);
+  padding: 4px 10px;
+  border-radius: 4px;
+  background: rgba(25, 25, 25, 0.94);
+  border: 1px solid var(--active-border);
   backdrop-filter: blur(10px);
 }
 
 .gx-sp-title {
   font-weight: 600;
-  color: var(--gold);
+  color: var(--text);
 }
 
 .gx-sp-meta {
@@ -1601,24 +1625,56 @@ kbd {
 .gx-hover-tag {
   position: absolute;
   pointer-events: none;
-  padding: 4px 8px;
-  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(25, 25, 25, 0.95);
+  border: 1px solid var(--active-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.gx-ht-cover {
+  width: 36px;
+  height: 36px;
+  border-radius: 3px;
+  flex: none;
+  background: #222;
+}
+
+.gx-ht-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.gx-ht-title {
   font-size: 12px;
+  font-weight: 600;
   color: var(--text);
-  background: rgba(12, 15, 22, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.12);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gx-ht-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .gx-star-card {
   position: absolute;
   width: 296px;
   padding: 12px;
-  border-radius: 10px;
-  background: rgba(18, 21, 29, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: var(--chrome);
+  border: 1px solid var(--active-border);
   backdrop-filter: blur(14px);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
 }
 
 .gx-sc-head {
@@ -1631,7 +1687,7 @@ kbd {
 .gx-sc-cover {
   width: 64px;
   height: 64px;
-  border-radius: 6px;
+  border-radius: 3px;
   flex: none;
   background: #222;
 }
@@ -1665,15 +1721,21 @@ kbd {
 }
 
 .gx-sc-btn {
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--control);
+  border: 1px solid var(--hairline);
 }
 
 .gx-sc-btn.primary {
-  background: var(--gold);
+  background: var(--text);
   color: #141414;
-  border-color: var(--gold);
+  border-color: var(--text);
   font-weight: 600;
+}
+
+.gx-sc-btn.primary:hover {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #000000;
 }
 
 .gx-path-strip {
@@ -1682,9 +1744,9 @@ kbd {
   right: 12px;
   bottom: 12px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(15, 18, 26, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  background: rgba(25, 25, 25, 0.94);
+  border: 1px solid var(--hairline);
   backdrop-filter: blur(12px);
 }
 
@@ -1698,7 +1760,7 @@ kbd {
 
 .gx-ps-title {
   font-weight: 600;
-  color: var(--gold);
+  color: var(--text);
   margin-right: auto;
 }
 
@@ -1722,15 +1784,19 @@ kbd {
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 3px;
+  background: var(--control);
+  border: 1px solid var(--hairline);
   font-size: 12px;
 }
 
+.gx-hop-chip:hover {
+  border-color: var(--active-border);
+}
+
 .gx-hop-num {
-  color: var(--gold);
-  font-weight: 600;
+  color: var(--text-3);
+  font-weight: 500;
 }
 
 .gx-hop-rm {

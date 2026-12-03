@@ -37,7 +37,12 @@ function placeholder(ctx: CanvasRenderingContext2D, w: number, h: number, t: Tra
  * Draws `track`'s cover into `canvas` (DPR-aware). `hidden` renders a blind placeholder
  * for unrevealed Omakase picks. Stale async draws are dropped via a per-canvas token.
  */
-export async function drawCover(canvas: HTMLCanvasElement, track: Track | null, hidden = false): Promise<void> {
+export async function drawCover(
+  canvas: HTMLCanvasElement,
+  track: Track | null,
+  hidden = false,
+  mip: 0 | 1 | 2 = 0,
+): Promise<void> {
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || canvas.width;
   const cssH = canvas.clientHeight || canvas.height;
@@ -54,7 +59,7 @@ export async function drawCover(canvas: HTMLCanvasElement, track: Track | null, 
   placeholder(ctx, w, h, track, hidden);
   if (hidden || !track || track.atlas_id == null || !track.atlas_uv) return;
 
-  const bmp = await atlasBitmap(track.atlas_id);
+  const bmp = await atlasBitmapMip(track.atlas_id, mip);
   if (!bmp || canvas.dataset.token !== token) return;
   let [u0, v0, u1, v1] = track.atlas_uv;
   // Accept pixel rects as well as normalized UVs.
