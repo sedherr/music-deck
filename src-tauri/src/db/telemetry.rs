@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
-use crate::paths::{self, TELEMETRY_DB};
+use crate::paths;
 
 pub struct Telemetry {
     conn: Connection,
@@ -66,7 +66,7 @@ fn now() -> String {
 
 impl Telemetry {
     pub fn open() -> Result<Self, String> {
-        let path = paths::assert_writable(TELEMETRY_DB)?;
+        let path = paths::assert_writable(&paths::telemetry_db())?;
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

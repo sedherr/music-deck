@@ -16,8 +16,58 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-pub const CORE_BASE: &str = "http://127.0.0.1:7700/v1";
-pub const CORE_WS: &str = "ws://127.0.0.1:7700/v1/events";
+pub const DEFAULT_CORE_URL: &str = "http://127.0.0.1:7700";
+
+pub fn core_base() -> String {
+    let raw = std::env::var("MUSIC_CORE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_CORE_URL.to_string());
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+pub fn core_ws() -> String {
+    let base = core_base();
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base
+    };
+    format!("{ws_base}/events")
+}
+
+fn resolve_core_dir() -> Option<std::path::PathBuf> {
+    if let Ok(v) = std::env::var("MUSIC_CORE_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            let cand = ancestor.join("music-core");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(6) {
+            let cand = ancestor.join("music-core");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CoreStatus {
@@ -102,7 +152,7 @@ impl CoreClient {
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
-        let url = format!("{CORE_BASE}{path}");
+        let url = format!("{}{path}", core_base());
         let res = self.http.post(&url).json(&body).send().await;
         let res = match res {
             Ok(r) => r,
@@ -161,7 +211,7 @@ impl CoreClient {
     }
 
     pub async fn radio_crates(&self) -> Result<Value, String> {
-        let url = format!("{CORE_BASE}/radio/crates");
+        let url = format!("{}/radio/crates", core_base());
         let res = self.http.get(&url).send().await.map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| e.to_string())?;
@@ -172,7 +222,7 @@ impl CoreClient {
     }
 
     pub async fn plan_radio_arc(&self, body: Value) -> Result<Value, String> {
-        let url = format!("{CORE_BASE}/radio/plan-arc");
+        let url = format!("{}/radio/plan-arc", core_base());
         let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 12_000 } else { 2_500 };
         let res = self
             .http
@@ -192,15 +242,14 @@ impl CoreClient {
     }
 
     pub async fn ensure_daemon_running(&self) {
-        let health_url = format!("{CORE_BASE}/health");
+        let health_url = format!("{}/health", core_base());
         if self.http.get(&health_url).timeout(Duration::from_millis(700)).send().await.is_ok_and(|r| r.status().is_success()) {
             self.note(|s| s.reachable = true);
             return;
         }
-        let core_dir = std::path::PathBuf::from(
-            std::env::var("MUSIC_CORE_DIR")
-                .unwrap_or_else(|_| r"C:\Users\sebas\.gemini\antigravity\scratch\music-core".to_string()),
-        );
+        let Some(core_dir) = resolve_core_dir() else {
+            return;
+        };
         let exe = core_dir.join(r".venv\Scripts\music-core.exe");
         let mut cmd = if exe.exists() {
             let mut c = std::process::Command::new(exe);
@@ -265,7 +314,7 @@ impl CoreClient {
     async fn events_loop(&self, app: AppHandle) {
         let mut backoff = 1u64;
         loop {
-            match connect_async(CORE_WS).await {
+            match connect_async(core_ws()).await {
                 Ok((mut ws, _)) => {
                     backoff = 1;
                     self.note(|s| {
@@ -306,7 +355,7 @@ pub fn sync_incremental_blocking() -> Result<Value, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let res = client
-        .post(format!("{CORE_BASE}/sync/incremental"))
+        .post(format!("{}/sync/incremental", core_base()))
         .json(&json!({ "source": "music-deck/verify-stage2" }))
         .send()
         .map_err(|e| format!("music-core unreachable: {e}"))?;

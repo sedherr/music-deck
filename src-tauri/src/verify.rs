@@ -445,7 +445,7 @@ fn gate4_live_catalog_playlists_and_core() -> Value {
             .build()
             .map_err(|e| e.to_string())?;
         let res = client
-            .post(format!("{}/search/semantic", core_client::CORE_BASE))
+            .post(format!("{}/search/semantic", core_client::core_base()))
             .json(&json!({ "query_text": "ambient synth", "k": 40, "avoid_negative_poles": true }))
             .send()
             .map_err(|e| e.to_string())?;

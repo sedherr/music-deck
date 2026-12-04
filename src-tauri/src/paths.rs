@@ -10,12 +10,37 @@
 use std::fs::File;
 use std::path::PathBuf;
 
-pub const INDEX_ROOT: &str = r"D:\Music_Index";
-pub const CATALOG_DB: &str = r"D:\Music_Index\catalog.sqlite";
-pub const TELEMETRY_DB: &str = r"D:\Music_Index\telemetry.sqlite";
+pub const DEFAULT_INDEX_ROOT: &str = r"D:\Music_Index";
+pub const DEFAULT_RAW_ROOT: &str = r"D:\Music";
+pub const DEFAULT_CANONICAL_ROOT: &str = r"D:\Music_Canonical";
+
+fn env_path(var: &str, default: &str) -> String {
+    let raw = std::env::var(var)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default.to_string());
+    raw.trim().trim_end_matches(['\\', '/']).to_string()
+}
+
+pub fn index_root() -> String {
+    env_path("MUSIC_CORE_INDEX_ROOT", DEFAULT_INDEX_ROOT)
+}
+
+pub fn catalog_db() -> String {
+    format!(r"{}\catalog.sqlite", index_root())
+}
+
+pub fn telemetry_db() -> String {
+    format!(r"{}\telemetry.sqlite", index_root())
+}
 
 /// Roots that must never be opened for writing.
-const READ_ONLY_ROOTS: [&str; 2] = [r"D:\Music", r"D:\Music_Canonical"];
+pub fn read_only_roots() -> Vec<String> {
+    vec![
+        env_path("MUSIC_CORE_RAW_ROOT", DEFAULT_RAW_ROOT),
+        env_path("MUSIC_CORE_CANONICAL_ROOT", DEFAULT_CANONICAL_ROOT),
+    ]
+}
 
 /// Normalizes `D:\...` (or `D:/...`, `file:///D:/...`) into `\\?\D:\...`.
 ///
@@ -94,11 +119,11 @@ fn is_inside(path: &str, root: &str) -> bool {
     p == r || p.starts_with(&format!("{r}\\"))
 }
 
-/// True if `path` lives under `D:\Music` or `D:\Music_Canonical`.
+/// True if `path` lives under the configured raw or canonical music roots.
 pub fn is_read_only_root(path: &str) -> bool {
     let p = to_unc_path(path);
     let s = p.to_string_lossy();
-    READ_ONLY_ROOTS.iter().any(|r| is_inside(&s, r))
+    read_only_roots().iter().any(|r| is_inside(&s, r))
 }
 
 /// Refuses write targets inside the read-only media roots.

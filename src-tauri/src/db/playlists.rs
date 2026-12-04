@@ -1,8 +1,8 @@
 //! Read-only importer for foobar2000 v2 playlists.
 //!
-//! Source: `C:\Users\sebas\AppData\Roaming\foobar2000-v2\playlists-v2.0\index.txt` plus the
-//! `.fplite` files next to it. `.fplite` is a plain-text list of `file://` locations, one per
-//! line. Files are only ever opened for reading; nothing is written back to foobar2000.
+//! Source: `%APPDATA%\foobar2000-v2\playlists-v2.0\index.txt` (overridable via `FB2K_PLAYLIST_DIR`)
+//! plus the `.fplite` files next to it. `.fplite` is a plain-text list of `file://` locations,
+//! one per line. Files are only ever opened for reading; nothing is written back to foobar2000.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,7 +13,18 @@ use serde::Serialize;
 
 use super::catalog::normalize_key;
 
-pub const FB2K_PLAYLIST_DIR: &str = r"C:\Users\sebas\AppData\Roaming\foobar2000-v2\playlists-v2.0";
+pub fn fb2k_playlist_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("FB2K_PLAYLIST_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|appdata| PathBuf::from(appdata).join("foobar2000-v2").join("playlists-v2.0"))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Playlist {
@@ -90,7 +101,10 @@ fn parse_fplite(text: &str, index: &HashMap<String, String>) -> (Vec<String>, us
 }
 
 pub fn import(path_index: &HashMap<String, String>) -> Result<Vec<Playlist>, String> {
-    let dir = Path::new(FB2K_PLAYLIST_DIR);
+    let Some(dir_buf) = fb2k_playlist_dir() else {
+        return Ok(vec![]);
+    };
+    let dir = dir_buf.as_path();
     if !dir.is_dir() {
         return Ok(vec![]);
     }

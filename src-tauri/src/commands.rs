@@ -16,7 +16,7 @@ use crate::core_client::{CoreClient, CoreStatus, SearchHit};
 use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
 use crate::db::telemetry::{OmakasePick, Telemetry};
-use crate::paths::{CATALOG_DB, TELEMETRY_DB};
+use crate::paths::{catalog_db, telemetry_db};
 
 type R<T> = Result<T, String>;
 
@@ -149,13 +149,15 @@ pub struct Diagnostics {
 
 #[tauri::command]
 pub fn get_diagnostics(state: State<'_, AppState>) -> R<Diagnostics> {
+    let cat_path = catalog_db();
+    let tel_path = telemetry_db();
     let catalog = match state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))) {
-        Ok((n, tables)) => json!({ "path": CATALOG_DB, "mode": "read-only", "tracks": n, "tables": tables }),
-        Err(e) => json!({ "path": CATALOG_DB, "error": e }),
+        Ok((n, tables)) => json!({ "path": cat_path, "mode": "read-only", "tracks": n, "tables": tables }),
+        Err(e) => json!({ "path": cat_path, "error": e }),
     };
     let telemetry = match state.with_telemetry(|t| Ok(t.journal_mode.clone())) {
-        Ok(m) => json!({ "path": TELEMETRY_DB, "journal_mode": m, "writer": "music-deck (single writer)" }),
-        Err(e) => json!({ "path": TELEMETRY_DB, "error": e }),
+        Ok(m) => json!({ "path": tel_path, "journal_mode": m, "writer": "music-deck (single writer)" }),
+        Err(e) => json!({ "path": tel_path, "error": e }),
     };
     Ok(Diagnostics {
         anomalies: state.with_catalog(|c| c.quarantine_anomalies()).unwrap_or_default(),

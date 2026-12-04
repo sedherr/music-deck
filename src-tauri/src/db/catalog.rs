@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{quote_ident, v_f64, v_i64, v_json, v_str};
-use crate::paths::{self, CATALOG_DB, INDEX_ROOT};
+use crate::paths;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Track {
@@ -198,7 +198,7 @@ LEFT JOIN labels l ON l.label_id = r.label_id
 
 impl Catalog {
     pub fn open() -> Result<Self, String> {
-        let path = paths::sqlite_path(CATALOG_DB);
+        let path = paths::sqlite_path(&paths::catalog_db());
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -312,12 +312,13 @@ impl Catalog {
             ],
             _ => vec![format!("atlas_{atlas_id}.webp")],
         };
+        let root = paths::index_root();
         for name in &candidates {
             for dir in ["covers", "atlases", "cover_atlases", "atlas", ""] {
                 let p = if dir.is_empty() {
-                    format!(r"{INDEX_ROOT}\{name}")
+                    format!(r"{root}\{name}")
                 } else {
-                    format!(r"{INDEX_ROOT}\{dir}\{name}")
+                    format!(r"{root}\{dir}\{name}")
                 };
                 if let Ok(mut f) = paths::open_read(&p) {
                     let mut buf = Vec::new();
@@ -326,7 +327,7 @@ impl Catalog {
                 }
             }
         }
-        Err(format!("atlas_{atlas_id}.webp not found under {INDEX_ROOT}"))
+        Err(format!("atlas_{atlas_id}.webp not found under {root}"))
     }
 
     /// Reads `D:\Music_Index\umap_3d.parquet` and filters out any purged ghost `track_id`s
@@ -347,7 +348,7 @@ impl Catalog {
             }
         }
 
-        let path = format!(r"{INDEX_ROOT}\umap_3d.parquet");
+        let path = format!(r"{}\umap_3d.parquet", paths::index_root());
         let file = paths::open_read(&path)?;
         let reader = SerializedFileReader::new(file).map_err(|e| format!("parquet {path}: {e}"))?;
         let iter = reader.get_row_iter(None).map_err(|e| format!("parquet iter: {e}"))?;
