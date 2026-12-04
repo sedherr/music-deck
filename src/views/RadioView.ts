@@ -73,6 +73,7 @@ export class RadioView {
   };
   private paramTimer = 0;
   private paramsDirty = false;
+  private paramsInFlight = 0;
   private peakCache = new Map<string, PeakEntry>();
   private peakFetching = new Set<string>();
   private peakRefetch = new Set<string>();
@@ -129,7 +130,9 @@ export class RadioView {
   private syncFromStore() {
     const rs = store.radio;
     if (!rs) return;
-    if (!this.paramsDirty) this.params = { ...this.params, ...rs.params };
+    if (rs.active && !this.paramsDirty && this.paramsInFlight === 0) {
+      this.params = { ...this.params, ...rs.params };
+    }
     this.lastStateAt = performance.now();
     const seqChanged = rs.peaks_seq !== this.lastPeaksSeq;
     this.lastPeaksSeq = rs.peaks_seq;
@@ -897,14 +900,24 @@ export class RadioView {
     this.el.querySelectorAll<HTMLInputElement>("input[type='range']").forEach((inp) => this.syncSliderCss(inp));
   }
 
+  private sendParamsUpdate() {
+    if (!store.radio?.active) return;
+    this.paramsInFlight += 1;
+    const snap = { ...this.params };
+    void api
+      .radioUpdateParams(snap)
+      .catch((e) => toast(String(e), "error"))
+      .finally(() => {
+        this.paramsInFlight = Math.max(0, this.paramsInFlight - 1);
+      });
+  }
+
   private pushParamsDebounced() {
     clearTimeout(this.paramTimer);
     this.paramsDirty = true;
     this.paramTimer = window.setTimeout(() => {
       this.paramsDirty = false;
-      if (store.radio?.active) {
-        void api.radioUpdateParams(this.params).catch((e) => toast(String(e), "error"));
-      }
+      this.sendParamsUpdate();
     }, 180);
   }
 
@@ -1045,10 +1058,11 @@ export class RadioView {
       } else {
         this.params.crate_type = v.slice(0, i);
         this.params.crate_value = v.slice(i + 1);
+        this.params.seed_track_id = null;
       }
       clearTimeout(this.paramTimer);
       this.paramsDirty = false;
-      if (store.radio?.active) void api.radioUpdateParams(this.params).catch((err) => toast(String(err), "error"));
+      this.sendParamsUpdate();
     });
 
     this.el.querySelector("#rd-autochop")?.addEventListener("click", (e) => {
@@ -1077,7 +1091,7 @@ export class RadioView {
         this.params.unheard_ratio = p.unheard;
         this.params.auto_chop = p.autoChop;
         this.render();
-        if (store.radio?.active) void api.radioUpdateParams(this.params);
+        this.sendParamsUpdate();
       });
     });
 

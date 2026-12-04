@@ -572,6 +572,56 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
             rows.next().transpose().map_err(|e| e.to_string())
         }
 
+        pub fn crate_track_ids(&self, crate_type: &str, crate_value: &str) -> Result<Option<HashSet<String>>, String> {
+            let val = crate_value.trim();
+            if crate_type == "none" || val.is_empty() {
+                return Ok(None);
+            }
+            let mut ids = HashSet::new();
+            match crate_type {
+                "scene" => {
+                    if self.schema.tables.contains_key("track_scenes") {
+                        let mut st = self
+                            .conn
+                            .prepare(
+                                "SELECT ts.track_id FROM track_scenes ts
+                                 JOIN scenes s ON s.scene_id = ts.scene_id
+                                 WHERE s.scene_id = ?1 OR LOWER(s.display_name) = LOWER(?1)",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        for r in st.query_map(params![val], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                            ids.insert(r);
+                        }
+                    }
+                }
+                "label" => {
+                    let mut st = self
+                        .conn
+                        .prepare(
+                            "SELECT t.track_id FROM tracks t
+                             JOIN releases r ON r.release_id = t.release_id
+                             JOIN labels l ON l.label_id = r.label_id
+                             WHERE l.label_id = ?1 OR LOWER(l.name) = LOWER(?1)",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    for r in st.query_map(params![val], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                        ids.insert(r);
+                    }
+                }
+                "cohort" => {
+                    let mut st = self
+                        .conn
+                        .prepare("SELECT track_id FROM tracks WHERE binge_cohort_date = ?1")
+                        .map_err(|e| e.to_string())?;
+                    for r in st.query_map(params![val], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                        ids.insert(r);
+                    }
+                }
+                _ => return Ok(None),
+            }
+            Ok(Some(ids))
+        }
+
         pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<Value, String> {
             let mut scenes = Vec::new();
             if self.schema.tables.contains_key("track_scenes") {

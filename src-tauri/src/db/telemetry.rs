@@ -66,7 +66,11 @@ fn now() -> String {
 
 impl Telemetry {
     pub fn open() -> Result<Self, String> {
-        let path = paths::assert_writable(&paths::telemetry_db())?;
+        Self::open_at(&paths::telemetry_db())
+    }
+
+    pub fn open_at(db_path: &str) -> Result<Self, String> {
+        let path = paths::assert_writable(db_path)?;
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

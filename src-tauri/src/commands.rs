@@ -451,11 +451,20 @@ async fn plan_arc_with_fallback(
             }
         }
     }
-    let (candidates, mut banned, mut anchors) = state.with_catalog(|c| {
+    let (mut candidates, mut banned, mut anchors, crate_ids) = state.with_catalog(|c| {
         let cand = c.radio_candidates()?;
         let (b, a) = c.banned_and_anchor_seeds().unwrap_or_default();
-        Ok((cand, b, a))
+        let cids = c
+            .crate_track_ids(&params.crate_type, params.crate_value.as_deref().unwrap_or(""))
+            .unwrap_or(None);
+        Ok((cand, b, a, cids))
     })?;
+    if let Some(ids) = crate_ids {
+        let filtered: Vec<_> = candidates.iter().filter(|r| ids.contains(&r.id)).cloned().collect();
+        if !filtered.is_empty() {
+            candidates = filtered;
+        }
+    }
     for id in exclude_ids {
         banned.insert(id.clone());
     }

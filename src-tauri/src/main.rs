@@ -8,6 +8,8 @@ mod db;
 mod hotkeys;
 mod paths;
 mod verify;
+#[cfg(test)]
+mod invariants_test;
 
 use std::sync::mpsc;
 

@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "lint:invariants": "node scripts/check-invariants.mjs",
+    "check": "node scripts/check-invariants.mjs && tsc --noEmit && cargo test --manifest-path src-tauri/Cargo.toml",
+    "build": "node scripts/check-invariants.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

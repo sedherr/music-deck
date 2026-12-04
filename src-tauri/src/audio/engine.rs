@@ -514,6 +514,11 @@ impl Engine {
                 Ok(())
             }
             EngineCmd::RadioSetArc { params, planner, arc } => {
+                let scope_changed = self.radio_params.crate_type != params.crate_type
+                    || self.radio_params.crate_value != params.crate_value
+                    || self.radio_params.station != params.station
+                    || self.radio_params.seed_track_id != params.seed_track_id
+                    || self.radio_params.seed_query != params.seed_query;
                 if let Some(bus) = self.radio_bus.as_mut() {
                     bus.bumper_mode = params.bumper_mode.clone();
                     bus.auto_chop = params.auto_chop;
@@ -523,8 +528,19 @@ impl Engine {
                 self.radio_planner = planner;
                 self.radio_queue = arc;
                 self.radio_replenishing = false;
-                if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_none()) && self.deck_b_loading.is_none() {
-                    self.load_next_into_slot('B');
+                // Invalidate any in-flight replenish or deck load from before this arc update.
+                self.radio_gen = self.radio_gen.wrapping_add(1);
+                self.deck_a_loading = None;
+                self.deck_b_loading = None;
+                if let Some(cued_slot) = self.radio_bus.as_ref().and_then(|b| {
+                    if b.auto_xfade {
+                        return None;
+                    }
+                    let slot = if b.active_deck == 'A' { 'B' } else { 'A' };
+                    let empty = if slot == 'A' { b.deck_a.track.is_none() } else { b.deck_b.track.is_none() };
+                    (scope_changed || empty).then_some(slot)
+                }) {
+                    self.load_next_into_slot(cued_slot);
                 }
                 self.emit_radio_state();
                 Ok(())
@@ -586,8 +602,12 @@ impl Engine {
                             self.radio_queue.push(item);
                         }
                     }
-                    if self.radio_bus.as_ref().is_some_and(|b| b.deck_b.track.is_none()) && self.deck_b_loading.is_none() {
-                        self.load_next_into_slot('B');
+                    if let Some(cued_slot) = self.radio_bus.as_ref().and_then(|b| {
+                        let slot = if b.active_deck == 'A' { 'B' } else { 'A' };
+                        let empty = if slot == 'A' { b.deck_a.track.is_none() && self.deck_a_loading.is_none() } else { b.deck_b.track.is_none() && self.deck_b_loading.is_none() };
+                        empty.then_some(slot)
+                    }) {
+                        self.load_next_into_slot(cued_slot);
                     }
                     self.emit_radio_state();
                 }

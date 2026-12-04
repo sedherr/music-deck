@@ -223,7 +223,7 @@ impl CoreClient {
 
     pub async fn plan_radio_arc(&self, body: Value) -> Result<Value, String> {
         let url = format!("{}/radio/plan-arc", core_base());
-        let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 12_000 } else { 2_500 };
+        let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 15_000 } else { 8_000 };
         let res = self
             .http
             .post(&url)
