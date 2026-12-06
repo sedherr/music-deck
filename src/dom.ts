@@ -187,6 +187,7 @@ export interface UiPrefs {
   optionalCols: boolean;
   followPlaying: boolean;
   galaxyPalette: "starlight" | "harmonic" | "biolum" | "thermal";
+  galaxyAudition: boolean;
   [key: string]: unknown;
 }
 
@@ -200,4 +201,5 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   optionalCols: false,
   followPlaying: false,
   galaxyPalette: "starlight",
+  galaxyAudition: true,
 });

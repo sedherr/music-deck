@@ -212,12 +212,12 @@ export class GalaxyRenderer {
           vColor = aColor;
           vAlpha = aAlpha;
           vHighlight = aHighlight;
-          // Night-sky scintillation: slow beacon breathing + crisp multi-harmonic star glitter.
-          float slow = sin(uTime * (0.9 + aPulse * 0.7) + aPhase);
-          float fast1 = sin(uTime * (2.4 + fract(aPhase) * 3.6) + aPhase * 1.9);
-          float fast2 = cos(uTime * (1.7 + fract(aPhase * 0.37) * 2.5) + aPhase * 0.7);
-          float sparkle = pow(max(0.0, fast1 * fast2), 3.0);
-          float breath = uAnimate * (slow * 0.12 * aPulse + sparkle * 0.28);
+          // Calm slow night-sky breathing (~4x slower than rapid twinkling).
+          float slow = sin(uTime * (0.22 + aPulse * 0.18) + aPhase);
+          float fast1 = sin(uTime * (0.55 + fract(aPhase) * 0.85) + aPhase * 1.9);
+          float fast2 = cos(uTime * (0.42 + fract(aPhase * 0.37) * 0.60) + aPhase * 0.7);
+          float sparkle = pow(max(0.0, fast1 * fast2), 2.5);
+          float breath = uAnimate * (slow * 0.14 * aPulse + sparkle * 0.22);
           float npPulse = (aHighlight > 1.1 ? (0.20 + uEnergy * 0.62) * uAnimate : 0.0);
           vBreath = breath + npPulse;
           vGlint = uAnimate * sparkle;
@@ -524,6 +524,7 @@ export class GalaxyRenderer {
   }
 
   pickStar(clientX: number, clientY: number): StarNode | null {
+    if (!this.nodes.length) return null;
     const rect = this.canvas.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
@@ -531,7 +532,7 @@ export class GalaxyRenderer {
 
     const m = new THREE.Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse).elements;
     let best: StarNode | null = null;
-    let bestScore = 14 * 14; // 14px radius
+    let bestScore = 18 * 18; // 18px radius
     const hw = rect.width * 0.5;
     const hh = rect.height * 0.5;
 

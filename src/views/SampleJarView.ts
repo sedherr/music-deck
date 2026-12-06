@@ -184,15 +184,17 @@ export class SampleJarView {
         this.activePack = packs[0];
       }
       if (!this.cratesLoaded) {
-        this.cratesLoaded = true;
         api
           .listRadioCrates()
           .then((c) => {
+            this.cratesLoaded = true;
             this.knownScenes = c.scenes.map((s) => s.label);
             this.knownLabels = c.labels.map((l) => l.label);
             this.populateDatalists();
           })
-          .catch(() => {});
+          .catch((e) => {
+            console.warn("Sample Jar crates unavailable:", e);
+          });
       }
       this.renderAll();
     } catch (e) {
@@ -335,7 +337,7 @@ export class SampleJarView {
             const lane = btn.dataset.lane as RouletteLaneName;
             this.assigned[lane] = tid;
             this.locked[lane] = tid;
-            void api.updateStagedLane(itemId, lane).catch(() => {});
+            void api.updateStagedLane(itemId, lane).catch((e) => toast(`Failed to save lane hint: ${e}`, "error"));
             const found = this.staged.find((x) => x.item_id === itemId);
             if (found) found.lane_hint = lane;
             toast(`Pinned to ${lane.toUpperCase()} lane`);
@@ -436,10 +438,11 @@ export class SampleJarView {
     this.scoutLoading = true;
     this.renderCrate();
     try {
+      const parsedBpm = this.scoutBpm ? Number(this.scoutBpm) : NaN;
       const res = await api.searchLoops({
         q: this.scoutQuery || undefined,
         lane: this.scoutLane,
-        bpm: this.scoutBpm ? Number(this.scoutBpm) : undefined,
+        bpm: Number.isFinite(parsedBpm) && parsedBpm > 0 ? parsedBpm : undefined,
         key: this.scoutKey || undefined,
         scene: this.scoutScene || undefined,
         bars: this.bars,
@@ -686,7 +689,12 @@ export class SampleJarView {
       locked_lanes: lockedLanes,
     };
     if (excludeIds && excludeIds.length) body.exclude_track_ids = excludeIds;
-    if (this.targetBpm) body.bpm = Number(this.targetBpm);
+    if (this.targetBpm) {
+      const bpmNum = Number(this.targetBpm);
+      if (Number.isFinite(bpmNum) && bpmNum >= 40 && bpmNum <= 240) {
+        body.bpm = bpmNum;
+      }
+    }
     if (this.mode === "steered") {
       if (this.sceneFilter) body.scene = this.sceneFilter;
       if (this.labelFilter) body.label = this.labelFilter;
@@ -708,8 +716,14 @@ export class SampleJarView {
     const tick = async () => {
       try {
         const st: StemJobResponse = await api.getStemJob(jobId);
-        if (st.status === "queued" || st.status === "running") {
-          this.spinStatus = `Job ${jobId.slice(0, 8)} (${st.status}) — running htdemucs_ft on GPU & assembling .als / .adg…`;
+        if (st.status === "queued") {
+          this.spinStatus = "Queued stem separation — waiting for GPU worker…";
+          this.renderStatusBar();
+          this.pollTimer = window.setTimeout(() => void tick(), 1200);
+          return;
+        }
+        if (st.status === "running") {
+          this.spinStatus = "Separating stems on GPU & assembling Ableton Live 12 pack…";
           this.renderStatusBar();
           this.pollTimer = window.setTimeout(() => void tick(), 1200);
           return;
@@ -731,7 +745,7 @@ export class SampleJarView {
             const bpm = this.activePack.provenance?.target_bpm ? `${Math.round(this.activePack.provenance.target_bpm)} BPM` : "";
             void api
               .playLocalPackAudio(this.activePack.preview_path, `Full Mix — ${this.activePack.pack_name}`, bpm)
-              .catch(() => {});
+              .catch((e) => toast(`Preview playback failed: ${e}`, "error"));
           }
         } else {
           this.renderAll();

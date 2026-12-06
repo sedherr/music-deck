@@ -34,8 +34,9 @@ export class GalaxyView {
   private labelMode: LandmarkMode = "auto";
   private palette: GalaxyPalette = uiPrefs.load().galaxyPalette;
   private followPlaying = true;
-  private auditionLatched = false;
+  private auditionLatched = uiPrefs.load().galaxyAudition;
   private altHeld = false;
+  private lastPannedId: string | null = null;
 
   private spotlight: Landmark | null = null;
   private spotlightSet: Set<number> | null = null;
@@ -45,6 +46,7 @@ export class GalaxyView {
   private previewTimer = 0;
   private previewingId: string | null = null;
   private lastDacToastAt = 0;
+  private lastPreviewErrToastAt = 0;
 
   private bridgeEndpoints: [string, string] | null = null;
   /** Signature of the DJ Mode trail last pushed to the renderer ("" = none drawn). */
@@ -91,7 +93,7 @@ export class GalaxyView {
         </div>
 
         <div class="galaxy-bar">
-          <button type="button" class="gx-pill" id="gx-audition" aria-pressed="false" title="Hold Alt + hover a star, or toggle on">Audition (Alt)</button>
+          <button type="button" class="gx-pill" id="gx-audition" aria-pressed="${this.auditionLatched}" title="Hover any star to audition (or hold Alt when toggled off)">Hover audition</button>
           <button type="button" class="gx-pill" id="gx-follow" aria-pressed="true">Follow playing</button>
           <button type="button" class="gx-pill" id="gx-clear-trail" hidden title="Clear listening constellation trail">Clear trail</button>
           <button type="button" class="gx-pill" id="gx-reset">Reset sky</button>
@@ -152,15 +154,7 @@ export class GalaxyView {
         this.syncListeningTrail();
       }
       this.refreshVisibility();
-      if (
-        this.active &&
-        this.followPlaying &&
-        pid &&
-        !this.bridgeEndpoints &&
-        !this.renderer?.isUserOrbitingRecently(6000)
-      ) {
-        this.focusTrack(pid, false, 950);
-      }
+      this.panToPlayingIfNeeded(true);
     });
   }
 
@@ -192,6 +186,7 @@ export class GalaxyView {
       if (this.spotlight) {
         escapeStack.push("gx-spotlight", () => this.clearSpotlight(true), this.renderer?.canvas ?? null);
       }
+      this.panToPlayingIfNeeded(false);
     }
   }
 
@@ -203,16 +198,27 @@ export class GalaxyView {
     }
   }
 
-  focusTrack(trackId: string, openCard = true, durationMs = 650) {
-    if (!this.dataset || !this.renderer) return;
+  focusTrack(trackId: string, openCard = true, durationMs = 650): boolean {
+    if (!this.dataset || !this.renderer) return false;
     const node =
       this.viewMode === "tracks"
         ? this.dataset.trackById.get(trackId)
         : this.dataset.albumByTrackId.get(trackId);
-    if (!node) return;
+    if (!node) return false;
     this.renderer.flyTo(node.x, node.y, node.z, 24, durationMs);
     if (openCard) {
       this.renderStarCard(node, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.45);
+    }
+    return true;
+  }
+
+  private panToPlayingIfNeeded(respectOrbitGrace: boolean) {
+    const pid = store.nowPlayingId;
+    if (!this.active || !this.followPlaying || !pid || this.bridgeEndpoints) return;
+    if (pid === this.lastPannedId) return;
+    if (respectOrbitGrace && this.renderer?.isUserOrbitingRecently(6000)) return;
+    if (this.focusTrack(pid, false, 950)) {
+      this.lastPannedId = pid;
     }
   }
 
@@ -276,6 +282,7 @@ export class GalaxyView {
     this.clearSpotlight(false);
     this.syncListeningTrail();
     this.refreshVisibility();
+    this.panToPlayingIfNeeded(false);
   }
 
   private refreshVisibility() {
@@ -389,13 +396,23 @@ export class GalaxyView {
     btnAudition.addEventListener("click", () => {
       this.auditionLatched = !this.auditionLatched;
       btnAudition.setAttribute("aria-pressed", String(this.auditionLatched));
-      if (!this.auditionLatched && !this.altHeld) this.stopPreviewNow();
+      uiPrefs.save({ galaxyAudition: this.auditionLatched });
+      if (!this.auditionLatched && !this.altHeld) {
+        this.stopPreviewNow();
+      } else if (this.auditionLatched) {
+        if (store.status?.dac_locked) {
+          toast("Unlock DAC to audition stars");
+        } else if (this.active && this.hoveredNode) {
+          this.schedulePreview(this.hoveredNode);
+        }
+      }
     });
 
     const btnFollow = this.el.querySelector<HTMLButtonElement>("#gx-follow")!;
     btnFollow.addEventListener("click", () => {
       this.followPlaying = !this.followPlaying;
       btnFollow.setAttribute("aria-pressed", String(this.followPlaying));
+      if (this.followPlaying) this.panToPlayingIfNeeded(false);
     });
 
     this.clearTrailBtn.addEventListener("click", () => {
@@ -409,13 +426,17 @@ export class GalaxyView {
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Alt" && !this.altHeld) {
-        this.altHeld = true;
-        if (this.active && this.hoveredNode) this.schedulePreview(this.hoveredNode);
+      if (e.key === "Alt") {
+        if (this.active) e.preventDefault();
+        if (!this.altHeld) {
+          this.altHeld = true;
+          if (this.active && this.hoveredNode) this.schedulePreview(this.hoveredNode);
+        }
       }
     });
     window.addEventListener("keyup", (e) => {
       if (e.key === "Alt") {
+        if (this.active) e.preventDefault();
         this.altHeld = false;
         if (!this.auditionLatched) this.stopPreviewNow();
       }
@@ -442,6 +463,19 @@ export class GalaxyView {
 
     canvas.addEventListener("pointermove", (e) => {
       if (!this.active || !this.renderer) return;
+      // Keep altHeld in sync even if Windows/WebView2 swallows keyup or steals focus on Alt.
+      if (e.altKey !== this.altHeld) {
+        this.altHeld = e.altKey;
+        if (!this.altHeld && !this.auditionLatched) this.stopPreviewNow();
+      }
+      if (e.buttons !== 0) {
+        // User is dragging/orbiting the camera — pause hover audition until release.
+        this.hoverTag.hidden = true;
+        this.renderer.setHoveredStar(null);
+        this.hoveredNode = null;
+        this.stopPreviewNow();
+        return;
+      }
       const prevId = this.hoveredNode?.id ?? null;
       const node = this.renderer.pickStar(e.clientX, e.clientY);
       this.hoveredNode = node;
@@ -505,13 +539,17 @@ export class GalaxyView {
       if (this.hoveredNode?.id !== node.id) return;
       this.previewingId = node.id;
       api.previewTrack(node.id, 0.35).catch((err) => {
+        if (this.previewingId === node.id) this.previewingId = null;
         const msg = String(err);
+        const now = performance.now();
         if (msg.includes("DAC_LOCKED")) {
-          const now = performance.now();
-          if (now - this.lastDacToastAt > 3000) {
+          if (now - this.lastDacToastAt > 5000) {
             this.lastDacToastAt = now;
             toast("Unlock DAC to audition stars");
           }
+        } else if (now - this.lastPreviewErrToastAt > 4000) {
+          this.lastPreviewErrToastAt = now;
+          toast(`Audition failed: ${msg}`, "error");
         }
       });
     }, 180);

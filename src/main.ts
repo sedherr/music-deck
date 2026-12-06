@@ -677,13 +677,17 @@ function renderNowPlaying() {
   const down = $("#btn-down");
   const blind = store.blind;
   void drawCover(npCover, t, blind);
-  if (!t) {
+  const eph = !t && store.ephemeralTrack && store.ephemeralTrack.id === store.nowPlayingId ? store.ephemeralTrack : null;
+  if (!t && !eph) {
     title.textContent = "Nothing playing";
     sub.textContent = "Double-click a track or press Surprise me";
+  } else if (eph) {
+    title.textContent = eph.title;
+    sub.textContent = [eph.artist, eph.album].filter(Boolean).join(" · ");
   } else if (blind) {
     title.textContent = "Blind Omakase";
     sub.textContent = "Listen first — click to reveal, then rate";
-  } else {
+  } else if (t) {
     title.textContent = t.title;
     sub.textContent = [t.artist, t.album, t.year].filter(Boolean).join(" · ");
   }
@@ -733,9 +737,15 @@ function renderFormat() {
         .join("\n")
     : "";
   const locked = !!s?.dac_locked;
+  const djActive = mode === "32f DJ";
   dacSwitch.setAttribute("aria-checked", String(locked));
+  dacSwitch.disabled = djActive;
+  dacSwitch.title = djActive
+    ? "Bit-perfect DAC lock unavailable during DJ Mode (32f DSP bus)"
+    : "Lock the DAC: WASAPI Exclusive bit-perfect output";
   $(".dac-lock", dacSwitch).innerHTML = locked ? icons.lock : icons.unlock;
-  pitch.disabled = locked;
+  pitch.disabled = locked || djActive;
+  pitch.title = djActive ? "Use Deck A/B ultra-pitch sliders in DJ Mode" : "";
   if (s && document.activeElement !== pitch) {
     pitch.value = String(s.pitch);
     pitchOut.value = `${s.pitch > 0 ? "+" : ""}${s.pitch.toFixed(1)}%`;
@@ -811,7 +821,7 @@ bindPointerScrub(scrubber, {
     scrubber.classList.remove("dragging");
     dragMs = msAt(clientX).ms;
     store.positionMs = dragMs;
-    void api.seek(dragMs);
+    void api.seek(dragMs).catch((e) => toast(String(e), "error"));
     renderPosition();
   },
   onCancel: () => {
@@ -823,7 +833,7 @@ bindPointerScrub(scrubber, {
 scrubber.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  void api.seek(store.positionMs + (e.key === "ArrowRight" ? 5000 : -5000));
+  void api.seek(store.positionMs + (e.key === "ArrowRight" ? 5000 : -5000)).catch((err) => toast(String(err), "error"));
 });
 
 // Pitch (varispeed, DSP mode only).
@@ -832,19 +842,22 @@ pitch.addEventListener("input", () => {
   const v = Number(pitch.value);
   pitchOut.value = `${v > 0 ? "+" : ""}${v.toFixed(1)}%`;
   cancelAnimationFrame(pitchRaf);
-  pitchRaf = requestAnimationFrame(() => void api.setPitch(v));
+  pitchRaf = requestAnimationFrame(() => void api.setPitch(v).catch((err) => toast(String(err), "error")));
 });
 pitch.addEventListener("dblclick", () => {
   pitch.value = "0";
   pitchOut.value = "0.0%";
-  void api.setPitch(0);
+  void api.setPitch(0).catch((err) => toast(String(err), "error"));
 });
 
 // DAC lock switch.
 dacSwitch.addEventListener("click", () => {
   const locked = dacSwitch.getAttribute("aria-checked") !== "true";
   dacSwitch.setAttribute("aria-checked", String(locked));
-  void api.setDacLock(locked).catch((e) => toast(String(e), "error"));
+  void api.setDacLock(locked).catch((e) => {
+    toast(String(e), "error");
+    renderFormat();
+  });
 });
 
 // Volume wedge (pointer capture + rollback on cancel/lostpointercapture; bypassed when DAC locked).
@@ -858,7 +871,7 @@ function setVolumeUi(v: number) {
 }
 function commitVolume(v: number) {
   setVolumeUi(v);
-  void api.setVolume(currentVolume);
+  void api.setVolume(currentVolume).catch((err) => toast(String(err), "error"));
 }
 let volStart = 0.8;
 const volAt = (x: number) => {

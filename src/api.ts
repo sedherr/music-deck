@@ -325,6 +325,8 @@ export interface PositionEvent {
 
 export interface TrackStartedEvent {
   trackId: string;
+  title?: string | null;
+  artist?: string | null;
   outputMode: OutputMode;
   omakaseSession: string | null;
 }

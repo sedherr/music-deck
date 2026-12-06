@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::audio::engine::{EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
+use crate::audio::engine::{is_ephemeral_pack_id, EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
 use crate::audio::radio::{
     plan_arc_sqlite, PreparedDeckTrack, RadioArcItem, RadioDeckAction, RadioParams, RadioStatePayload,
 };
@@ -223,6 +223,9 @@ pub fn set_pitch(state: State<'_, AppState>, pitch: f32) -> R<()> {
 
 #[tauri::command]
 pub fn set_dac_lock(state: State<'_, AppState>, locked: bool) -> R<()> {
+    if locked && state.engine.radio_status().active {
+        return Err("Stop DJ Mode before enabling Bit-Perfect DAC Lock".into());
+    }
     state.engine.send(EngineCmd::SetDacLock(locked))
 }
 
@@ -703,7 +706,20 @@ pub fn radio_stop(state: State<'_, AppState>) -> R<()> {
 
 #[tauri::command]
 pub async fn radio_update_params(state: State<'_, AppState>, params: RadioParams) -> R<()> {
-    let (planner, arc) = plan_arc_with_fallback(&state, &params, 6, None, None, false, &[], None).await?;
+    let rs = state.engine.radio_status();
+    let active_deck = if rs.active_deck == "B" { &rs.deck_b } else { &rs.deck_a };
+    let cued_deck = if rs.active_deck == "B" { &rs.deck_a } else { &rs.deck_b };
+    let mut exclude: Vec<String> = Vec::new();
+    if let Some(ref id) = active_deck.track_id {
+        exclude.push(id.clone());
+    }
+    if let Some(ref id) = cued_deck.track_id {
+        exclude.push(id.clone());
+    }
+    let cur_id = rs.active.then(|| active_deck.track_id.as_deref()).flatten();
+    let cur_pitch = cur_id.map(|_| active_deck.pitch_pct);
+    let cur_ht = cur_id.is_some() && active_deck.half_time;
+    let (planner, arc) = plan_arc_with_fallback(&state, &params, 6, cur_id, cur_pitch, cur_ht, &exclude, None).await?;
     state.engine.send(EngineCmd::RadioSetArc { params, planner, arc })
 }
 
@@ -753,16 +769,26 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
                 );
             }
-            EngineEvent::TrackStarted { track_id, output_mode, omakase_session, varispeed_ratio } => {
-                let state = app.state::<AppState>();
-                let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" { "pirate_radio" } else { output_mode.as_str() };
-                match state.with_telemetry(|t| t.begin_play_with_ratio(&track_id, mode, varispeed_ratio, omakase_session.as_deref())) {
-                    Ok(id) => open_event = Some((track_id.clone(), id)),
-                    Err(e) => state.push_log("telemetry", &e),
+            EngineEvent::TrackStarted { track_id, title, artist, output_mode, omakase_session, varispeed_ratio } => {
+                if !is_ephemeral_pack_id(&track_id) {
+                    let state = app.state::<AppState>();
+                    let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" { "pirate_radio" } else { output_mode.as_str() };
+                    match state.with_telemetry(|t| t.begin_play_with_ratio(&track_id, mode, varispeed_ratio, omakase_session.as_deref())) {
+                        Ok(id) => open_event = Some((track_id.clone(), id)),
+                        Err(e) => state.push_log("telemetry", &e),
+                    }
+                } else {
+                    open_event = None;
                 }
                 let _ = app.emit(
                     "audio://track-started",
-                    json!({ "trackId": track_id, "outputMode": output_mode, "omakaseSession": omakase_session }),
+                    json!({
+                        "trackId": track_id,
+                        "title": title,
+                        "artist": artist,
+                        "outputMode": output_mode,
+                        "omakaseSession": omakase_session
+                    }),
                 );
             }
             EngineEvent::TrackEnded { track_id, listened_ms, duration_ms, completed } => {
@@ -800,7 +826,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 tauri::async_runtime::spawn(async move {
                     let st = app2.state::<AppState>();
                     let replace = disliked_track_id.is_some();
-                    if let Ok((planner, arc)) = plan_arc_with_fallback(
+                    match plan_arc_with_fallback(
                         &st,
                         &params,
                         8,
@@ -812,12 +838,18 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     )
                     .await
                     {
-                        let _ = st.engine.send(EngineCmd::RadioAppendArc {
-                            gen,
-                            replace,
-                            planner,
-                            arc,
-                        });
+                        Ok((planner, arc)) => {
+                            let _ = st.engine.send(EngineCmd::RadioAppendArc {
+                                gen,
+                                replace,
+                                planner,
+                                arc,
+                            });
+                        }
+                        Err(e) => {
+                            st.push_log("radio", &format!("arc replenish failed: {e}"));
+                            let _ = st.engine.send(EngineCmd::RadioReplenishFailed { gen });
+                        }
                     }
                 });
             }

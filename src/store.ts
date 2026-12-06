@@ -23,6 +23,8 @@ class Store extends EventTarget {
   positionMs = 0;
   durationMs: number | null = null;
   nowPlayingId: string | null = null;
+  /** Metadata for non-catalog local audio (e.g., Sample Jar preview_mix.flac or solo stems). */
+  ephemeralTrack: { id: string; title: string; artist: string; album: string } | null = null;
   queue: string[] = [];
   queueIndex = -1;
   omakase: OmakaseState | null = null;
@@ -144,12 +146,14 @@ export async function next(): Promise<void> {
 export async function prev(): Promise<void> {
   const run = playbackRunner.next();
   if (store.positionMs > 3000 || store.queueIndex <= 0) {
-    await api.seek(0);
+    await api.seek(0).catch((e) => {
+      if (run.isCurrent()) toast(String(e), "error");
+    });
     return;
   }
   store.queueIndex--;
   await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
-    if (run.isCurrent()) toast(String(e));
+    if (run.isCurrent()) toast(String(e), "error");
   });
   if (!run.isCurrent()) return;
   syncQueueNext();
@@ -161,7 +165,7 @@ export async function togglePlay(): Promise<void> {
     await playFrom(ids, 0);
     return;
   }
-  await api.transport("toggle");
+  await api.transport("toggle").catch((e) => toast(String(e), "error"));
 }
 
 export async function surpriseMe(): Promise<void> {
@@ -186,28 +190,32 @@ export async function revealOmakase(): Promise<void> {
 
 /** Thumbs: 5.0★ / 0.5★, toggling off clears. Omakase ratings go through the session. */
 export async function rate(kind: "up" | "down"): Promise<void> {
-  if (kind === "down" && store.radio?.active) {
-    await api.radioDeckControl({ action: "dislike_cut", track_id: store.nowPlayingId });
-    toast("Marked 0.5★ — cutting to Deck B");
-    return;
-  }
-  const t = store.nowPlaying;
-  if (!t) return;
-  const stars = kind === "up" ? 5 : 0.5;
-  if (store.omakase && store.omakase.trackId === t.id) {
-    if (!store.omakase.revealed) {
-      toast("Reveal the track before rating it");
+  try {
+    if (kind === "down" && store.radio?.active) {
+      await api.radioDeckControl({ action: "dislike_cut", track_id: store.nowPlayingId });
+      toast("Marked 0.5★ — cutting to next deck");
       return;
     }
-    await api.rateOmakase(store.omakase.sessionId, stars);
-    t.rating = stars;
-  } else {
-    const nextStars = t.rating === stars ? null : stars;
-    await api.rateTrack(t.id, nextStars);
-    t.rating = nextStars;
+    const t = store.nowPlaying;
+    if (!t) return;
+    const stars = kind === "up" ? 5 : 0.5;
+    if (store.omakase && store.omakase.trackId === t.id) {
+      if (!store.omakase.revealed) {
+        toast("Reveal the track before rating it");
+        return;
+      }
+      await api.rateOmakase(store.omakase.sessionId, stars);
+      t.rating = stars;
+    } else {
+      const nextStars = t.rating === stars ? null : stars;
+      await api.rateTrack(t.id, nextStars);
+      t.rating = nextStars;
+    }
+    store.emit("nowplaying");
+    store.emit("tracks-meta");
+  } catch (e) {
+    toast(String(e), "error");
   }
-  store.emit("nowplaying");
-  store.emit("tracks-meta");
 }
 
 let lastMediaKeyAt = 0;
@@ -268,6 +276,16 @@ export function initStoreEvents(): void {
   });
   on("audio://track-started", (e) => {
     store.nowPlayingId = e.trackId;
+    if (!store.byId.has(e.trackId) && e.title) {
+      store.ephemeralTrack = {
+        id: e.trackId,
+        title: e.title,
+        artist: e.artist || "Sample Jar",
+        album: "Ableton Roulette",
+      };
+    } else {
+      store.ephemeralTrack = null;
+    }
     store.positionMs = 0;
     store.durationMs = store.byId.get(e.trackId)?.duration_ms ?? null;
     const idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));

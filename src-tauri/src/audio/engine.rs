@@ -80,6 +80,7 @@ pub enum EngineCmd {
     RadioDeckLoaded { gen: u64, slot: char, track: Box<PreparedDeckTrack> },
     RadioDeckLoadFailed { gen: u64, slot: char },
     RadioAppendArc { gen: u64, replace: bool, planner: String, arc: Vec<RadioArcItem> },
+    RadioReplenishFailed { gen: u64 },
     RadioDeckAction(RadioDeckAction),
     Shutdown,
 }
@@ -111,7 +112,14 @@ pub struct EngineStatus {
 pub enum EngineEvent {
     Status(EngineStatus),
     Position { track_id: String, position_ms: u64, duration_ms: Option<u64> },
-    TrackStarted { track_id: String, output_mode: String, omakase_session: Option<String>, varispeed_ratio: f64 },
+    TrackStarted {
+        track_id: String,
+        title: Option<String>,
+        artist: Option<String>,
+        output_mode: String,
+        omakase_session: Option<String>,
+        varispeed_ratio: f64,
+    },
     TrackEnded { track_id: String, listened_ms: u64, duration_ms: u64, completed: bool },
     Spectrum(Vec<f32>),
     RadioState(RadioStatePayload),
@@ -319,6 +327,10 @@ struct Engine {
     bottom_bar_deck: char,
 }
 
+pub fn is_ephemeral_pack_id(track_id: &str) -> bool {
+    track_id.starts_with("pack:")
+}
+
 fn out_channels(src: usize) -> usize {
     if src == 1 {
         2
@@ -446,6 +458,7 @@ impl Engine {
                 if self.radio_bus.is_some() {
                     self.stop_radio();
                 }
+                self.clear_preview_state();
                 self.finish_current(false);
                 self.next = None;
                 self.pending_switch = None;
@@ -465,6 +478,7 @@ impl Engine {
                 if self.radio_bus.is_some() {
                     self.stop_radio();
                 }
+                self.clear_preview_state();
                 self.finish_current(false);
                 self.out = None;
                 self.playing = false;
@@ -487,14 +501,20 @@ impl Engine {
             }
             EngineCmd::SetDacLock(locked) => {
                 if self.radio_bus.is_some() {
+                    let res = if locked {
+                        Err("Stop DJ Mode before enabling Bit-Perfect DAC Lock".to_string())
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = res {
+                        let _ = self.evt.send(EngineEvent::Error(e));
+                    }
                     self.publish_status();
                     return true;
                 }
                 self.dac_locked = locked;
                 if locked {
-                    self.preview = None;
-                    self.fading_preview = None;
-                    self.duck_gain = 1.0;
+                    self.clear_preview_state();
                 }
                 self.reconfigure_output(true)
             }
@@ -512,6 +532,9 @@ impl Engine {
             }
             EngineCmd::RadioStop => {
                 self.stop_radio();
+                if let Some(s) = &self.smtc {
+                    s.set_stopped();
+                }
                 Ok(())
             }
             EngineCmd::RadioSetArc { params, planner, arc } => {
@@ -597,6 +620,7 @@ impl Engine {
                         if let Some(ref ta) = bus.deck_a.track { seen.insert(ta.meta.track_id.clone()); }
                         if let Some(ref tb) = bus.deck_b.track { seen.insert(tb.meta.track_id.clone()); }
                     }
+                    if let Some(ref la) = self.deck_a_loading { seen.insert(la.track_id.clone()); }
                     if let Some(ref lb) = self.deck_b_loading { seen.insert(lb.track_id.clone()); }
                     for item in arc {
                         if seen.insert(item.track_id.clone()) {
@@ -611,6 +635,12 @@ impl Engine {
                         self.load_next_into_slot(cued_slot);
                     }
                     self.emit_radio_state();
+                }
+                Ok(())
+            }
+            EngineCmd::RadioReplenishFailed { gen } => {
+                if gen == self.radio_gen {
+                    self.radio_replenishing = false;
                 }
                 Ok(())
             }
@@ -705,6 +735,8 @@ impl Engine {
         }
         let _ = self.evt.send(EngineEvent::TrackStarted {
             track_id: cur.track.id.clone(),
+            title: Some(cur.track.title.clone()),
+            artist: Some(cur.track.artist.clone()),
             output_mode: self.mode_label(),
             omakase_session: cur.track.omakase_session.clone(),
             varispeed_ratio: 1.0 + self.pitch as f64 / 100.0,
@@ -944,18 +976,35 @@ impl Engine {
         }
         self.bytes.clear();
         if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat) {
+            let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(RADIO_SR as f32).max(8000.0);
             let vol = self.volume.powi(3);
-            if let Some(bus) = self.radio_bus.as_mut() {
+            if !self.playing {
                 for _ in 0..n {
-                    let (l, r, _) = bus.render_frame();
-                    let sl = (l * vol).clamp(-0.99, 0.99);
-                    let sr = (r * vol).clamp(-0.99, 0.99);
+                    let prev = self.next_preview_frame(out_sr);
                     for c in 0..ch {
-                        let s = if c == 0 { sl } else { sr };
+                        let s = (prev[c.min(1)] * vol).clamp(-0.99, 0.99);
                         self.bytes.extend_from_slice(&s.to_le_bytes());
                     }
-                    let _ = self.spec_tx.push(0.5 * (sl + sr));
                 }
+                self.out.as_mut().expect("output").write(&self.bytes, n)?;
+                if self.preview.is_none() && self.fading_preview.is_none() {
+                    if let Some(o) = self.out.as_mut() {
+                        let _ = o.pause();
+                    }
+                }
+                return Ok(());
+            }
+            for _ in 0..n {
+                let (l, r, _) = self.radio_bus.as_mut().expect("radio_bus").render_frame();
+                let duck = self.step_duck_gain(out_sr);
+                let prev = self.next_preview_frame(out_sr);
+                let sl = ((l * duck + prev[0]) * vol).clamp(-0.99, 0.99);
+                let sr = ((r * duck + prev[1]) * vol).clamp(-0.99, 0.99);
+                for c in 0..ch {
+                    let s = if c == 0 { sl } else { sr };
+                    self.bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                let _ = self.spec_tx.push(0.5 * (sl + sr));
             }
             self.out.as_mut().expect("output").write(&self.bytes, n)?;
             let finished = if let Some(bus) = self.radio_bus.as_mut() {
@@ -992,6 +1041,8 @@ impl Engine {
                         }
                         let _ = self.evt.send(EngineEvent::TrackStarted {
                             track_id: ta.meta.track_id.clone(),
+                            title: Some(ta.meta.title.clone()),
+                            artist: Some(ta.meta.artist.clone()),
                             output_mode: "32f DJ".into(),
                             omakase_session: None,
                             varispeed_ratio: active_voice.ratio(),
@@ -1036,6 +1087,12 @@ impl Engine {
         }
         self.out.as_mut().expect("output").write(&self.bytes, n)?;
 
+        if !self.playing && self.preview.is_none() && self.fading_preview.is_none() {
+            if let Some(o) = self.out.as_mut() {
+                let _ = o.pause();
+            }
+        }
+
         if self.draining && self.src_avail() == 0 {
             // Let the device play out what is already queued before stopping.
             self.tail_cycles += 1;
@@ -1055,6 +1112,7 @@ impl Engine {
         deck_a: Option<PreparedDeckTrack>,
         deck_b: Option<PreparedDeckTrack>,
     ) -> Result<(), String> {
+        self.clear_preview_state();
         self.finish_current(false);
         self.out = None;
         self.ensure_endpoint()?;
@@ -1106,6 +1164,8 @@ impl Engine {
             self.radio_history.push_back(a.meta.track_id.clone());
             let _ = self.evt.send(EngineEvent::TrackStarted {
                 track_id: a.meta.track_id.clone(),
+                title: Some(a.meta.title.clone()),
+                artist: Some(a.meta.artist.clone()),
                 output_mode: "32f DJ".into(),
                 omakase_session: None,
                 varispeed_ratio: bus.deck_a.ratio(),
@@ -1182,6 +1242,8 @@ impl Engine {
             (Some(last.track_id.clone()), last.pitch_pct, last.half_time)
         } else if let Some(ref lb) = self.deck_b_loading {
             (Some(lb.track_id.clone()), lb.pitch_pct, lb.half_time)
+        } else if let Some(ref la) = self.deck_a_loading {
+            (Some(la.track_id.clone()), la.pitch_pct, la.half_time)
         } else if let Some(ref tb) = self.radio_bus.as_ref().and_then(|b| b.deck_b.track.as_ref()) {
             (Some(tb.meta.track_id.clone()), tb.meta.pitch_pct, tb.meta.half_time)
         } else if let Some(ref ta) = self.radio_bus.as_ref().and_then(|b| b.deck_a.track.as_ref()) {
@@ -1206,7 +1268,25 @@ impl Engine {
     }
 
     fn stop_radio(&mut self) {
-        self.radio_bus = None;
+        if let Some(bus) = self.radio_bus.take() {
+            let active_voice = if bus.active_deck == 'B' { &bus.deck_b } else { &bus.deck_a };
+            if let Some(ref t) = active_voice.track {
+                let listened_ms = (active_voice.listened_frames * 1000) / RADIO_SR as u64;
+                let _ = self.evt.send(EngineEvent::TrackEnded {
+                    track_id: t.meta.track_id.clone(),
+                    listened_ms,
+                    duration_ms: t.duration_ms,
+                    completed: false,
+                });
+            }
+        }
+        self.radio_gen = self.radio_gen.wrapping_add(1);
+        self.deck_a_loading = None;
+        self.deck_b_loading = None;
+        self.pending_drop = None;
+        self.radio_replenishing = false;
+        self.radio_queue.clear();
+        self.clear_preview_state();
         self.playing = false;
         self.spec_playing.store(false, Ordering::Relaxed);
         if let Some(prior) = self.prior_dac_locked.take() {
@@ -1591,6 +1671,21 @@ impl Engine {
         out
     }
 
+    fn clear_preview_state(&mut self) {
+        self.preview_seq.fetch_add(1, Ordering::Relaxed);
+        self.preview = None;
+        self.fading_preview = None;
+        self.duck_gain = 1.0;
+    }
+
+    fn step_duck_gain(&mut self, out_sr: f32) -> f32 {
+        let target_duck = if self.preview.as_ref().is_some_and(|p| !p.releasing) { 0.20 } else { 1.0 };
+        let tau = if target_duck < self.duck_gain { 0.060 } else { 0.120 };
+        let alpha = 1.0 - (-1.0 / (tau * out_sr.max(8000.0))).exp();
+        self.duck_gain += (target_duck - self.duck_gain) * alpha;
+        self.duck_gain
+    }
+
     fn next_preview_frame(&mut self, out_sr: f32) -> [f32; 2] {
         let a = Self::step_voice(&mut self.preview, out_sr);
         let b = Self::step_voice(&mut self.fading_preview, out_sr);
@@ -1611,11 +1706,6 @@ impl Engine {
                 }
                 produced += 1;
             }
-            if self.preview.is_none() && self.fading_preview.is_none() {
-                if let Some(o) = self.out.as_mut() {
-                    let _ = o.pause();
-                }
-            }
             return Ok(produced);
         }
 
@@ -1631,12 +1721,9 @@ impl Engine {
                 let take = self.src_avail().min(n - produced);
                 let s = self.src_off * ch;
                 for i in 0..take {
-                    let target_duck = if self.preview.as_ref().is_some_and(|p| !p.releasing) { 0.20 } else { 1.0 };
-                    let tau = if target_duck < self.duck_gain { 0.060 } else { 0.120 };
-                    let alpha = 1.0 - (-1.0 / (tau * out_sr)).exp();
-                    self.duck_gain += (target_duck - self.duck_gain) * alpha;
+                    let duck = self.step_duck_gain(out_sr);
                     let prev = self.next_preview_frame(out_sr);
-                    let scale = base_scale * self.duck_gain;
+                    let scale = base_scale * duck;
                     let base = s + i * ch;
                     for c in 0..ch {
                         let mixed = (self.src[base + c] as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
@@ -1667,12 +1754,9 @@ impl Engine {
                     break;
                 }
             }
-            let target_duck = if self.preview.as_ref().is_some_and(|p| !p.releasing) { 0.20 } else { 1.0 };
-            let tau = if target_duck < self.duck_gain { 0.060 } else { 0.120 };
-            let alpha = 1.0 - (-1.0 / (tau * out_sr)).exp();
-            self.duck_gain += (target_duck - self.duck_gain) * alpha;
+            let duck = self.step_duck_gain(out_sr);
             let prev = self.next_preview_frame(out_sr);
-            let scale = base_scale * self.duck_gain;
+            let scale = base_scale * duck;
 
             let avail = self.src_avail();
             let base = self.src_off;
@@ -1876,8 +1960,9 @@ fn preview_loader_thread(
         let src_sr = dec.sample_rate.max(8000);
         let total = dec.total_frames().unwrap_or(src_sr as u64 * 120);
         let seek_frame = (total as f64 * req.start_ratio as f64) as u64;
-        if dec.seek_frame(seek_frame).is_err() {
-            continue;
+        if seek_frame > 0 && dec.seek_frame(seek_frame).is_err() {
+            // Unseekable/short stream: fall back to previewing from the start instead of failing silently.
+            let _ = dec.seek_frame(0);
         }
         let max_frames = src_sr as usize * 10;
         let ch = dec.channels.max(1);
@@ -1898,7 +1983,11 @@ fn preview_loader_thread(
                 }
             }
         }
-        if req.req_id != seq.load(Ordering::Relaxed) || read_frames == 0 {
+        if req.req_id != seq.load(Ordering::Relaxed) {
+            continue;
+        }
+        if read_frames == 0 {
+            let _ = evt.send(EngineEvent::Error(format!("preview decode: empty audio for {}", req.track.title)));
             continue;
         }
 
@@ -2016,5 +2105,83 @@ fn radio_loader_thread(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_engine() -> (Engine, Receiver<EngineEvent>) {
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (prod, _cons) = RingBuffer::<f32>::new(1024);
+        let (r_tx, _r_rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(EngineStatus::default()));
+        let rate = Arc::new(AtomicU32::new(RADIO_SR));
+        let playing = Arc::new(AtomicBool::new(false));
+        let seq = Arc::new(AtomicU64::new(0));
+        let last_radio = Arc::new(Mutex::new(RadioStatePayload::default()));
+        let peaks = Arc::new(Mutex::new((VecDeque::new(), HashMap::new())));
+        let eng = Engine::new(evt_tx, status, None, prod, rate, playing, seq, last_radio, r_tx, peaks);
+        (eng, evt_rx)
+    }
+
+    #[test]
+    fn preview_voice_ducks_and_mixes_cleanly() {
+        let (mut eng, _rx) = dummy_engine();
+        let clip = Arc::new(vec![0.5f32; 4800 * 2]);
+        eng.preview = Some(PreviewVoice {
+            samples: clip,
+            pos_frames: 0.0,
+            step: 1.0,
+            env: 0.0,
+            releasing: false,
+        });
+        let mut last_duck = 1.0f32;
+        let mut peak_prev = 0.0f32;
+        for _ in 0..4800 {
+            last_duck = eng.step_duck_gain(RADIO_SR as f32);
+            let p = eng.next_preview_frame(RADIO_SR as f32);
+            peak_prev = peak_prev.max(p[0].abs());
+        }
+        assert!(last_duck < 0.40, "expected duck_gain to settle toward 0.20, got {last_duck}");
+        assert!(peak_prev > 0.40, "expected audible preview frame, got {peak_prev}");
+
+        eng.clear_preview_state();
+        assert!(eng.preview.is_none());
+        assert!(eng.fading_preview.is_none());
+        assert_eq!(eng.duck_gain, 1.0);
+        assert_eq!(eng.preview_seq.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stop_radio_invalidates_generation_and_clears_inflight_state() {
+        let (mut eng, _rx) = dummy_engine();
+        eng.radio_bus = Some(RadioBus::new());
+        eng.radio_gen = 7;
+        eng.radio_replenishing = true;
+        eng.pending_drop = Some(false);
+        eng.playing = true;
+
+        eng.stop_radio();
+        assert!(eng.radio_bus.is_none());
+        assert_eq!(eng.radio_gen, 8);
+        assert!(!eng.radio_replenishing);
+        assert!(eng.pending_drop.is_none());
+        assert!(!eng.playing);
+        assert!(eng.radio_queue.is_empty());
+
+        // Stale replenish failure/append from old gen 7 must be ignored.
+        eng.radio_replenishing = true;
+        assert!(eng.handle(EngineCmd::RadioReplenishFailed { gen: 7 }));
+        assert!(eng.radio_replenishing);
+        assert!(eng.handle(EngineCmd::RadioReplenishFailed { gen: 8 }));
+        assert!(!eng.radio_replenishing);
+    }
+
+    #[test]
+    fn ephemeral_pack_id_skips_telemetry() {
+        assert!(is_ephemeral_pack_id(r"pack:D:\Ableton_Roulette_Packs\test\preview_mix.flac"));
+        assert!(!is_ephemeral_pack_id("abc123def456"));
     }
 }

@@ -1010,7 +1010,7 @@ export class RadioView {
       }
       const eject = t.closest<HTMLButtonElement>(".rd-eject");
       if (eject) {
-        void api.radioDeckControl({ action: "eject_queue", index: Number(eject.dataset.eject) });
+        void api.radioDeckControl({ action: "eject_queue", index: Number(eject.dataset.eject) }).catch((err) => toast(String(err), "error"));
         return;
       }
       const seed = t.closest<HTMLElement>("[data-seed]");
@@ -1049,7 +1049,7 @@ export class RadioView {
 
   private bindEvents() {
     this.el.querySelector("#rd-power")?.addEventListener("click", () => {
-      if (store.radio?.active) void api.radioStop();
+      if (store.radio?.active) void api.radioStop().catch((e) => toast(String(e), "error"));
       else void api.radioStart(this.params).catch((e) => toast(String(e), "error"));
     });
 
@@ -1140,20 +1140,20 @@ export class RadioView {
       inp.addEventListener("input", () => {
         this.syncSliderCss(inp);
         const deck = inp.dataset.pitch as DeckId;
-        void api.radioDeckControl({ action: "set_pitch", deck, pitch_pct: Number(inp.value) });
+        void api.radioDeckControl({ action: "set_pitch", deck, pitch_pct: Number(inp.value) }).catch((err) => toast(String(err), "error"));
       });
     });
 
-    this.el.querySelector("#rd-drop")?.addEventListener("click", () => void api.radioDeckControl({ action: "drop_next" }));
+    this.el.querySelector("#rd-drop")?.addEventListener("click", () => void api.radioDeckControl({ action: "drop_next" }).catch((err) => toast(String(err), "error")));
 
     this.el.querySelectorAll<HTMLButtonElement>(".rd-bass").forEach((b) => {
-      b.addEventListener("click", () => void api.radioDeckControl({ action: "set_bass_owner", deck: b.dataset.bass as DeckId }));
+      b.addEventListener("click", () => void api.radioDeckControl({ action: "set_bass_owner", deck: b.dataset.bass as DeckId }).catch((err) => toast(String(err), "error")));
     });
 
     this.el.querySelector<HTMLInputElement>("#rd-xfade")?.addEventListener("input", (e) => {
       const inp = e.target as HTMLInputElement;
       this.syncSliderCss(inp);
-      void api.radioDeckControl({ action: "set_crossfader", value: Number(inp.value) / 100 });
+      void api.radioDeckControl({ action: "set_crossfader", value: Number(inp.value) / 100 }).catch((err) => toast(String(err), "error"));
     });
 
     const wave = this.el.querySelector<HTMLCanvasElement>("#rd-wave-canvas");
