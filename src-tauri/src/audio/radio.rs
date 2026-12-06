@@ -500,6 +500,7 @@ pub fn measure_window_lufs(
 pub struct PreparedDeckTrack {
     pub meta: RadioArcItem,
     pub samples: Vec<f32>, // stereo interleaved at RADIO_SR (48 kHz)
+    #[allow(dead_code)]
     pub sample_rate: u32,
     pub duration_ms: u64,
     pub phi_0_frames: f64,
@@ -579,17 +580,18 @@ impl PreparedDeckTrack {
         let win_off = (start_ms * RADIO_SR as u64 / 1000) as usize;
         let in_f = ((meta.cue_in_ms * RADIO_SR as u64 / 1000) as usize).saturating_sub(win_off);
         let out_f = ((meta.cue_out_ms * RADIO_SR as u64 / 1000) as usize).saturating_sub(win_off);
-        let span_12s = RADIO_SR as usize * 12;
-
-        let in_lufs = measure_window_lufs(&samples, RADIO_SR, in_f, (in_f + span_12s).min(total_f), ratio);
-        let out_lufs = measure_window_lufs(&samples, RADIO_SR, out_f.saturating_sub(span_12s), out_f.min(total_f), ratio);
-        let in_gain_trim = if in_lufs > -45.0 {
-            10.0f32.powf((TARGET_LUFS - in_lufs).clamp(-12.0, 14.0) / 20.0)
+        let span_f = ((7.5 * ratio.clamp(0.35, 1.25)) * RADIO_SR as f64) as usize;
+        let in_lufs = measure_window_lufs(&samples, RADIO_SR, in_f, (in_f + span_f).min(total_f), ratio);
+        let out_start = out_f.saturating_sub((span_f * 2) / 3);
+        let out_end = (out_f + span_f / 3).min(total_f);
+        let out_lufs = measure_window_lufs(&samples, RADIO_SR, out_start, out_end, ratio);
+        let in_gain_trim = if in_lufs > -52.0 {
+            10.0f32.powf((TARGET_LUFS - in_lufs).clamp(-14.0, 18.0) / 20.0)
         } else {
             10.0f32.powf(base_trim_db / 20.0)
         };
-        let out_gain_trim = if out_lufs > -45.0 {
-            10.0f32.powf((TARGET_LUFS - out_lufs).clamp(-12.0, 14.0) / 20.0)
+        let out_gain_trim = if out_lufs > -52.0 {
+            10.0f32.powf((TARGET_LUFS - out_lufs).clamp(-14.0, 18.0) / 20.0)
         } else {
             in_gain_trim
         };
@@ -865,30 +867,76 @@ impl SsbBumper {
 }
 
 pub struct BroadcastAgc {
-    kw: KWeighting,
-    ms_k: f64,
-    gain: f32,
+    kw_in: KWeighting,
+    kw_out: KWeighting,
+    p_env: f64,
+    ms_in: f64,
+    ms_out: f64,
+    ff_db: f64,
+    cl_db: f64,
 }
 
 impl BroadcastAgc {
     pub fn new(sr: u32) -> Self {
-        Self { kw: KWeighting::new(sr), ms_k: 0.04688, gain: 1.0 }
+        Self {
+            kw_in: KWeighting::new(sr),
+            kw_out: KWeighting::new(sr),
+            p_env: 0.04688,
+            ms_in: 0.04688,
+            ms_out: 0.04688,
+            ff_db: 0.0,
+            cl_db: 0.0,
+        }
+    }
+
+    #[inline]
+    fn soft_knee(x: f32) -> f32 {
+        const KNEE: f32 = 0.65;
+        const HEADROOM: f32 = 0.21;
+        let a = x.abs();
+        if a <= KNEE {
+            x
+        } else {
+            x.signum() * (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh())
+        }
     }
 
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         const TARGET_MS: f64 = 0.04688; // 10^((-14.0 + 0.691) / 10.0)
         let sl = if l.is_finite() { l } else { 0.0 };
         let sr = if r.is_finite() { r } else { 0.0 };
-        let (kl, kr) = self.kw.process(sl, sr);
-        let p_inst = (kl * kl + kr * kr) as f64;
-        let alpha_ms = 1.0 - (-1.0 / (0.05 * RADIO_SR as f64)).exp();
-        if p_inst.is_finite() && p_inst > 1e-6 {
-            self.ms_k = self.ms_k * (1.0 - alpha_ms) + p_inst * alpha_ms;
+        let (ikl, ikr) = self.kw_in.process(sl, sr);
+        let p_in = (sl * sl + sr * sr) as f64;
+        let pk_in = (ikl * ikl + ikr * ikr) as f64;
+        let alpha_env = 1.0 - (-1.0 / (0.025 * RADIO_SR as f64)).exp();
+        if p_in.is_finite() {
+            self.p_env = self.p_env * (1.0 - alpha_env) + p_in * alpha_env;
         }
-        let target_g = (TARGET_MS / self.ms_k.max(1e-5)).sqrt().clamp(0.20, 6.0) as f32;
-        let alpha_g = (1.0 - (-1.0 / (0.015 * RADIO_SR as f64)).exp()) as f32;
-        self.gain = self.gain * (1.0 - alpha_g) + target_g * alpha_g;
-        (sl * self.gain, sr * self.gain)
+        if self.p_env > 1e-9 && pk_in.is_finite() {
+            let tau_in = if pk_in > self.ms_in { 0.008 } else { 0.050 };
+            let alpha_in = 1.0 - (-1.0 / (tau_in * RADIO_SR as f64)).exp();
+            self.ms_in = self.ms_in * (1.0 - alpha_in) + pk_in * alpha_in;
+            let ff_target = (10.0 * (TARGET_MS / self.ms_in.max(1e-8)).log10()).clamp(-16.0, 28.0);
+            let tau_ff = if ff_target < self.ff_db { 0.003 } else { 0.025 };
+            let alpha_ff = 1.0 - (-1.0 / (tau_ff * RADIO_SR as f64)).exp();
+            self.ff_db = self.ff_db * (1.0 - alpha_ff) + ff_target * alpha_ff;
+        }
+        let total_db = (self.ff_db + self.cl_db).clamp(-16.0, 30.0);
+        let g = 10.0_f64.powf(total_db / 20.0) as f32;
+        let out_l = Self::soft_knee(sl * g);
+        let out_r = Self::soft_knee(sr * g);
+        let (okl, okr) = self.kw_out.process(out_l, out_r);
+        if self.p_env > 1e-9 {
+            let p_out = (okl * okl + okr * okr) as f64;
+            if p_out.is_finite() {
+                let alpha_out = 1.0 - (-1.0 / (0.050 * RADIO_SR as f64)).exp();
+                self.ms_out = self.ms_out * (1.0 - alpha_out) + p_out * alpha_out;
+            }
+            let err_db = 10.0 * (TARGET_MS / self.ms_out.max(1e-8)).log10();
+            let rate = if err_db < 0.0 { 24.0 } else { 14.0 };
+            self.cl_db = (self.cl_db + err_db * (rate / RADIO_SR as f64)).clamp(-6.0, 12.0);
+        }
+        (out_l, out_r)
     }
 }
 
@@ -1305,7 +1353,9 @@ impl RadioBus {
                     out_cue_ms
                 };
                 let cue_out_f = (eff_cue_out_ms as f64 * RADIO_SR as f64) / 1000.0;
-                if !out_hold && out_pos >= cue_out_f {
+                let on_active = (self.active_deck == 'A' && self.crossfader < 0.5)
+                    || (self.active_deck == 'B' && self.crossfader > 0.5);
+                if on_active && !out_hold && out_pos >= cue_out_f {
                     let (aligned_in, _) = align_downbeat_phase(out_t, out_ratio, in_t, in_r, out_cue_ms, in_cue_ms);
                     if self.active_deck == 'A' {
                         self.deck_b.pos_frames = aligned_in;
@@ -1446,7 +1496,7 @@ impl RadioBus {
         } else {
             self.bass_blend -= step;
         }
-        let xfade_lo_trim = if self.auto_xfade { 0.88 } else { 1.0 };
+        let xfade_lo_trim = if self.auto_xfade { 0.76 } else { 1.0 };
         let ga_lo = (1.0 - self.bass_blend).powf(1.15) * xfade_lo_trim;
         let gb_lo = self.bass_blend.powf(1.15) * xfade_lo_trim;
 

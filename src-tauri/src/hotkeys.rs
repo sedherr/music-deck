@@ -56,7 +56,13 @@ fn run_loop(app: AppHandle) {
                         let _ = app.emit("audio://media-key", "previous");
                     }
                     2 => {
-                        let _ = app.emit("audio://media-key", "toggle");
+                        let st = app.state::<crate::commands::AppState>();
+                        let has_loaded = st.engine.status().track_id.is_some() || st.engine.radio_status().active;
+                        if has_loaded {
+                            let _ = st.engine.send(crate::audio::engine::EngineCmd::Toggle);
+                        } else {
+                            let _ = app.emit("audio://media-key", "toggle");
+                        }
                     }
                     3 => {
                         let _ = app.emit("audio://media-key", "next");

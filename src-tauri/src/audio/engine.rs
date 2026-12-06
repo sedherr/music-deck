@@ -447,6 +447,7 @@ impl Engine {
                     self.stop_radio();
                 }
                 self.finish_current(false);
+                self.next = None;
                 self.pending_switch = None;
                 match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
                     Ok(dec) => self.start_track(track, dec, autoplay),
@@ -894,7 +895,21 @@ impl Engine {
     fn on_drained(&mut self) -> Result<(), String> {
         self.finish_current(true);
         if let Some((track, dec)) = self.pending_switch.take() {
-            return self.start_track(track, dec, true);
+            let r = self.start_track(track, dec, true);
+            self.publish_status();
+            return r;
+        }
+        if let Some(next) = self.next.take() {
+            match TrackDecoder::open(&next.path, next.cue_start, next.cue_end, next.catalog_bit_depth) {
+                Ok(dec) => {
+                    let r = self.start_track(next, dec, true);
+                    self.publish_status();
+                    return r;
+                }
+                Err(e) => {
+                    let _ = self.evt.send(EngineEvent::Error(e));
+                }
+            }
         }
         self.playing = false;
         self.draining = false;
@@ -1642,6 +1657,13 @@ impl Engine {
                 let need = ((n - produced) as f64 * ratio) as usize + 4;
                 self.fill_src(need)?;
                 if self.src_avail() < 2 {
+                    if self.draining {
+                        let rem = self.src_avail();
+                        if rem > 0 {
+                            self.src_off += rem;
+                            self.consumed(rem);
+                        }
+                    }
                     break;
                 }
             }

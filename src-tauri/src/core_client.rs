@@ -221,6 +221,45 @@ impl CoreClient {
         serde_json::from_str(&text).map_err(|e| e.to_string())
     }
 
+    pub async fn search_loops(&self, params: &[(String, String)]) -> Result<Value, String> {
+        let url = format!("{}/loops/search", core_base());
+        let res = self
+            .http
+            .get(&url)
+            .query(params)
+            .send()
+            .await
+            .map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        self.note(|s| s.reachable = true);
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("music-core /loops/search -> {status}: {}", text.chars().take(200).collect::<String>()));
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub async fn request_stems(&self, body: Value) -> Result<Value, String> {
+        self.post("/stems/request", body).await
+    }
+
+    pub async fn get_stem_job(&self, job_id: &str) -> Result<Value, String> {
+        let url = format!("{}/stems/{job_id}", core_base());
+        let res = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        self.note(|s| s.reachable = true);
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("music-core /stems/{job_id} -> {status}: {}", text.chars().take(200).collect::<String>()));
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
     pub async fn plan_radio_arc(&self, body: Value) -> Result<Value, String> {
         let url = format!("{}/radio/plan-arc", core_base());
         let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 15_000 } else { 8_000 };

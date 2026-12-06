@@ -146,6 +146,7 @@ impl TrackDecoder {
         Ok(d)
     }
 
+    #[allow(dead_code)]
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -161,6 +162,7 @@ impl TrackDecoder {
         self.pos.saturating_sub(self.start)
     }
 
+    #[allow(dead_code)]
     pub fn slice_bounds(&self) -> (u64, Option<u64>) {
         (self.start, self.end)
     }

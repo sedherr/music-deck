@@ -199,6 +199,7 @@ impl AudioOutput {
         })
     }
 
+    #[allow(dead_code)]
     pub fn is_exclusive(&self) -> bool {
         matches!(self.kind, OutKind::Exclusive { .. })
     }

@@ -117,3 +117,46 @@ fn paths_guard_extended_and_traversal_readonly_roots() {
     assert!(paths::assert_writable(r"D:\Music\x\..\y.flac").is_err());
     assert!(paths::assert_writable(r"d:/music_canonical/Artist/Album").is_err());
 }
+
+#[test]
+fn surprise_me_bans_negative_poles_normalizes_prior_and_logs_release_id() {
+    use std::collections::HashMap;
+
+    let dir = temp_dir("omakase_prior");
+    let db_path = dir.join("telemetry.sqlite");
+    let t = Telemetry::open_at(&db_path.to_string_lossy()).expect("open temp telemetry");
+
+    let candidates = vec![
+        ("bad_seed".to_string(), Some("rel_bad_seed".to_string()), Some(0.95)),
+        ("bad_rated".to_string(), Some("rel_bad_rated".to_string()), Some(0.95)),
+        ("good_track".to_string(), Some("rel_good".to_string()), Some(-0.2)),
+    ];
+    let counts = HashMap::new();
+    let mut ratings = HashMap::new();
+    ratings.insert("bad_rated".to_string(), 0.5);
+    let mut seeds = HashMap::new();
+    seeds.insert("bad_seed".to_string(), 0.5);
+
+    for _ in 0..10 {
+        let pick = t
+            .pick_surprise_track(&candidates, &counts, &ratings, &seeds, None)
+            .expect("pick_surprise_track")
+            .expect("should pick good_track");
+        assert_eq!(pick.track_id, "good_track");
+        assert!((pick.prior_score - (-0.2)).abs() < 1e-9);
+    }
+
+    let raw = Connection::open(&db_path).expect("reopen temp telemetry");
+    let rel: Option<String> = raw
+        .query_row(
+            "SELECT release_id FROM omakase_sessions WHERE track_id = 'good_track' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read release_id");
+    assert_eq!(rel.as_deref(), Some("rel_good"));
+
+    drop(raw);
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}

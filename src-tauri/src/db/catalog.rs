@@ -46,6 +46,8 @@ pub struct Track {
     pub taste_prior: Option<f64>,
     pub release_id: Option<String>,
     pub nearest_neg_pole_sim: Option<f64>,
+    pub catalog_number: Option<String>,
+    pub discogs_release_id: Option<i64>,
     /// Merged from telemetry by the command layer.
     pub play_count: i64,
     /// Merged from telemetry (`track_ratings.stars`).
@@ -53,6 +55,7 @@ pub struct Track {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct RadioCatalogRow {
     pub id: String,
     pub path: String,
@@ -122,6 +125,12 @@ impl Schema {
         v.sort();
         v
     }
+
+    pub fn has_column(&self, table: &str, col: &str) -> bool {
+        self.tables
+            .get(&table.to_ascii_lowercase())
+            .is_some_and(|(_, cols)| cols.iter().any(|c| c.eq_ignore_ascii_case(col)))
+    }
 }
 
 pub struct Catalog {
@@ -187,7 +196,9 @@ SELECT
   t.taste_prior_score,
   r.cover_atlas_uv,
   t.release_id,
-  t.nearest_neg_pole_sim
+  t.nearest_neg_pole_sim,
+  NULL AS catalog_number_col,
+  NULL AS discogs_release_id_col
 FROM tracks t
 LEFT JOIN releases r ON r.release_id = t.release_id
 LEFT JOIN monikers m ON m.moniker_id = r.moniker_id
@@ -214,8 +225,8 @@ impl Catalog {
         &self.conn
     }
 
-    pub fn tracks(&self) -> Result<Vec<Track>, String> {
-        let base = if self.schema.tables.contains_key("track_scenes") {
+    fn track_select_sql(&self) -> String {
+        let mut sql = if self.schema.tables.contains_key("track_scenes") {
             TRACK_SELECT.replacen(
                 "(SELECT GROUP_CONCAT(dn, '; ') FROM (\n     SELECT DISTINCT sc.display_name AS dn\n     FROM scene_members sm\n     JOIN scenes sc ON sc.scene_id = sm.scene_id\n     WHERE (sm.member_type = 'moniker' AND sm.member_id = m.moniker_id)\n        OR (sm.member_type = 'creator' AND sm.member_id IN (\n              SELECT cm2.creator_id FROM creator_monikers cm2 WHERE cm2.moniker_id = m.moniker_id\n            ))\n     ORDER BY sc.display_name\n   ))",
                 TRACK_SCENE_UNION_SQL,
@@ -224,6 +235,17 @@ impl Catalog {
         } else {
             TRACK_SELECT.to_string()
         };
+        if self.schema.has_column("releases", "catalog_number") {
+            sql = sql.replacen("NULL AS catalog_number_col", "r.catalog_number", 1);
+        }
+        if self.schema.has_column("releases", "discogs_release_id") {
+            sql = sql.replacen("NULL AS discogs_release_id_col", "r.discogs_release_id", 1);
+        }
+        sql
+    }
+
+    pub fn tracks(&self) -> Result<Vec<Track>, String> {
+        let base = self.track_select_sql();
         let sql = format!("{base} GROUP BY t.track_id ORDER BY COALESCE(m.canonical_name, ''), COALESCE(r.title, ''), COALESCE(t.track_number, 0), t.track_id");
         let mut st = self.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         let rows = st.query_map([], row_to_track).map_err(|e| e.to_string())?;
@@ -231,14 +253,16 @@ impl Catalog {
     }
 
     pub fn track(&self, id: &str) -> Result<Option<Track>, String> {
-        let sql = format!("{TRACK_SELECT} WHERE t.track_id = ?1 GROUP BY t.track_id");
+        let base = self.track_select_sql();
+        let sql = format!("{base} WHERE t.track_id = ?1 GROUP BY t.track_id");
         let mut st = self.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         let mut rows = st.query_map(params![id], row_to_track).map_err(|e| e.to_string())?;
         rows.next().transpose().map_err(|e| e.to_string())
     }
 
     pub fn cue_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
-        let sql = format!("{TRACK_SELECT} WHERE t.is_cue_slice = 1 GROUP BY t.track_id LIMIT {limit}");
+        let base = self.track_select_sql();
+        let sql = format!("{base} WHERE t.is_cue_slice = 1 GROUP BY t.track_id LIMIT {limit}");
         let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = st.query_map([], row_to_track).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -285,6 +309,20 @@ impl Catalog {
 
     pub fn quarantine_anomalies(&self) -> Result<Vec<Value>, String> {
         rows_json(&self.conn, "SELECT * FROM quarantine_anomalies LIMIT 1000")
+    }
+
+    pub fn taste_gaps(&self) -> Result<Vec<Value>, String> {
+        if !self.schema.tables.contains_key("preference_seeds") {
+            return Ok(Vec::new());
+        }
+        rows_json(
+            &self.conn,
+            "SELECT artist_raw, title_raw, release_year, match_status
+             FROM preference_seeds
+             WHERE rating_stars >= 4.5 AND match_status != 'matched_lossless'
+             ORDER BY match_status, artist_raw, title_raw
+             LIMIT 500",
+        )
     }
 
     pub fn load_waveform_peaks(&self, track_id: &str) -> Result<Vec<u8>, String> {
@@ -486,6 +524,8 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
             atlas_uv: uv,
             release_id: s(29)?,
             nearest_neg_pole_sim: f(30)?,
+            catalog_number: s(31)?,
+            discogs_release_id: n(32)?,
             play_count: 0,
             rating: None,
         })

@@ -20,6 +20,16 @@ pub struct OmakasePick {
     pub prior_score: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedRouletteItem {
+    pub item_id: String,
+    pub track_id: String,
+    pub start_bar: i64,
+    pub end_bar: i64,
+    pub lane_hint: String,
+    pub created_at: String,
+}
+
 const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS play_events (
     event_id        TEXT PRIMARY KEY,
@@ -86,6 +96,7 @@ impl Telemetry {
         Ok(Self { conn, journal_mode })
     }
 
+    #[allow(dead_code)]
     pub fn begin_play(&self, track_id: &str, listen_mode: &str, omakase: Option<&str>) -> Result<String, String> {
         self.begin_play_with_ratio(track_id, listen_mode, 1.0, omakase)
     }
@@ -172,27 +183,77 @@ impl Telemetry {
         Ok(id)
     }
 
+    pub fn list_staged_roulette(&self) -> Result<Vec<StagedRouletteItem>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT item_id, track_id, COALESCE(start_bar, 0), COALESCE(end_bar, 8), COALESCE(lane_hint, 'any'), COALESCE(created_at, '')
+                 FROM staged_roulette_items
+                 WHERE consumed_at IS NULL
+                 ORDER BY created_at DESC
+                 LIMIT 200",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(StagedRouletteItem {
+                    item_id: r.get(0)?,
+                    track_id: r.get(1)?,
+                    start_bar: r.get(2)?,
+                    end_bar: r.get(3)?,
+                    lane_hint: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn remove_staged_roulette(&self, item_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM staged_roulette_items WHERE item_id = ?1", params![item_id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn update_staged_lane(&self, item_id: &str, lane_hint: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE staged_roulette_items SET lane_hint = ?2 WHERE item_id = ?1",
+                params![item_id, lane_hint],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub fn pick_surprise_track(
         &self,
-        candidates: &[(String, f64)],
+        candidates: &[(String, Option<String>, Option<f64>)],
         play_counts: &HashMap<String, i64>,
         ratings: &HashMap<String, f64>,
+        seeds: &HashMap<String, f64>,
         exclude: Option<&str>,
     ) -> Result<Option<OmakasePick>, String> {
-        let mut pool: Vec<(&str, f64, f64)> = Vec::with_capacity(candidates.len());
+        let mut pool: Vec<(&str, Option<&str>, f64, f64)> = Vec::with_capacity(candidates.len());
         let mut total = 0.0;
-        for (id, prior) in candidates {
+        for (id, release_id, prior_opt) in candidates {
             if exclude == Some(id.as_str()) {
                 continue;
             }
             if ratings.get(id).is_some_and(|s| *s <= 0.5) {
                 continue;
             }
-            let p = if prior.is_finite() { prior.max(0.02) } else { 0.02 };
+            if seeds.get(id).is_some_and(|s| *s <= 1.0) {
+                continue;
+            }
+            let raw_prior = prior_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+            // `taste_prior_score` lives in [-1.0, +1.0]; map cleanly to [0.02, 1.0] for sampling weight.
+            let norm_prior = ((raw_prior + 1.0) * 0.5).clamp(0.02, 1.0);
             let unheard = play_counts.get(id).copied().unwrap_or(0) == 0;
-            let w = p * p * if unheard { 3.0 } else { 1.0 };
+            let seed_boost = if seeds.get(id).is_some_and(|s| *s >= 4.5) { 1.75 } else { 1.0 };
+            let w = norm_prior * norm_prior * seed_boost * if unheard { 3.0 } else { 1.0 };
             total += w;
-            pool.push((id.as_str(), *prior, w));
+            pool.push((id.as_str(), release_id.as_deref(), raw_prior, w));
         }
         if pool.is_empty() || total <= 0.0 {
             return Ok(None);
@@ -205,7 +266,7 @@ impl Telemetry {
         let mut target = (x >> 11) as f64 / (1u64 << 53) as f64 * total;
         let mut chosen = pool[pool.len() - 1];
         for item in &pool {
-            target -= item.2;
+            target -= item.3;
             if target <= 0.0 {
                 chosen = *item;
                 break;
@@ -214,11 +275,11 @@ impl Telemetry {
         let session_id = uuid::Uuid::new_v4().to_string();
         self.conn
             .execute(
-                "INSERT INTO omakase_sessions (session_id, track_id) VALUES (?1, ?2)",
-                params![session_id, chosen.0],
+                "INSERT INTO omakase_sessions (session_id, track_id, release_id) VALUES (?1, ?2, ?3)",
+                params![session_id, chosen.0, chosen.1],
             )
             .map_err(|e| e.to_string())?;
-        Ok(Some(OmakasePick { session_id, track_id: chosen.0.to_string(), prior_score: chosen.1 }))
+        Ok(Some(OmakasePick { session_id, track_id: chosen.0.to_string(), prior_score: chosen.2 }))
     }
 
     pub fn reveal_omakase(&self, session_id: &str) -> Result<Option<String>, String> {

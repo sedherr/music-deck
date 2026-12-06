@@ -13,6 +13,8 @@ use std::path::PathBuf;
 pub const DEFAULT_INDEX_ROOT: &str = r"D:\Music_Index";
 pub const DEFAULT_RAW_ROOT: &str = r"D:\Music";
 pub const DEFAULT_CANONICAL_ROOT: &str = r"D:\Music_Canonical";
+pub const DEFAULT_PACKS_ROOT: &str = r"D:\Ableton_Roulette_Packs";
+pub const DEFAULT_STEMS_ROOT: &str = r"D:\Music_Stems";
 
 fn env_path(var: &str, default: &str) -> String {
     let raw = std::env::var(var)
@@ -32,6 +34,20 @@ pub fn catalog_db() -> String {
 
 pub fn telemetry_db() -> String {
     format!(r"{}\telemetry.sqlite", index_root())
+}
+
+pub fn packs_root() -> String {
+    env_path("ABLETON_ROULETTE_PACKS", DEFAULT_PACKS_ROOT)
+}
+
+pub fn stems_root() -> String {
+    env_path("MUSIC_STEMS_ROOT", DEFAULT_STEMS_ROOT)
+}
+
+pub fn is_inside_root(path: &str, root: &str) -> bool {
+    let p = to_unc_path(path);
+    let s = p.to_string_lossy();
+    is_inside(&s, root)
 }
 
 /// Roots that must never be opened for writing.
