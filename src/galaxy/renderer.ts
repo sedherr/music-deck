@@ -32,8 +32,10 @@ export class GalaxyRenderer {
   private tStart = performance.now();
 
   private pathGroup = new THREE.Group();
+  private trailGroup = new THREE.Group();
   private spotlightGroup = new THREE.Group();
   private hoverRing: THREE.Mesh;
+  private lastUserInteractAt = 0;
 
   private active = false;
   private rafId = 0;
@@ -86,10 +88,12 @@ export class GalaxyRenderer {
     this.controls.maxDistance = 240;
     this.controls.addEventListener("start", () => {
       this.flyState = null;
+      this.lastUserInteractAt = performance.now();
       this.onUserInteractCb?.();
     });
 
     this.scene.add(this.spotlightGroup);
+    this.scene.add(this.trailGroup);
     this.scene.add(this.pathGroup);
 
     const hGeo = new THREE.RingGeometry(0.32, 0.44, 24);
@@ -203,18 +207,24 @@ export class GalaxyRenderer {
         varying float vAlpha;
         varying float vHighlight;
         varying float vBreath;
+        varying float vGlint;
         void main() {
           vColor = aColor;
           vAlpha = aAlpha;
           vHighlight = aHighlight;
-          float wave = sin(uTime * (0.9 + aPulse * 0.8) + aPhase);
-          float breath = uAnimate * (wave * 0.14 * aPulse);
-          float npPulse = (aHighlight > 1.1 ? (0.18 + uEnergy * 0.55) * uAnimate : 0.0);
+          // Night-sky scintillation: slow beacon breathing + crisp multi-harmonic star glitter.
+          float slow = sin(uTime * (0.9 + aPulse * 0.7) + aPhase);
+          float fast1 = sin(uTime * (2.4 + fract(aPhase) * 3.6) + aPhase * 1.9);
+          float fast2 = cos(uTime * (1.7 + fract(aPhase * 0.37) * 2.5) + aPhase * 0.7);
+          float sparkle = pow(max(0.0, fast1 * fast2), 3.0);
+          float breath = uAnimate * (slow * 0.12 * aPulse + sparkle * 0.28);
+          float npPulse = (aHighlight > 1.1 ? (0.20 + uEnergy * 0.62) * uAnimate : 0.0);
           vBreath = breath + npPulse;
+          vGlint = uAnimate * sparkle;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           float dist = max(4.0, -mv.z);
           float boost = 1.0 + aHighlight * 0.85 + breath + npPulse;
-          gl_PointSize = clamp((aSize * boost * 235.0 * uPixelRatio) / dist, 2.0, 24.0);
+          gl_PointSize = clamp((aSize * boost * 230.0 * uPixelRatio) / dist, 2.0, 24.0);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -223,18 +233,21 @@ export class GalaxyRenderer {
         varying float vAlpha;
         varying float vHighlight;
         varying float vBreath;
+        varying float vGlint;
         void main() {
           vec2 uv = gl_PointCoord - 0.5;
           float d = length(uv) * 2.0;
           if (d > 1.0) discard;
-          float core = exp(-d * d * 5.6);
-          float halo = exp(-d * 2.6) * (0.50 + max(0.0, vBreath) * 0.35);
+          float core = exp(-d * d * 6.0);
+          float halo = exp(-d * 2.7) * (0.42 + max(0.0, vBreath) * 0.36);
           float spike = 0.0;
-          if (vHighlight > 0.5 || vColor.r > 0.96) {
-            spike = (exp(-abs(uv.x) * 28.0) + exp(-abs(uv.y) * 28.0)) * (1.0 - d) * 0.45;
+          if (vHighlight > 0.5 || vGlint > 0.32 || vColor.r > 0.96) {
+            float spikeStrength = max(vHighlight > 0.5 ? 0.48 : 0.26, vGlint * 0.85);
+            spike = (exp(-abs(uv.x) * 30.0) + exp(-abs(uv.y) * 30.0)) * (1.0 - d) * spikeStrength;
           }
-          float a = clamp((core + halo + spike) * (1.0 + vBreath * 0.25), 0.0, 1.0) * vAlpha;
-          gl_FragColor = vec4(vColor * (1.0 + vHighlight * 0.42 + max(0.0, vBreath) * 0.22), a);
+          float a = clamp((core + halo + spike) * (0.86 + vBreath * 0.30), 0.0, 1.0) * vAlpha;
+          vec3 col = mix(vColor, vec3(1.0, 0.98, 0.92), vGlint * 0.35);
+          gl_FragColor = vec4(col * (0.94 + vHighlight * 0.42 + max(0.0, vBreath) * 0.28), a);
         }
       `,
     });
@@ -412,7 +425,77 @@ export class GalaxyRenderer {
     this.spotlightGroup.add(new THREE.LineSegments(geo, mat));
   }
 
-  flyTo(x: number, y: number, z: number, distance = 28) {
+  /** Persistent fading "listening constellation" light trail across recently played tracks. */
+  setListeningTrail(nodes: StarNode[]) {
+    while (this.trailGroup.children.length) {
+      const c = this.trailGroup.children.pop()!;
+      if (c instanceof THREE.Mesh || c instanceof THREE.Line) {
+        c.geometry.dispose();
+        (c.material as THREE.Material).dispose();
+      }
+    }
+    if (nodes.length < 2) return;
+
+    const rawPts = nodes.map((n) => new THREE.Vector3(n.x, n.y, n.z));
+    const dedupPts: THREE.Vector3[] = [];
+    for (const p of rawPts) {
+      if (!dedupPts.length || dedupPts[dedupPts.length - 1].distanceTo(p) >= 0.25) {
+        dedupPts.push(p);
+      }
+    }
+    if (dedupPts.length >= 2) {
+      const curve = new THREE.CatmullRomCurve3(dedupPts, false, "centripetal", 0.5);
+      const segs = Math.max(40, dedupPts.length * 14);
+      const pts = curve.getPoints(segs);
+      const pos = new Float32Array(pts.length * 3);
+      const col = new Float32Array(pts.length * 3);
+      for (let i = 0; i < pts.length; i++) {
+        const t = i / Math.max(1, pts.length - 1); // 0 = oldest, 1 = newest
+        const fade = 0.14 + Math.pow(t, 1.6) * 0.86;
+        pos[i * 3] = pts[i].x;
+        pos[i * 3 + 1] = pts[i].y;
+        pos[i * 3 + 2] = pts[i].z;
+        // Cool stardust tail -> luminous warm-gold / ice-white head
+        col[i * 3] = (0.35 + t * 0.65) * fade;
+        col[i * 3 + 1] = (0.52 + t * 0.38) * fade;
+        col[i * 3 + 2] = (0.95 - t * 0.35) * fade;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+      const mat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      this.trailGroup.add(new THREE.Line(geo, mat));
+    }
+
+    const ringGeo = new THREE.RingGeometry(0.14, 0.22, 16);
+    for (let i = 0; i < rawPts.length; i++) {
+      const t = i / Math.max(1, rawPts.length - 1);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: i === rawPts.length - 1 ? 0xffe29a : 0x9ec5ff,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.22 + t * 0.62,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const m = new THREE.Mesh(ringGeo, ringMat);
+      m.position.copy(rawPts[i]);
+      m.lookAt(this.camera.position);
+      this.trailGroup.add(m);
+    }
+  }
+
+  isUserOrbitingRecently(graceMs = 6000): boolean {
+    return performance.now() - this.lastUserInteractAt < graceMs;
+  }
+
+  flyTo(x: number, y: number, z: number, distance = 28, durationMs = 650) {
     const target = new THREE.Vector3(x, y, z);
     const dir = this.camera.position.clone().sub(this.controls.target);
     if (dir.lengthSq() < 0.01) dir.set(0, 0.35, 1);
@@ -432,7 +515,7 @@ export class GalaxyRenderer {
       startTarget: this.controls.target.clone(),
       endTarget: target,
       t0: performance.now(),
-      dur: 650,
+      dur: durationMs,
     };
   }
 
@@ -510,6 +593,11 @@ export class GalaxyRenderer {
       this.hoverRing.lookAt(this.camera.position);
     }
     for (const c of this.pathGroup.children) {
+      if (c instanceof THREE.Mesh && c.geometry instanceof THREE.RingGeometry) {
+        c.lookAt(this.camera.position);
+      }
+    }
+    for (const c of this.trailGroup.children) {
       if (c instanceof THREE.Mesh && c.geometry instanceof THREE.RingGeometry) {
         c.lookAt(this.camera.position);
       }

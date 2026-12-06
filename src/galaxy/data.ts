@@ -48,26 +48,26 @@ function hash32(s: string): number {
 export type GalaxyPalette = "starlight" | "harmonic" | "biolum" | "thermal";
 
 export const GALAXY_BG: Record<GalaxyPalette, number> = {
-  starlight: 0x07090e,
-  harmonic: 0x08090e,
-  biolum: 0x050a12,
-  thermal: 0x0b0609,
+  starlight: 0x05070e,
+  harmonic: 0x06070d,
+  biolum: 0x030811,
+  thermal: 0x0a050a,
 };
 
 /** 12-key Camelot wheel in perceptually balanced sRGB (matches ui-craft OKLCH ring). */
 const CAMELOT_RGB: readonly [number, number, number][] = [
-  [0.42, 0.85, 0.90], // 1A/1B Cyan-Teal
-  [0.44, 0.88, 0.72], // 2A/2B Mint
-  [0.52, 0.88, 0.56], // 3A/3B Green
-  [0.74, 0.86, 0.44], // 4A/4B Lime-Gold
-  [0.92, 0.78, 0.44], // 5A/5B Warm Amber
-  [0.96, 0.62, 0.44], // 6A/6B Coral-Orange
-  [0.96, 0.48, 0.52], // 7A/7B Rose-Red
-  [0.94, 0.48, 0.74], // 8A/8B Magenta
-  [0.78, 0.54, 0.94], // 9A/9B Violet
-  [0.60, 0.62, 0.96], // 10A/10B Indigo
-  [0.48, 0.74, 0.96], // 11A/11B Azure
-  [0.46, 0.82, 0.96], // 12A/12B Ice-Blue
+  [0.24, 0.84, 0.92], // 1A/1B Cyan-Teal
+  [0.24, 0.88, 0.66], // 2A/2B Mint
+  [0.36, 0.88, 0.44], // 3A/3B Green
+  [0.72, 0.86, 0.28], // 4A/4B Lime-Gold
+  [0.95, 0.74, 0.26], // 5A/5B Warm Amber
+  [0.98, 0.52, 0.28], // 6A/6B Coral-Orange
+  [0.98, 0.34, 0.44], // 7A/7B Rose-Red
+  [0.96, 0.34, 0.72], // 8A/8B Magenta
+  [0.74, 0.40, 0.96], // 9A/9B Violet
+  [0.48, 0.50, 0.98], // 10A/10B Indigo
+  [0.32, 0.68, 0.98], // 11A/11B Azure
+  [0.28, 0.80, 0.98], // 12A/12B Ice-Blue
 ];
 
 function camelotColor(key: string | null | undefined): [number, number, number] | null {
@@ -85,38 +85,39 @@ export function computeNodeColor(node: StarNode, palette: GalaxyPalette): [numbe
     return starColor(t, isBeacon, isUnheardGem, isRepelled);
   }
   if (palette === "harmonic") {
-    if (isRepelled) return [0.42, 0.24, 0.28];
+    if (isRepelled) return [0.34, 0.16, 0.22];
     const cam = camelotColor(t.musical_key);
-    if (isBeacon) return cam ? [Math.min(1, cam[0] + 0.22), Math.min(1, cam[1] + 0.18), Math.min(1, cam[2] + 0.12)] : [1.0, 0.88, 0.52];
-    if (cam) return isUnheardGem ? [Math.min(1, cam[0] * 1.08), Math.min(1, cam[1] * 1.08), Math.min(1, cam[2] * 1.08)] : cam;
-    return isUnheardGem ? [0.62, 0.88, 0.98] : [0.68, 0.72, 0.82];
+    if (isBeacon) return cam ? [Math.min(1, cam[0] + 0.18), Math.min(1, cam[1] + 0.15), Math.min(1, cam[2] + 0.10)] : [1.0, 0.82, 0.36];
+    if (cam) return isUnheardGem ? [cam[0], cam[1], cam[2]] : [cam[0] * 0.84, cam[1] * 0.84, cam[2] * 0.84];
+    return isUnheardGem ? [0.42, 0.82, 0.96] : [0.50, 0.56, 0.72];
   }
   if (palette === "biolum") {
-    if (isBeacon) return [1.0, 0.72, 0.42]; // warm coral-amber beacon
-    if (isUnheardGem) return [0.34, 0.98, 0.86]; // electric bioluminescent mint
-    if (isRepelled) return [0.36, 0.20, 0.34];
-    const f = Math.min(1, Math.max(0, (node.x + 55) / 110));
-    return [0.36 + f * 0.46, 0.62 + (1 - f) * 0.28, 0.96 - f * 0.12];
+    if (isBeacon) return [1.0, 0.66, 0.30]; // warm solar-coral beacon
+    if (isUnheardGem) return [0.16, 0.98, 0.82]; // electric aurora mint
+    if (isRepelled) return [0.28, 0.14, 0.30];
+    const fx = Math.min(1, Math.max(0, (node.x + 55) / 110));
+    const fy = Math.min(1, Math.max(0, (node.y + 45) / 90));
+    return [0.18 + fx * 0.62, 0.42 + (1 - fx) * 0.46, 0.88 - fy * 0.22];
   }
-  // thermal (infrared)
-  if (isBeacon) return [1.0, 0.90, 0.46]; // white-gold hot core
-  if (isUnheardGem) return [1.0, 0.52, 0.36]; // bright ember-coral
-  if (isRepelled) return [0.28, 0.16, 0.32];
+  // thermal (infrared rose)
+  if (isBeacon) return [1.0, 0.86, 0.34]; // incandescent gold core
+  if (isUnheardGem) return [1.0, 0.42, 0.30]; // bright coral-ember
+  if (isRepelled) return [0.24, 0.12, 0.28];
   const prior = t.taste_prior ?? 0.5;
-  if (prior >= 0.68) return [0.98, 0.44, 0.54];
-  if (prior >= 0.42) return [0.76, 0.34, 0.76];
-  return [0.42, 0.34, 0.78];
+  if (prior >= 0.68) return [0.98, 0.30, 0.48];
+  if (prior >= 0.42) return [0.74, 0.22, 0.78];
+  return [0.34, 0.24, 0.82];
 }
 
-/** Astronomical starlight temperature palette (warm amber beacons -> cool blue-white). */
+/** Midnight Gold starlight palette (liquid-gold beacons, turquoise gems, sapphire-to-champagne field). */
 function starColor(t: Track, isBeacon: boolean, isUnheardGem: boolean, isRepelled: boolean): [number, number, number] {
-  if (isBeacon) return [1.0, 0.86, 0.48]; // warm gold-white beacon
-  if (isUnheardGem) return [0.56, 0.88, 1.0]; // crisp ice-cyan gem
-  if (isRepelled) return [0.52, 0.24, 0.28]; // dim ember
+  if (isBeacon) return [1.0, 0.78, 0.30]; // warm liquid-gold beacon
+  if (isUnheardGem) return [0.24, 0.88, 0.98]; // crisp turquoise gem
+  if (isRepelled) return [0.40, 0.18, 0.24]; // dim ember
   const prior = t.taste_prior ?? 0.5;
-  if (prior >= 0.65) return [0.98, 0.94, 0.84];
-  if (prior <= 0.3) return [0.64, 0.72, 0.92];
-  return [0.82, 0.88, 0.98];
+  if (prior >= 0.65) return [0.94, 0.82, 0.58];
+  if (prior <= 0.3) return [0.38, 0.52, 0.88];
+  return [0.58, 0.72, 0.94];
 }
 
 export function buildGalaxyDataset(tracks: Track[], umapPoints: UmapPoint[]): GalaxyDataset {

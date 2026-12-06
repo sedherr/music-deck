@@ -9,6 +9,7 @@ const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 const PRESETS: { id: string; label: string; screw: number; drift: number; gravity: number; unheard: number; autoChop: boolean }[] = [
+  { id: "blend", label: "Blend", screw: 0, drift: 0.35, gravity: 0.70, unheard: 0.25, autoChop: false },
   { id: "screw", label: "Screw-to-slush", screw: -18, drift: 0.35, gravity: 0.70, unheard: 0.25, autoChop: true },
   { id: "halftime", label: "140↔70 Half-time", screw: -8, drift: 0.55, gravity: 0.60, unheard: 0.30, autoChop: false },
   { id: "anchors", label: "5.0★ Anchors", screw: -6, drift: 0.20, gravity: 0.90, unheard: 0.15, autoChop: false },
@@ -60,17 +61,17 @@ interface ScrubState {
 export class RadioView {
   readonly el = document.createElement("section");
   private params: RadioParams = {
-    station: "screw",
+    station: "blend",
     crate_type: "none",
     crate_value: null,
     seed_track_id: null,
     seed_query: null,
-    screw_bias_pct: -18,
+    screw_bias_pct: 0,
     arc_drift: 0.35,
     anchor_gravity: 0.70,
     unheard_ratio: 0.25,
     bumper_mode: "cuts",
-    auto_chop: PRESETS.find((p) => p.id === "screw")!.autoChop,
+    auto_chop: PRESETS.find((p) => p.id === "blend")!.autoChop,
   };
   private paramTimer = 0;
   private paramsDirty = false;

@@ -35,12 +35,12 @@ pub struct RadioParams {
 impl Default for RadioParams {
     fn default() -> Self {
         Self {
-            station: "screw".into(),
+            station: "blend".into(),
             crate_type: "none".into(),
             crate_value: None,
             seed_track_id: None,
             seed_query: None,
-            screw_bias_pct: -18.0,
+            screw_bias_pct: 0.0,
             arc_drift: 0.35,
             anchor_gravity: 0.70,
             unheard_ratio: 0.25,

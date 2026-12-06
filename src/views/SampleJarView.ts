@@ -35,8 +35,8 @@ const LANES: readonly {
     key: "harmonic",
     label: "Harmonic",
     short: "H",
-    hint: "Chords, synths & key anchor",
-    warpTip: "Complex Pro warp keeps chords & melodies smooth; other pitched lanes tune to this key.",
+    hint: "Chords, synths & texture",
+    warpTip: "Complex Pro warp keeps chords & melodies smooth while tuning to the vocal anchor.",
   },
   {
     key: "bass",
@@ -49,8 +49,8 @@ const LANES: readonly {
     key: "vocal",
     label: "Vocal",
     short: "V",
-    hint: "Hooks, acapellas & texture",
-    warpTip: "Complex Pro preserves vocal formants while locking pitch & timing.",
+    hint: "Natural voice & key/BPM anchor",
+    warpTip: "Anchors pack key & BPM at natural speed when Target BPM is auto; override Target BPM to stretch.",
   },
 ];
 

@@ -53,6 +53,8 @@ export class GalaxyView {
   private pathTracks: Track[] = [];
   private pathOffline = false;
   private geodesicRunner = createLatestRunner();
+  private playedTrailIds: string[] = [];
+  private clearTrailBtn!: HTMLButtonElement;
 
   constructor() {
     this.el.className = "galaxy-view";
@@ -80,10 +82,10 @@ export class GalaxyView {
           <label class="gx-select-wrap">
             <span class="gx-lbl">Palette</span>
             <select id="gx-palette" class="gx-select">
-              <option value="starlight">Starlight</option>
-              <option value="harmonic">Harmonic (Key)</option>
-              <option value="biolum">Bioluminescent</option>
-              <option value="thermal">Thermal</option>
+              <option value="starlight">Midnight Gold</option>
+              <option value="harmonic">Camelot Harmonic</option>
+              <option value="biolum">Nebula Aurora</option>
+              <option value="thermal">Infrared Rose</option>
             </select>
           </label>
         </div>
@@ -91,6 +93,7 @@ export class GalaxyView {
         <div class="galaxy-bar">
           <button type="button" class="gx-pill" id="gx-audition" aria-pressed="false" title="Hold Alt + hover a star, or toggle on">Audition (Alt)</button>
           <button type="button" class="gx-pill" id="gx-follow" aria-pressed="true">Follow playing</button>
+          <button type="button" class="gx-pill" id="gx-clear-trail" hidden title="Clear listening constellation trail">Clear trail</button>
           <button type="button" class="gx-pill" id="gx-reset">Reset sky</button>
         </div>
       </div>
@@ -117,6 +120,7 @@ export class GalaxyView {
     this.starCard = this.el.querySelector("#gx-star-card")!;
     this.spotlightPill = this.el.querySelector("#gx-spotlight")!;
     this.pathStrip = this.el.querySelector("#gx-path-strip")!;
+    this.clearTrailBtn = this.el.querySelector<HTMLButtonElement>("#gx-clear-trail")!;
 
     for (let i = 0; i < 12; i++) {
       const b = document.createElement("button");
@@ -139,9 +143,23 @@ export class GalaxyView {
     store.sub("tracks-meta", () => this.refreshVisibility());
     store.sub("radio", () => this.syncRadioTrail());
     store.sub("nowplaying", () => {
+      const pid = store.nowPlayingId;
+      if (pid && this.playedTrailIds[this.playedTrailIds.length - 1] !== pid) {
+        this.playedTrailIds.push(pid);
+        if (this.playedTrailIds.length > 32) {
+          this.playedTrailIds.splice(0, this.playedTrailIds.length - 32);
+        }
+        this.syncListeningTrail();
+      }
       this.refreshVisibility();
-      if (this.active && this.followPlaying && store.nowPlayingId && !this.bridgeEndpoints) {
-        this.focusTrack(store.nowPlayingId, false);
+      if (
+        this.active &&
+        this.followPlaying &&
+        pid &&
+        !this.bridgeEndpoints &&
+        !this.renderer?.isUserOrbitingRecently(6000)
+      ) {
+        this.focusTrack(pid, false, 950);
       }
     });
   }
@@ -185,17 +203,28 @@ export class GalaxyView {
     }
   }
 
-  focusTrack(trackId: string, openCard = true) {
+  focusTrack(trackId: string, openCard = true, durationMs = 650) {
     if (!this.dataset || !this.renderer) return;
     const node =
       this.viewMode === "tracks"
         ? this.dataset.trackById.get(trackId)
         : this.dataset.albumByTrackId.get(trackId);
     if (!node) return;
-    this.renderer.flyTo(node.x, node.y, node.z, 24);
+    this.renderer.flyTo(node.x, node.y, node.z, 24, durationMs);
     if (openCard) {
       this.renderStarCard(node, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.45);
     }
+  }
+
+  private syncListeningTrail() {
+    this.clearTrailBtn.hidden = this.playedTrailIds.length < 2;
+    if (!this.dataset || !this.renderer) return;
+    const nodes: StarNode[] = [];
+    for (const id of this.playedTrailIds) {
+      const n = this.viewMode === "tracks" ? this.dataset.trackById.get(id) : this.dataset.albumByTrackId.get(id);
+      if (n && nodes[nodes.length - 1] !== n) nodes.push(n);
+    }
+    this.renderer.setListeningTrail(nodes);
   }
 
   private async rebuildDataset() {
@@ -245,6 +274,7 @@ export class GalaxyView {
     const nodes = this.viewMode === "tracks" ? this.dataset.tracks : this.dataset.albums;
     this.renderer.setNodes(nodes);
     this.clearSpotlight(false);
+    this.syncListeningTrail();
     this.refreshVisibility();
   }
 
@@ -366,6 +396,11 @@ export class GalaxyView {
     btnFollow.addEventListener("click", () => {
       this.followPlaying = !this.followPlaying;
       btnFollow.setAttribute("aria-pressed", String(this.followPlaying));
+    });
+
+    this.clearTrailBtn.addEventListener("click", () => {
+      this.playedTrailIds = store.nowPlayingId ? [store.nowPlayingId] : [];
+      this.syncListeningTrail();
     });
 
     this.el.querySelector("#gx-reset")?.addEventListener("click", () => {
