@@ -7,7 +7,7 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { StarNode } from "./data";
+import { computeNodeColor, GALAXY_BG, type GalaxyPalette, type StarNode } from "./data";
 
 export class GalaxyRenderer {
   readonly canvas: HTMLCanvasElement;
@@ -20,10 +20,16 @@ export class GalaxyRenderer {
   private nodes: StarNode[] = [];
   private points: THREE.Points | null = null;
   private posArr = new Float32Array(0);
+  private colArr = new Float32Array(0);
   private alphaArr = new Float32Array(0);
   private highlightArr = new Float32Array(0);
+  private colorAttr: THREE.BufferAttribute | null = null;
   private alphaAttr: THREE.BufferAttribute | null = null;
   private highlightAttr: THREE.BufferAttribute | null = null;
+  private starUniforms: { uPixelRatio: { value: number }; uTime: { value: number }; uEnergy: { value: number }; uAnimate: { value: number } } | null = null;
+  private palette: GalaxyPalette = "starlight";
+  private audioEnergy = 0;
+  private tStart = performance.now();
 
   private pathGroup = new THREE.Group();
   private spotlightGroup = new THREE.Group();
@@ -135,8 +141,10 @@ export class GalaxyRenderer {
 
     const n = nodes.length;
     this.posArr = new Float32Array(n * 3);
-    const colArr = new Float32Array(n * 3);
+    this.colArr = new Float32Array(n * 3);
     const sizeArr = new Float32Array(n);
+    const phaseArr = new Float32Array(n);
+    const pulseArr = new Float32Array(n);
     this.alphaArr = new Float32Array(n);
     this.highlightArr = new Float32Array(n);
 
@@ -145,47 +153,68 @@ export class GalaxyRenderer {
       this.posArr[i * 3] = s.x;
       this.posArr[i * 3 + 1] = s.y;
       this.posArr[i * 3 + 2] = s.z;
-      colArr[i * 3] = s.color[0];
-      colArr[i * 3 + 1] = s.color[1];
-      colArr[i * 3 + 2] = s.color[2];
+      const col = computeNodeColor(s, this.palette);
+      this.colArr[i * 3] = col[0];
+      this.colArr[i * 3 + 1] = col[1];
+      this.colArr[i * 3 + 2] = col[2];
       sizeArr[i] = s.magnitude;
+      phaseArr[i] = ((i * 2654435761) >>> 0) % 6283 * 0.001;
+      pulseArr[i] = s.isBeacon ? 1.0 : s.isUnheardGem ? 0.65 : 0.15;
       this.alphaArr[i] = 1.0;
       this.highlightArr[i] = 0.0;
     }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(this.posArr, 3));
-    geo.setAttribute("aColor", new THREE.BufferAttribute(colArr, 3));
+    this.colorAttr = new THREE.BufferAttribute(this.colArr, 3);
+    geo.setAttribute("aColor", this.colorAttr);
     geo.setAttribute("aSize", new THREE.BufferAttribute(sizeArr, 1));
+    geo.setAttribute("aPhase", new THREE.BufferAttribute(phaseArr, 1));
+    geo.setAttribute("aPulse", new THREE.BufferAttribute(pulseArr, 1));
     this.alphaAttr = new THREE.BufferAttribute(this.alphaArr, 1);
     this.highlightAttr = new THREE.BufferAttribute(this.highlightArr, 1);
     geo.setAttribute("aAlpha", this.alphaAttr);
     geo.setAttribute("aHighlight", this.highlightAttr);
 
+    this.starUniforms = {
+      uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      uTime: { value: 0 },
+      uEnergy: { value: 0 },
+      uAnimate: { value: this.reducedMotion ? 0 : 1 },
+    };
+
     const mat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      uniforms: {
-        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-      },
+      uniforms: this.starUniforms,
       vertexShader: `
         attribute vec3 aColor;
         attribute float aSize;
+        attribute float aPhase;
+        attribute float aPulse;
         attribute float aAlpha;
         attribute float aHighlight;
         uniform float uPixelRatio;
+        uniform float uTime;
+        uniform float uEnergy;
+        uniform float uAnimate;
         varying vec3 vColor;
         varying float vAlpha;
         varying float vHighlight;
+        varying float vBreath;
         void main() {
           vColor = aColor;
           vAlpha = aAlpha;
           vHighlight = aHighlight;
+          float wave = sin(uTime * (0.9 + aPulse * 0.8) + aPhase);
+          float breath = uAnimate * (wave * 0.14 * aPulse);
+          float npPulse = (aHighlight > 1.1 ? (0.18 + uEnergy * 0.55) * uAnimate : 0.0);
+          vBreath = breath + npPulse;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           float dist = max(4.0, -mv.z);
-          float boost = 1.0 + aHighlight * 0.85;
-          gl_PointSize = clamp((aSize * boost * 235.0 * uPixelRatio) / dist, 2.0, 20.0);
+          float boost = 1.0 + aHighlight * 0.85 + breath + npPulse;
+          gl_PointSize = clamp((aSize * boost * 235.0 * uPixelRatio) / dist, 2.0, 24.0);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -193,18 +222,19 @@ export class GalaxyRenderer {
         varying vec3 vColor;
         varying float vAlpha;
         varying float vHighlight;
+        varying float vBreath;
         void main() {
           vec2 uv = gl_PointCoord - 0.5;
           float d = length(uv) * 2.0;
           if (d > 1.0) discard;
-          float core = exp(-d * d * 5.8);
-          float halo = exp(-d * 2.8) * 0.50;
+          float core = exp(-d * d * 5.6);
+          float halo = exp(-d * 2.6) * (0.50 + max(0.0, vBreath) * 0.35);
           float spike = 0.0;
-          if (vHighlight > 0.5 || vColor.r > 0.97) {
+          if (vHighlight > 0.5 || vColor.r > 0.96) {
             spike = (exp(-abs(uv.x) * 28.0) + exp(-abs(uv.y) * 28.0)) * (1.0 - d) * 0.45;
           }
-          float a = clamp(core + halo + spike, 0.0, 1.0) * vAlpha;
-          gl_FragColor = vec4(vColor * (1.0 + vHighlight * 0.4), a);
+          float a = clamp((core + halo + spike) * (1.0 + vBreath * 0.25), 0.0, 1.0) * vAlpha;
+          gl_FragColor = vec4(vColor * (1.0 + vHighlight * 0.42 + max(0.0, vBreath) * 0.22), a);
         }
       `,
     });
@@ -212,6 +242,29 @@ export class GalaxyRenderer {
     this.points = new THREE.Points(geo, mat);
     this.points.frustumCulled = false;
     this.scene.add(this.points);
+  }
+
+  setPalette(palette: GalaxyPalette) {
+    this.palette = palette;
+    const bg = GALAXY_BG[palette];
+    this.renderer.setClearColor(bg, 1);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.setHex(bg);
+    }
+    if (!this.colorAttr || !this.nodes.length) return;
+    for (let i = 0; i < this.nodes.length; i++) {
+      const c = computeNodeColor(this.nodes[i], palette);
+      this.colArr[i * 3] = c[0];
+      this.colArr[i * 3 + 1] = c[1];
+      this.colArr[i * 3 + 2] = c[2];
+    }
+    this.colorAttr.needsUpdate = true;
+  }
+
+  setAudioEnergy(energy: number) {
+    // Smooth EMA so the now-playing aura pulses musically without jitter.
+    const clamped = Math.min(1, Math.max(0, energy));
+    this.audioEnergy = this.audioEnergy * 0.78 + clamped * 0.22;
   }
 
   updateVisibility(
@@ -447,6 +500,11 @@ export class GalaxyRenderer {
 
     this.controls.update();
     const camDist = this.camera.position.distanceTo(this.controls.target);
+
+    if (this.starUniforms) {
+      this.starUniforms.uTime.value = (performance.now() - this.tStart) * 0.001;
+      this.starUniforms.uEnergy.value = this.audioEnergy;
+    }
 
     if (this.hoverRing.visible) {
       this.hoverRing.lookAt(this.camera.position);

@@ -2,9 +2,9 @@
 
 import { api, type Track } from "../api";
 import { drawCover } from "../covers";
-import { createLatestRunner, escapeStack } from "../dom";
+import { createLatestRunner, escapeStack, uiPrefs } from "../dom";
 import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store, toast } from "../store";
-import { buildGalaxyDataset, type GalaxyDataset, type StarNode } from "../galaxy/data";
+import { buildGalaxyDataset, type GalaxyDataset, type GalaxyPalette, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
 import { GalaxyRenderer } from "../galaxy/renderer";
 
@@ -32,6 +32,7 @@ export class GalaxyView {
   private active = false;
   private viewMode: "tracks" | "albums" = "tracks";
   private labelMode: LandmarkMode = "auto";
+  private palette: GalaxyPalette = uiPrefs.load().galaxyPalette;
   private followPlaying = true;
   private auditionLatched = false;
   private altHeld = false;
@@ -74,6 +75,15 @@ export class GalaxyView {
               <option value="imprints">Imprints</option>
               <option value="artists">Artists</option>
               <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="gx-select-wrap">
+            <span class="gx-lbl">Palette</span>
+            <select id="gx-palette" class="gx-select">
+              <option value="starlight">Starlight</option>
+              <option value="harmonic">Harmonic (Key)</option>
+              <option value="biolum">Bioluminescent</option>
+              <option value="thermal">Thermal</option>
             </select>
           </label>
         </div>
@@ -148,6 +158,7 @@ export class GalaxyView {
         (cam, dist) => this.onFrame(cam, dist),
         () => this.closeStarCard(),
       );
+      this.renderer.setPalette(this.palette);
       this.bindCanvasEvents();
       if (store.tracks.length && !this.dataset) void this.rebuildDataset();
       else if (this.dataset) this.applyMode();
@@ -244,6 +255,11 @@ export class GalaxyView {
   }
 
   private onFrame(cam: any, dist: number) {
+    if (this.renderer) {
+      const b = store.spectrum;
+      const bass = ((b[0] ?? 0) + (b[1] ?? 0) + (b[2] ?? 0)) / 3;
+      this.renderer.setAudioEnergy(store.status?.playing ? bass : 0);
+    }
     const list = this.viewMode === "tracks" ? this.landmarksByMode.tracks : this.landmarksByMode.albums;
     const visible = projectLandmarks(
       list,
@@ -329,6 +345,14 @@ export class GalaxyView {
     const labelSel = this.el.querySelector<HTMLSelectElement>("#gx-label-mode")!;
     labelSel.addEventListener("change", () => {
       this.labelMode = labelSel.value as LandmarkMode;
+    });
+
+    const palSel = this.el.querySelector<HTMLSelectElement>("#gx-palette")!;
+    palSel.value = this.palette;
+    palSel.addEventListener("change", () => {
+      this.palette = palSel.value as GalaxyPalette;
+      uiPrefs.save({ galaxyPalette: this.palette });
+      this.renderer?.setPalette(this.palette);
     });
 
     const btnAudition = this.el.querySelector<HTMLButtonElement>("#gx-audition")!;

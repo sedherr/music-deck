@@ -186,6 +186,7 @@ export interface UiPrefs {
   sortDir: 1 | -1;
   optionalCols: boolean;
   followPlaying: boolean;
+  galaxyPalette: "starlight" | "harmonic" | "biolum" | "thermal";
   [key: string]: unknown;
 }
 
@@ -198,4 +199,5 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   sortDir: 1,
   optionalCols: false,
   followPlaying: false,
+  galaxyPalette: "starlight",
 });

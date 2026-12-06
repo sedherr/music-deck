@@ -279,6 +279,20 @@ pub fn extract_cue_windows(row: &RadioCatalogRow) -> (u64, u64) {
     (best_in, best_out)
 }
 
+/// Minimum effective BPM allowed when applying negative screw bias so already-slow
+/// tracks are never double-screwed into mud. Purely acoustic and library-agnostic.
+const MIN_SCREWED_BPM: f64 = 64.0;
+
+fn effective_pitch_for_bpm(base_bpm: f64, desired_pitch_pct: f32) -> f32 {
+    let clamped = desired_pitch_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+    if clamped >= 0.0 || base_bpm <= 0.0 || base_bpm >= 96.0 {
+        return clamped;
+    }
+    let min_ratio = (MIN_SCREWED_BPM / base_bpm).min(1.0);
+    let floor_pitch = ((min_ratio - 1.0) * 100.0) as f32;
+    clamped.max(floor_pitch).clamp(RADIO_PITCH_MIN, 0.0)
+}
+
 pub fn plan_arc_sqlite(
     candidates: &[RadioCatalogRow],
     banned_ids: &HashSet<String>,
@@ -309,6 +323,7 @@ pub fn plan_arc_sqlite(
         used.insert(cid.to_string());
     }
 
+    let wants_pocket = params.screw_bias_pct <= -8.0 || params.auto_chop;
     let seed_row = current_track_id
         .and_then(|id| pool.iter().copied().find(|r| r.id == id))
         .or_else(|| {
@@ -317,14 +332,34 @@ pub fn plan_arc_sqlite(
                 .as_deref()
                 .and_then(|id| pool.iter().copied().find(|r| r.id == id))
         })
+        .or_else(|| {
+            if !wants_pocket {
+                return None;
+            }
+            // Prefer rhythmic source-BPM pocket [105, 165] for pitch-down / auto-chop sets.
+            pool.iter()
+                .copied()
+                .filter(|r| {
+                    let b = r.bpm.unwrap_or(0.0);
+                    (105.0..=165.0).contains(&b)
+                })
+                .max_by(|a, b| {
+                    a.taste_prior
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.taste_prior.unwrap_or(0.0))
+                })
+        })
         .unwrap_or(pool[0]);
 
-    let mut prev_bpm = seed_row.bpm.unwrap_or(120.0)
-        * (1.0 + current_pitch_pct.unwrap_or(params.screw_bias_pct) as f64 / 100.0)
+    let start_bpm = seed_row.bpm.unwrap_or(120.0);
+    let start_pitch = current_pitch_pct
+        .unwrap_or_else(|| effective_pitch_for_bpm(start_bpm, params.screw_bias_pct));
+    let mut prev_bpm = start_bpm
+        * (1.0 + start_pitch as f64 / 100.0)
         * if current_half_time { 0.5 } else { 1.0 };
     let (mut prev_key, _) = shift_camelot(
         seed_row.camelot_key.as_deref().unwrap_or("8A"),
-        current_pitch_pct.unwrap_or(params.screw_bias_pct),
+        start_pitch,
     );
 
     let mut out = Vec::with_capacity(horizon);
@@ -356,14 +391,17 @@ pub fn plan_arc_sqlite(
                 }
                 let is_5 = anchor_ids.contains(&cand.id) || cand.taste_prior.unwrap_or(0.0) >= 0.75;
                 let is_unheard = play_counts.get(&cand.id).copied().unwrap_or(0) == 0;
+                let target_pitch = effective_pitch_for_bpm(bpm_c, params.screw_bias_pct);
+                let eff = bpm_c * r * if ht { 0.5 } else { 1.0 };
+                let slow_pen = if wants_pocket && bpm_c < 85.0 { 1.2 } else { 0.0 };
                 let score = (cand.taste_prior.unwrap_or(0.2) as f32) * 1.5
                     + if is_5 { params.anchor_gravity * 1.4 } else { 0.0 }
                     + if is_unheard { params.unheard_ratio * 1.2 } else { 0.0 }
-                    - (pitch - params.screw_bias_pct).abs() * 0.03
-                    - (dc as f32) * 0.2;
+                    - (pitch - target_pitch).abs() * 0.03
+                    - (dc as f32) * 0.2
+                    - slow_pen;
                 if score > best_score {
                     best_score = score;
-                    let eff = bpm_c * r * if ht { 0.5 } else { 1.0 };
                     best = Some((cand, pitch, ht, fold_mode.to_string(), skey, dc, eff));
                 }
             }
@@ -375,7 +413,7 @@ pub fn plan_arc_sqlite(
                 let Some(c) = pool.iter().copied().find(|r| !used.contains(&r.id)) else {
                     break;
                 };
-                let p = params.screw_bias_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+                let p = effective_pitch_for_bpm(c.bpm.unwrap_or(120.0), params.screw_bias_pct);
                 let (sk, _) = shift_camelot(c.camelot_key.as_deref().unwrap_or("8A"), p);
                 let ef = c.bpm.unwrap_or(120.0) * (1.0 + p as f64 / 100.0);
                 (c, p, false, "bumper".to_string(), sk, 2, ef, true)
