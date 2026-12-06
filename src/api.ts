@@ -44,6 +44,8 @@ export interface Track {
   taste_prior: number | null;
   release_id: string | null;
   nearest_neg_pole_sim: number | null;
+  catalog_number: string | null;
+  discogs_release_id: number | null;
   play_count: number;
   rating: Stars | null;
 }
@@ -110,6 +112,85 @@ export interface RadioCrate {
   id: string;
   label: string;
   count: number;
+}
+
+export type RouletteLaneName = "drums" | "harmonic" | "bass" | "vocal";
+
+export interface StagedRouletteItem {
+  item_id: string;
+  track_id: string;
+  start_bar: number;
+  end_bar: number;
+  lane_hint: string;
+  created_at: string;
+}
+
+export interface RoulettePackLane {
+  lane: RouletteLaneName;
+  stem_name: string;
+  relative_sample_path: string;
+  track_id: string;
+  artist: string;
+  title: string;
+  album: string;
+  release_year: number | null;
+  label: string | null;
+  scene: string | null;
+  source_bpm: number;
+  source_key: string;
+  source_tuning_cents: number;
+  transpose_semitones: number;
+  detune_cents: number;
+  warp_mode: string;
+  start_s: number;
+  duration_s: number;
+}
+
+export interface RoulettePackSummary {
+  pack_name: string;
+  pack_dir: string;
+  als_path: string | null;
+  adg_path: string | null;
+  preview_path: string | null;
+  modified_ms: number;
+  provenance: {
+    schema_version?: number;
+    target_bpm?: number;
+    bars?: number;
+    lanes?: RoulettePackLane[];
+  };
+}
+
+export interface LoopSearchItem {
+  track_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  release_year: number | null;
+  label: string | null;
+  genre: string | null;
+  bpm: number;
+  folded_bpm: number;
+  camelot_key: string;
+  tuning_cents_offset: number;
+  transpose_semitones: number;
+  detune_cents: number;
+  start_s: number;
+  duration_s: number;
+  bars: number;
+  taste_prior_score: number;
+  is_5star: boolean;
+  semantic_score: number | null;
+}
+
+export interface StemJobResponse {
+  job_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  mode: string;
+  track_id: string | null;
+  stem: string;
+  result: Record<string, unknown> | null;
+  error: string | null;
 }
 
 export interface RadioCrates {
@@ -228,6 +309,7 @@ export interface CoreStatus {
 
 export interface Diagnostics {
   anomalies: Record<string, unknown>[];
+  taste_gaps: Record<string, unknown>[];
   engine: EngineStatus;
   core: CoreStatus;
   catalog: Record<string, unknown>;
@@ -317,6 +399,17 @@ export const api = {
   rateOmakase: (sessionId: string, stars: Stars) => backend.call<void>("rate_omakase", { sessionId, stars }),
   stageRoulette: (trackId: string, kind: "track" | "loop" | `radio_${string}` = "track", startMs: number | null = null, endMs: number | null = null) =>
     backend.call<string>("stage_roulette", { trackId, kind, startMs, endMs }),
+  listStagedRoulette: () => backend.call<StagedRouletteItem[]>("list_staged_roulette"),
+  removeStagedRoulette: (itemId: string) => backend.call<void>("remove_staged_roulette", { itemId }),
+  updateStagedLane: (itemId: string, laneHint: string) => backend.call<void>("update_staged_lane", { itemId, laneHint }),
+  listRoulettePacks: () => backend.call<RoulettePackSummary[]>("list_roulette_packs"),
+  playLocalPackAudio: (path: string, title?: string, artist?: string) =>
+    backend.call<void>("play_local_pack_audio", { path, title: title ?? null, artist: artist ?? null }),
+  openPackInShell: (path: string) => backend.call<void>("open_pack_in_shell", { path }),
+  searchLoops: (opts: { q?: string; lane?: string; bpm?: number; key?: string; scene?: string; label?: string; bars?: number; limit?: number }) =>
+    backend.call<{ status: string; count: number; loops: LoopSearchItem[] }>("search_loops", opts),
+  requestStems: (body: Record<string, unknown>) => backend.call<StemJobResponse>("request_stems", { body }),
+  getStemJob: (jobId: string) => backend.call<StemJobResponse>("get_stem_job", { jobId }),
 
   semanticSearch: (query: string, k = 40) => backend.call<SearchHit[]>("semantic_search", { query, k }),
   geodesic: (from: string, to: string, hops = 8, avoidNegativePoles = true) =>
@@ -407,6 +500,8 @@ function createPreviewBackend(): Backend {
         taste_prior: Math.min(1, prior + (rand() - 0.5) * 0.1),
         release_id: `rel_${album.toLowerCase().replace(/\s+/g, "_")}`,
         nearest_neg_pole_sim: rand() * 0.9,
+        catalog_number: null,
+        discogs_release_id: null,
         play_count: unheard ? 0 : Math.floor(rand() * 40),
         rating: rand() < 0.03 ? 5 : rand() < 0.01 ? 0.5 : null,
       });
@@ -836,13 +931,27 @@ function createPreviewBackend(): Backend {
         return { id: t.id, x: c[0] + jx, y: c[1] + jy, z: c[2] + jz };
       });
     },
-    load_waveform_peaks: () => new ArrayBuffer(0),
+    load_waveform_peaks: ({ trackId }) => {
+      let h = 1;
+      for (const ch of String(trackId ?? "")) h = (h * 31 + ch.charCodeAt(0)) | 0;
+      const nBins = 512;
+      const out = new Int8Array(nBins * 2);
+      for (let i = 0; i < nBins; i++) {
+        const env = Math.min(1, i / 20, (nBins - 1 - i) / 28);
+        const mod = 0.3 + 0.7 * Math.abs(Math.sin(i * 0.09 + (h & 255)) * Math.cos(i * 0.023 + (h >>> 4)));
+        const peak = Math.max(4, Math.min(127, Math.round(env * mod * 124)));
+        out[i * 2] = -peak;
+        out[i * 2 + 1] = peak;
+      }
+      return out.buffer;
+    },
     get_diagnostics: (): Diagnostics => ({
       anomalies: [
         { id: 1, track_id: 412, kind: "clipping", detail: "true peak +0.4 dBTP", detected_at: "2026-11-30T21:04:00Z" },
         { id: 2, track_id: 9077, kind: "cue_mismatch", detail: "cue end beyond file length by 588 frames", detected_at: "2026-12-01T08:12:00Z" },
         { id: 3, track_id: 15002, kind: "fake_lossless", detail: "spectral cutoff 16 kHz in 24/96 file", detected_at: "2026-12-02T17:40:00Z" },
       ],
+      taste_gaps: [],
       engine: { ...status },
       core: { reachable: false, ws_connected: false, last_sync: null, last_sync_at: null, last_error: "preview mode: music-core not contacted" },
       catalog: { path: "D:\\Music_Index\\catalog.sqlite", mode: "preview", tracks: tracks.length },
@@ -915,6 +1024,15 @@ function createPreviewBackend(): Backend {
       if (t) t.rating = stars;
     },
     stage_roulette: () => crypto.randomUUID(),
+    list_staged_roulette: () => [],
+    remove_staged_roulette: () => {},
+    update_staged_lane: () => {},
+    list_roulette_packs: () => [],
+    play_local_pack_audio: () => {},
+    open_pack_in_shell: () => {},
+    search_loops: () => ({ status: "ok", count: 0, loops: [] }),
+    request_stems: () => ({ job_id: crypto.randomUUID(), status: "failed", mode: "staged", track_id: null, stem: "drums", result: null, error: "preview mode" }),
+    get_stem_job: () => ({ job_id: "", status: "failed", mode: "staged", track_id: null, stem: "drums", result: null, error: "preview mode" }),
     semantic_search: ({ query, k }) => {
       let h = 0;
       for (const ch of String(query)) h = (h * 31 + ch.charCodeAt(0)) | 0;

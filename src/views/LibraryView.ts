@@ -2,6 +2,7 @@
 
 import { api, type Playlist, type Track } from "../api";
 import { drawCover } from "../covers";
+import { escapeStack, ScrollMemory, uiPrefs } from "../dom";
 import { icons } from "../icons";
 import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, startRadioFromTrack, store, toast } from "../store";
 
@@ -158,7 +159,7 @@ const COLS: ColDef[] = [
   { key: "key", label: "Key", width: "48px", optional: true, sort: (t) => t.musical_key, text: (t) => t.musical_key ?? "" },
   { key: "dr", label: "DR", width: "44px", end: true, optional: true, sort: (t) => t.dr, text: (t) => (t.dr != null ? `DR${Math.round(t.dr)}` : "") },
   { key: "rate", label: "", width: "58px", text: () => "" },
-  { key: "duration", label: "Length", width: "82px", end: true, sort: (t) => t.duration_ms, text: (t) => fmtTime(t.duration_ms) },
+  { key: "duration", label: "Length", width: "98px", end: true, sort: (t) => t.duration_ms, text: (t) => fmtTime(t.duration_ms) },
 ];
 
 type FacetMode = "genre" | "scene" | "label";
@@ -181,17 +182,20 @@ export class LibraryView {
 
   private playlists: Playlist[] = [];
   private playlistSel: string | null = null;
-  private facetMode: FacetMode = "genre";
-  private artistMode: ArtistMode = "moniker";
-  private albumMode: AlbumMode = "all";
+  private facetMode: FacetMode = uiPrefs.load().facetMode;
+  private artistMode: ArtistMode = uiPrefs.load().artistMode;
+  private albumMode: AlbumMode = uiPrefs.load().albumMode;
   private facetSel: string | null = null;
   private artistSel: string | null = null;
   private albumSel: string | null = null;
-  private sortKey: ColKey | null = null;
-  private sortDir: 1 | -1 = 1;
+  private sortKey: ColKey | null = (uiPrefs.load().sortKey as ColKey | null) ?? null;
+  private sortDir: 1 | -1 = uiPrefs.load().sortDir === -1 ? -1 : 1;
   private selectedId: string | null = null;
   private rows: Track[] = [];
   private gemScore = new Map<string, number>();
+  private scrollMemory = new ScrollMemory();
+  private lastFilterSig = "";
+  private followPlaying = uiPrefs.load().followPlaying;
 
   private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Playlists" });
   private coverCanvas = h("canvas", "rail-cover-canvas", { width: "232", height: "232", "aria-hidden": "true" });
@@ -200,6 +204,8 @@ export class LibraryView {
   private headRow = h("tr");
   private viewport = h("div", "lib-viewport", { tabindex: "0", role: "grid", "aria-label": "Tracks" });
   private status = h("div", "lib-status");
+  private statusCount = h("span", "lib-status-count");
+  private followBtn = h("button", "pill lib-follow-pill", { type: "button", "aria-pressed": "false" });
   private menu = h("div", "ctxmenu", { role: "menu", hidden: "" });
   private table: VirtualList<Track>;
   private facetList!: VirtualList<CascadeItem>;
@@ -208,6 +214,7 @@ export class LibraryView {
   private cascadeHeads: Record<string, HTMLElement> = {};
 
   private lastFollowedId: string | null = null;
+  private lastPosSec = -1;
 
   constructor() {
     // Rail
@@ -241,8 +248,35 @@ export class LibraryView {
     const thead = h("thead");
     thead.append(this.headRow);
     this.head.append(thead);
+    this.followBtn.textContent = "Follow playing";
+    this.followBtn.setAttribute("aria-pressed", String(this.followPlaying));
+    this.followBtn.title = "Keep the playing track scrolled into view (never wipes active filters)";
+    this.followBtn.addEventListener("click", () => {
+      this.followPlaying = !this.followPlaying;
+      this.followBtn.setAttribute("aria-pressed", String(this.followPlaying));
+      uiPrefs.save({ followPlaying: this.followPlaying });
+      if (this.followPlaying && store.nowPlayingId) {
+        const idx = this.rows.findIndex((t) => t.id === store.nowPlayingId);
+        if (idx >= 0) {
+          this.selectedId = store.nowPlayingId;
+          this.table.scrollToIndex(idx, true);
+          this.table.invalidate();
+          this.paintCover();
+        }
+      }
+    });
+    this.status.append(this.statusCount, this.followBtn);
     tableWrap.append(this.head, this.viewport, this.status);
     this.table = new VirtualList<Track>(this.viewport, ROW_H, () => this.createRow(), (el, t, i) => this.renderRow(el, t, i));
+    this.viewport.addEventListener(
+      "scroll",
+      () => {
+        if (this.lastFilterSig) {
+          this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.selectedId);
+        }
+      },
+      { passive: true },
+    );
 
     const main = h("div", "lib-main");
     main.append(cascade, tableWrap);
@@ -260,18 +294,33 @@ export class LibraryView {
     });
     store.sub("nowplaying", () => {
       const pid = store.nowPlayingId ?? null;
+      // Never wipe user filters or hijack scroll on passive track advance;
+      // only scroll within the active filter when Follow playing is enabled.
       if (pid && pid !== this.lastFollowedId) {
         this.lastFollowedId = pid;
-        this.selectedId = pid;
-        const idx = this.rows.findIndex((t) => t.id === pid);
-        if (idx >= 0) {
-          this.table.scrollToIndex(idx, true);
-        } else {
-          this.revealTrack(pid);
+        if (this.followPlaying) {
+          const idx = this.rows.findIndex((t) => t.id === pid);
+          if (idx >= 0) {
+            this.selectedId = pid;
+            this.table.scrollToIndex(idx, true);
+          }
         }
       }
+      this.lastPosSec = -1;
       this.table.invalidate();
       this.paintCover();
+    });
+    store.sub("position", () => {
+      const sec = Math.floor(store.positionMs / 1000);
+      if (sec === this.lastPosSec) return;
+      this.lastPosSec = sec;
+      const np = store.nowPlaying;
+      if (!np) return;
+      const cell = this.viewport.querySelector<HTMLElement>(".row.is-playing .c-duration");
+      if (cell) {
+        const txt = `${fmtTime(store.positionMs)} / ${fmtTime(np.duration_ms)}`;
+        if (cell.textContent !== txt) cell.textContent = txt;
+      }
     });
     store.sub("optional-cols", () => {
       this.renderHeader();
@@ -323,6 +372,7 @@ export class LibraryView {
       this.sortKey = key;
       this.sortDir = 1;
     }
+    uiPrefs.save({ sortKey: this.sortKey, sortDir: this.sortDir });
     this.renderHeader();
     this.recompute(true);
   }
@@ -375,6 +425,21 @@ export class LibraryView {
         bDn.classList.toggle("active", down);
         bUp.innerHTML = up ? icons.thumbUp : icons.thumbUpOutline;
         bDn.innerHTML = down ? icons.thumbDown : icons.thumbDownOutline;
+      } else if (cols[c].key === "track_no") {
+        if (playing) {
+          if (cell.dataset.playing !== "1") {
+            cell.dataset.playing = "1";
+            cell.innerHTML = `<span class="playing-glyph" aria-hidden="true">${icons.playing}</span>`;
+          }
+        } else {
+          const txt = cols[c].text(t);
+          if (cell.dataset.playing === "1") {
+            cell.dataset.playing = "0";
+            cell.textContent = txt;
+          } else if (cell.textContent !== txt) {
+            cell.textContent = txt;
+          }
+        }
       } else if (cols[c].key === "duration") {
         const txt = playing ? `${fmtTime(store.positionMs)} / ${fmtTime(t.duration_ms)}` : cols[c].text(t);
         if (cell.textContent !== txt) cell.textContent = txt;
@@ -459,6 +524,7 @@ export class LibraryView {
       this.pills<FacetMode>("Facet", [["genre", "Genre"], ["scene", "Scene"], ["label", "Label"]], this.facetMode, (v) => {
         this.facetMode = v;
         this.facetSel = null;
+        uiPrefs.save({ facetMode: v });
         this.renderCascadeHeads();
         this.recompute();
       }),
@@ -472,6 +538,7 @@ export class LibraryView {
       this.pills<ArtistMode>("Artist grouping", [["moniker", "Moniker"], ["creator", "Creator"]], this.artistMode, (v) => {
         this.artistMode = v;
         this.artistSel = null;
+        uiPrefs.save({ artistMode: v });
         this.renderCascadeHeads();
         this.recompute();
       }),
@@ -485,6 +552,7 @@ export class LibraryView {
       this.pills<AlbumMode>("Album filter", [["all", "All"], ["gems", "Unheard Gems (0 plays)"]], this.albumMode, (v) => {
         this.albumMode = v;
         this.albumSel = null;
+        uiPrefs.save({ albumMode: v });
         this.renderCascadeHeads();
         this.recompute();
       }),
@@ -524,7 +592,24 @@ export class LibraryView {
 
   // -------------------------------------------------------------- pipeline
 
+  private filterSig(): string {
+    return [
+      this.playlistSel ?? "",
+      this.facetMode,
+      this.artistMode,
+      this.albumMode,
+      this.facetSel ?? "",
+      this.artistSel ?? "",
+      this.albumSel ?? "",
+      this.sortKey ?? "",
+      this.sortDir,
+    ].join("|");
+  }
+
   private recompute(keepScroll = false) {
+    if (this.lastFilterSig) {
+      this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.selectedId);
+    }
     const all = store.tracks;
     let base = all;
     if (this.playlistSel) {
@@ -584,8 +669,20 @@ export class LibraryView {
     this.facetList.setItems(facetItems, keepScroll);
     this.artistList.setItems(artistItems, keepScroll);
     this.albumList.setItems(albumItems, keepScroll);
-    this.table.setItems(this.rows, keepScroll);
-    this.status.textContent = `${this.rows.length.toLocaleString()} of ${all.length.toLocaleString()} tracks`;
+
+    const nextSig = this.filterSig();
+    const saved = !keepScroll && nextSig !== this.lastFilterSig ? this.scrollMemory.restore(nextSig) : undefined;
+    this.lastFilterSig = nextSig;
+    if (saved) {
+      if (saved.selectedId && this.rows.some((t) => t.id === saved.selectedId)) {
+        this.selectedId = saved.selectedId;
+      }
+      this.table.setItems(this.rows, true);
+      this.viewport.scrollTop = saved.scrollTop;
+    } else {
+      this.table.setItems(this.rows, keepScroll);
+    }
+    this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${all.length.toLocaleString()} tracks`;
     this.paintCover();
   }
 
@@ -767,9 +864,6 @@ export class LibraryView {
     document.addEventListener("pointerdown", (e) => {
       if (!this.menu.hidden && !this.menu.contains(e.target as Node)) close();
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !this.menu.hidden) close();
-    });
     this.viewport.addEventListener("scroll", close, { passive: true });
     window.addEventListener("blur", close);
     this.menu.addEventListener("keydown", (e) => {
@@ -782,7 +876,8 @@ export class LibraryView {
     });
   }
 
-  openMenu(t: Track, x: number, y: number) {
+  openMenu(t: Track, x: number, y: number, trigger?: HTMLElement | null) {
+    const restoreEl = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : this.viewport);
     const cur = store.nowPlaying;
     const canBridge = !!cur && cur.id !== t.id;
     this.menu.innerHTML = "";
@@ -818,6 +913,7 @@ export class LibraryView {
       "Toggle optional columns: BPM · Key · DR",
       () => {
         store.optionalCols = !store.optionalCols;
+        uiPrefs.save({ optionalCols: store.optionalCols });
         store.emit("optional-cols");
       },
       { checked: store.optionalCols },
@@ -830,9 +926,11 @@ export class LibraryView {
     this.menu.style.left = `${Math.max(8, px)}px`;
     this.menu.style.top = `${Math.max(8, py)}px`;
     this.menu.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
+    escapeStack.push("ctxmenu", () => this.closeMenu(), restoreEl);
   }
 
   private closeMenu() {
+    escapeStack.remove("ctxmenu");
     if (this.menu.hidden) return;
     this.menu.hidden = true;
     if (this.el.contains(document.activeElement) || document.activeElement === document.body) {
@@ -868,6 +966,6 @@ export class LibraryView {
     const t = store.nowPlaying;
     if (!t) return;
     const r = anchor.getBoundingClientRect();
-    this.openMenu(t, r.left, r.top - 8 - 190);
+    this.openMenu(t, r.left, r.top - 8 - 190, anchor);
   }
 }

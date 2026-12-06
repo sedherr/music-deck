@@ -1,6 +1,12 @@
 // App-wide state: library, play queue, engine status and Blind Omakase session.
 
-import { api, on, type EngineStatus, type RadioStatePayload, type Track } from "./api";
+import { api, on, type CoreStatus, type EngineStatus, type RadioStatePayload, type Track } from "./api";
+import { createLatestRunner, uiPrefs } from "./dom";
+
+export type DaemonState =
+  | { status: "disconnected"; retryInMs: number; lastError: string | null }
+  | { status: "connecting"; attempt: number }
+  | { status: "online"; wsConnected: boolean; lastSyncAt: string | null };
 
 export interface OmakaseState {
   sessionId: string;
@@ -8,7 +14,7 @@ export interface OmakaseState {
   revealed: boolean;
 }
 
-export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols" | "radio" | "radio-seed";
+export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols" | "radio" | "radio-seed" | "daemon";
 
 class Store extends EventTarget {
   tracks: Track[] = [];
@@ -21,8 +27,9 @@ class Store extends EventTarget {
   queueIndex = -1;
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
-  optionalCols = false;
+  optionalCols = uiPrefs.load().optionalCols;
   radio: RadioStatePayload | null = null;
+  daemon: DaemonState = { status: "connecting", attempt: 1 };
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
 
@@ -59,12 +66,48 @@ function syncQueueNext() {
   api.queueNext(n ?? null).catch((e) => toast(String(e)));
 }
 
+const playbackRunner = createLatestRunner();
+let daemonAttempt = 0;
+
+export function applyCoreStatus(s: CoreStatus): void {
+  if (s.reachable) {
+    daemonAttempt = 0;
+    store.daemon = { status: "online", wsConnected: s.ws_connected, lastSyncAt: s.last_sync_at };
+  } else {
+    const retryInMs = Math.min(30_000, 2000 * 2 ** Math.min(daemonAttempt, 4));
+    store.daemon = { status: "disconnected", retryInMs, lastError: s.last_error };
+  }
+  store.emit("daemon");
+}
+
+export async function reconnectDaemon(): Promise<boolean> {
+  daemonAttempt += 1;
+  store.daemon = { status: "connecting", attempt: daemonAttempt };
+  store.emit("daemon");
+  try {
+    await api.coreSync();
+    const status = await api.coreStatus();
+    applyCoreStatus(status);
+    return status.reachable;
+  } catch (e) {
+    const retryInMs = Math.min(30_000, 2000 * 2 ** Math.min(daemonAttempt, 4));
+    store.daemon = { status: "disconnected", retryInMs, lastError: String(e) };
+    store.emit("daemon");
+    return false;
+  }
+}
+
 export async function playFrom(ids: string[], index: number): Promise<void> {
   if (!ids.length) return;
+  const run = playbackRunner.next();
   store.queue = ids.slice();
   store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
   store.omakase = null;
-  await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+  await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
+    if (run.isCurrent()) toast(String(e));
+  });
+  if (!run.isCurrent()) return;
+  syncQueueNext();
 }
 
 /** Inserts `ids` right after the current queue position (and re-arms gapless next). */
@@ -79,22 +122,37 @@ export function enqueueAfterCurrent(ids: string[]) {
 
 export async function next(): Promise<void> {
   if (store.status?.mode === "32f DJ") {
-    await api.radioDeckControl({ action: "drop_next" }).catch((e) => toast(String(e), "error"));
+    const run = playbackRunner.next();
+    await api.radioDeckControl({ action: "drop_next" }).catch((e) => {
+      if (run.isCurrent()) toast(String(e), "error");
+    });
     return;
   }
   if (store.queueIndex + 1 < store.queue.length) {
+    const run = playbackRunner.next();
     store.queueIndex++;
-    await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+    await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
+      if (run.isCurrent()) toast(String(e));
+    });
+    if (!run.isCurrent()) return;
+    syncQueueNext();
+  } else if (store.omakase) {
+    await surpriseMe();
   }
 }
 
 export async function prev(): Promise<void> {
+  const run = playbackRunner.next();
   if (store.positionMs > 3000 || store.queueIndex <= 0) {
     await api.seek(0);
     return;
   }
   store.queueIndex--;
-  await api.playTrack(store.queue[store.queueIndex]).catch((e) => toast(String(e)));
+  await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
+    if (run.isCurrent()) toast(String(e));
+  });
+  if (!run.isCurrent()) return;
+  syncQueueNext();
 }
 
 export async function togglePlay(): Promise<void> {
@@ -107,11 +165,12 @@ export async function togglePlay(): Promise<void> {
 }
 
 export async function surpriseMe(): Promise<void> {
+  const run = playbackRunner.next();
   const pick = await api.surpriseMe(store.nowPlayingId).catch((e) => {
-    toast(String(e));
+    if (run.isCurrent()) toast(String(e));
     return null;
   });
-  if (!pick) return;
+  if (!run.isCurrent() || !pick) return;
   store.omakase = { sessionId: pick.session_id, trackId: pick.track_id, revealed: true };
   store.queue = [pick.track_id];
   store.queueIndex = 0;
@@ -233,6 +292,17 @@ export function initStoreEvents(): void {
       t.play_count += 1;
       store.emit("tracks-meta");
     }
+    if (e.completed && store.status?.mode !== "32f DJ") {
+      const endedId = e.trackId;
+      window.setTimeout(() => {
+        if (store.nowPlayingId !== endedId || store.status?.playing) return;
+        if (store.queueIndex + 1 < store.queue.length) {
+          void next();
+        } else if (store.omakase?.trackId === endedId) {
+          void surpriseMe();
+        }
+      }, 150);
+    }
   });
   on("audio://spectrum", (bands) => {
     store.spectrum = bands;
@@ -243,6 +313,19 @@ export function initStoreEvents(): void {
     store.radio = rs;
     store.emit("radio");
   });
+  on("core://status", (s) => applyCoreStatus(s));
+  on("core://error", (err) => {
+    const retryInMs = Math.min(30_000, 2000 * 2 ** Math.min(daemonAttempt, 4));
+    store.daemon = { status: "disconnected", retryInMs, lastError: err };
+    store.emit("daemon");
+  });
+  void api
+    .coreStatus()
+    .then(applyCoreStatus)
+    .catch((e) => {
+      store.daemon = { status: "disconnected", retryInMs: 4000, lastError: String(e) };
+      store.emit("daemon");
+    });
 }
 
 // ---------------------------------------------------------------------------- toast

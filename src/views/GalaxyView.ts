@@ -2,6 +2,7 @@
 
 import { api, type Track } from "../api";
 import { drawCover } from "../covers";
+import { createLatestRunner, escapeStack } from "../dom";
 import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store, toast } from "../store";
 import { buildGalaxyDataset, type GalaxyDataset, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
@@ -50,6 +51,7 @@ export class GalaxyView {
   private pathTrackCount = 8;
   private pathTracks: Track[] = [];
   private pathOffline = false;
+  private geodesicRunner = createLatestRunner();
 
   constructor() {
     this.el.className = "galaxy-view";
@@ -116,7 +118,7 @@ export class GalaxyView {
         if (!id) return;
         const list = this.viewMode === "tracks" ? this.landmarksByMode.tracks : this.landmarksByMode.albums;
         const lm = list.find((x) => x.id === id);
-        if (lm) this.activateSpotlight(lm);
+        if (lm) this.activateSpotlight(lm, b);
       });
       this.labelPool.push(b);
       this.labelsLayer.append(b);
@@ -151,10 +153,16 @@ export class GalaxyView {
       else if (this.dataset) this.applyMode();
     }
     this.renderer?.setActive(on);
-    if (!on) this.stopPreviewNow();
-    else {
+    if (!on) {
+      this.stopPreviewNow();
+      this.closeStarCard();
+      escapeStack.remove("gx-spotlight");
+    } else {
       this.radioTrailSig = "";
       this.syncRadioTrail();
+      if (this.spotlight) {
+        escapeStack.push("gx-spotlight", () => this.clearSpotlight(true), this.renderer?.canvas ?? null);
+      }
     }
   }
 
@@ -262,8 +270,9 @@ export class GalaxyView {
     }
   }
 
-  private activateSpotlight(lm: Landmark) {
+  private activateSpotlight(lm: Landmark, trigger?: HTMLElement | null) {
     if (!this.dataset || !this.renderer) return;
+    const restoreEl = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     this.spotlight = lm;
     this.spotlightSet = new Set(lm.memberIndices);
     const nodes = this.viewMode === "tracks" ? this.dataset.tracks : this.dataset.albums;
@@ -290,9 +299,11 @@ export class GalaxyView {
       else if (members[0]) void startRadioFromTrack(members[0].track.id);
     });
     this.spotlightPill.querySelector("#gx-sp-clear")?.addEventListener("click", () => this.clearSpotlight(true));
+    escapeStack.push("gx-spotlight", () => this.clearSpotlight(true), restoreEl);
   }
 
   private clearSpotlight(refocus: boolean) {
+    escapeStack.remove("gx-spotlight");
     this.spotlight = null;
     this.spotlightSet = null;
     this.spotlightPill.hidden = true;
@@ -342,8 +353,6 @@ export class GalaxyView {
       if (e.key === "Alt" && !this.altHeld) {
         this.altHeld = true;
         if (this.active && this.hoveredNode) this.schedulePreview(this.hoveredNode);
-      } else if (e.key === "Escape" && this.active) {
-        this.closeStarCard();
       }
     });
     window.addEventListener("keyup", (e) => {
@@ -458,6 +467,7 @@ export class GalaxyView {
   }
 
   private renderStarCard(node: StarNode, px: number, py: number) {
+    const restoreEl = document.activeElement instanceof HTMLElement ? document.activeElement : this.renderer?.canvas ?? null;
     const t = node.track;
     const canBridgeNow = store.nowPlayingId != null && store.nowPlayingId !== t.id;
     const rect = this.stageEl.getBoundingClientRect();
@@ -505,27 +515,32 @@ export class GalaxyView {
       this.closeStarCard();
       void this.buildGeodesicPath();
     });
+    escapeStack.push("gx-star-card", () => this.closeStarCard(), restoreEl);
   }
 
   private closeStarCard() {
+    escapeStack.remove("gx-star-card");
     this.starCard.hidden = true;
   }
 
   private async buildGeodesicPath() {
     if (!this.bridgeEndpoints || !this.dataset) return;
+    const run = this.geodesicRunner.next();
     const [fromId, toId] = this.bridgeEndpoints;
     const hops = Math.max(1, this.pathTrackCount - 1);
-    this.pathOffline = false;
+    let offline = false;
     let ids: string[];
     try {
       ids = await api.geodesic(fromId, toId, hops, true);
     } catch {
-      this.pathOffline = true;
+      offline = true;
       const a = this.dataset.trackById.get(fromId);
       const b = this.dataset.trackById.get(toId);
       ids = a && b ? this.offlineBridge(a, b, hops) : [fromId, toId];
     }
+    if (!run.isCurrent() || !this.dataset) return;
 
+    this.pathOffline = offline;
     this.pathTracks = ids.map((id) => store.byId.get(id)).filter((t): t is Track => Boolean(t));
     const nodes = this.pathTracks
       .map((t) =>

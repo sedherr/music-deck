@@ -4,6 +4,7 @@
 import { api, type Track } from "./api";
 
 const bitmaps = new Map<string, Promise<ImageBitmap | null>>();
+const resolvedBitmaps = new Map<string, ImageBitmap>();
 
 export function atlasBitmapMip(atlasId: number, mip: 0 | 1 | 2 = 0): Promise<ImageBitmap | null> {
   const key = `${atlasId}:${mip}`;
@@ -12,6 +13,10 @@ export function atlasBitmapMip(atlasId: number, mip: 0 | 1 | 2 = 0): Promise<Ima
     p = api
       .loadCoverAtlas(atlasId, mip)
       .then((buf) => createImageBitmap(new Blob([buf], { type: "image/webp" })))
+      .then((bmp) => {
+        resolvedBitmaps.set(key, bmp);
+        return bmp;
+      })
       .catch(() => null);
     bitmaps.set(key, p);
   }
@@ -33,35 +38,8 @@ function placeholder(ctx: CanvasRenderingContext2D, w: number, h: number, t: Tra
   ctx.fillText(glyph, w / 2, h / 2 + 1);
 }
 
-/**
- * Draws `track`'s cover into `canvas` (DPR-aware). `hidden` renders a blind placeholder
- * for unrevealed Omakase picks. Stale async draws are dropped via a per-canvas token.
- */
-export async function drawCover(
-  canvas: HTMLCanvasElement,
-  track: Track | null,
-  hidden = false,
-  mip: 0 | 1 | 2 = 0,
-): Promise<void> {
-  const dpr = window.devicePixelRatio || 1;
-  const cssW = canvas.clientWidth || canvas.width;
-  const cssH = canvas.clientHeight || canvas.height;
-  const w = Math.max(1, Math.round(cssW * dpr));
-  const h = Math.max(1, Math.round(cssH * dpr));
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-  }
-  const token = `${track?.id ?? "none"}:${hidden ? 1 : 0}:${w}x${h}`;
-  canvas.dataset.token = token;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  placeholder(ctx, w, h, track, hidden);
-  if (hidden || !track || track.atlas_id == null || !track.atlas_uv) return;
-
-  const bmp = await atlasBitmapMip(track.atlas_id, mip);
-  if (!bmp || canvas.dataset.token !== token) return;
-  let [u0, v0, u1, v1] = track.atlas_uv;
+function blitCover(ctx: CanvasRenderingContext2D, bmp: ImageBitmap, uv: [number, number, number, number], w: number, h: number) {
+  let [u0, v0, u1, v1] = uv;
   // Accept pixel rects as well as normalized UVs.
   if (Math.max(u0, v0, u1, v1) > 1.0001) {
     u0 /= bmp.width;
@@ -75,4 +53,54 @@ export async function drawCover(
   const sh = Math.max(1, (v1 - v0) * bmp.height);
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, w, h);
+}
+
+/**
+ * Draws `track`'s cover into `canvas` (DPR-aware). `hidden` renders a blind placeholder
+ * for unrevealed Omakase picks. Cached atlases draw synchronously with zero placeholder
+ * flash, and identical redraws short-circuit via `drawnToken`.
+ */
+export async function drawCover(
+  canvas: HTMLCanvasElement,
+  track: Track | null,
+  hidden = false,
+  mip: 0 | 1 | 2 = 0,
+): Promise<void> {
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || canvas.width;
+  const cssH = canvas.clientHeight || canvas.height;
+  const w = Math.max(1, Math.round(cssW * dpr));
+  const h = Math.max(1, Math.round(cssH * dpr));
+  const token = `${track?.id ?? "none"}:${hidden ? 1 : 0}:${mip}:${w}x${h}`;
+  if (canvas.dataset.drawnToken === token && canvas.width === w && canvas.height === h) {
+    return;
+  }
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  canvas.dataset.token = token;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  if (!hidden && track && track.atlas_id != null && track.atlas_uv) {
+    const cached = resolvedBitmaps.get(`${track.atlas_id}:${mip}`);
+    if (cached) {
+      blitCover(ctx, cached, track.atlas_uv, w, h);
+      canvas.dataset.drawnToken = token;
+      return;
+    }
+  }
+
+  placeholder(ctx, w, h, track, hidden);
+  if (hidden || !track || track.atlas_id == null || !track.atlas_uv) {
+    canvas.dataset.drawnToken = token;
+    return;
+  }
+  canvas.dataset.drawnToken = "";
+
+  const bmp = await atlasBitmapMip(track.atlas_id, mip);
+  if (!bmp || canvas.dataset.token !== token) return;
+  blitCover(ctx, bmp, track.atlas_uv, w, h);
+  canvas.dataset.drawnToken = token;
 }

@@ -2,6 +2,7 @@
 
 import { api, type RadioCrates, type RadioDeckSnapshot, type RadioParams, type RadioStatePayload } from "../api";
 import { drawCover } from "../covers";
+import { bindPointerScrub, isEditableTarget } from "../dom";
 import { store, toast } from "../store";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -808,70 +809,86 @@ export class RadioView {
   }
 
   private bindPlatter(cv: HTMLCanvasElement) {
-    cv.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+    const pickDeck = (clientY: number): { deck: DeckId; rs: RadioStatePayload } | null => {
       const rs = store.radio;
-      if (!rs?.active) return;
+      if (!rs?.active) return null;
       const r = cv.getBoundingClientRect();
-      const deck: DeckId = e.clientY - r.top < r.height / 2 ? "A" : "B";
+      const deck: DeckId = clientY - r.top < r.height / 2 ? "A" : "B";
       const d = deck === "A" ? rs.deck_a : rs.deck_b;
-      if (!d.track_id) return;
-      e.preventDefault();
-      cv.setPointerCapture(e.pointerId);
-      cv.classList.add("scrubbing");
-      const elapsed = rs.playing ? Math.min(2000, performance.now() - this.lastStateAt) : 0;
-      const running = deck === rs.active_deck || (deck === "B" ? rs.crossfader > 0.001 : rs.crossfader < 0.999);
-      const ratio = (1 + d.pitch_pct / 100) * (d.half_time ? 0.5 : 1);
-      const startPos = this.localPos(deck, d.position_ms + (running ? elapsed * ratio : 0));
-      this.scrub = {
-        deck,
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startPos,
-        posMs: startPos,
-        durMs: d.duration_ms,
-        lastSentAt: 0,
-        sentMs: Math.round(startPos),
-        timer: 0,
-      };
-      this.requestDraw();
-    });
-    cv.addEventListener("pointermove", (e) => {
-      const st = this.scrub;
-      if (!st || e.pointerId !== st.pointerId) return;
-      const r = cv.getBoundingClientRect();
-      const msPerCssPx = (this.halfWindowMs * 2) / Math.max(1, r.width);
-      // Platter feel: dragging right pulls earlier audio under the playhead.
-      st.posMs = Math.max(0, Math.min(st.durMs || Infinity, st.startPos - (e.clientX - st.startX) * msPerCssPx));
-      this.requestDraw();
-      const since = performance.now() - st.lastSentAt;
-      if (since >= SEEK_THROTTLE_MS) {
-        clearTimeout(st.timer);
-        st.timer = 0;
-        this.sendSeek(st);
-      } else if (!st.timer) {
-        st.timer = window.setTimeout(() => {
+      return d.track_id ? { deck, rs } : null;
+    };
+
+    bindPointerScrub(cv, {
+      canStart: (e) => pickDeck(e.clientY) !== null,
+      onStart: (clientX, clientY, e) => {
+        const hit = pickDeck(clientY);
+        if (!hit) return;
+        const { deck, rs } = hit;
+        const d = deck === "A" ? rs.deck_a : rs.deck_b;
+        cv.classList.add("scrubbing");
+        const elapsed = rs.playing ? Math.min(2000, performance.now() - this.lastStateAt) : 0;
+        const running = deck === rs.active_deck || (deck === "B" ? rs.crossfader > 0.001 : rs.crossfader < 0.999);
+        const ratio = (1 + d.pitch_pct / 100) * (d.half_time ? 0.5 : 1);
+        const startPos = this.localPos(deck, d.position_ms + (running ? elapsed * ratio : 0));
+        this.scrub = {
+          deck,
+          pointerId: e.pointerId,
+          startX: clientX,
+          startPos,
+          posMs: startPos,
+          durMs: d.duration_ms,
+          lastSentAt: 0,
+          sentMs: Math.round(startPos),
+          timer: 0,
+        };
+        this.requestDraw();
+      },
+      onMove: (clientX) => {
+        const st = this.scrub;
+        if (!st) return;
+        const r = cv.getBoundingClientRect();
+        const msPerCssPx = (this.halfWindowMs * 2) / Math.max(1, r.width);
+        // Platter feel: dragging right pulls earlier audio under the playhead.
+        st.posMs = Math.max(0, Math.min(st.durMs || Infinity, st.startPos - (clientX - st.startX) * msPerCssPx));
+        this.requestDraw();
+        const since = performance.now() - st.lastSentAt;
+        if (since >= SEEK_THROTTLE_MS) {
+          clearTimeout(st.timer);
           st.timer = 0;
-          if (this.scrub === st) this.sendSeek(st);
-        }, SEEK_THROTTLE_MS - since);
-      }
-    });
-    const end = (e: PointerEvent, commit: boolean) => {
-      const st = this.scrub;
-      if (!st || e.pointerId !== st.pointerId) return;
-      clearTimeout(st.timer);
-      this.scrub = null;
-      cv.classList.remove("scrubbing");
-      if (cv.hasPointerCapture(e.pointerId)) cv.releasePointerCapture(e.pointerId);
-      if (commit) {
+          this.sendSeek(st);
+        } else if (!st.timer) {
+          st.timer = window.setTimeout(() => {
+            st.timer = 0;
+            if (this.scrub === st) this.sendSeek(st);
+          }, SEEK_THROTTLE_MS - since);
+        }
+      },
+      onCommit: () => {
+        const st = this.scrub;
+        if (!st) return;
+        clearTimeout(st.timer);
+        this.scrub = null;
+        cv.classList.remove("scrubbing");
         st.sentMs = -1; // always send the final position
         this.sendSeek(st);
         this.scrubHold[st.deck] = { posMs: st.posMs, until: performance.now() + 600 };
-      }
-      this.requestDraw();
-    };
-    cv.addEventListener("pointerup", (e) => end(e, true));
-    cv.addEventListener("pointercancel", (e) => end(e, true));
+        this.requestDraw();
+      },
+      onCancel: () => {
+        const st = this.scrub;
+        if (!st) return;
+        clearTimeout(st.timer);
+        this.scrub = null;
+        cv.classList.remove("scrubbing");
+        // Roll back any optimistic seek sent mid-drag.
+        if (st.sentMs !== Math.round(st.startPos)) {
+          st.posMs = st.startPos;
+          st.sentMs = -1;
+          this.sendSeek(st);
+        }
+        this.requestDraw();
+      },
+    });
     cv.addEventListener(
       "wheel",
       (e) => {
@@ -944,8 +961,7 @@ export class RadioView {
   private onKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
     if (this.el.closest("[hidden]") || !store.radio?.active) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.matches("input:not([type=range]), textarea, select, [contenteditable]")) return;
+    if (isEditableTarget(e.target)) return;
     const k = e.key.toLowerCase();
     if (k === "c") {
       e.preventDefault();

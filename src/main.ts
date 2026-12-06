@@ -3,6 +3,7 @@
 
 import { api, IS_TAURI, on, type Diagnostics, type SearchHit, type Track } from "./api";
 import { drawCover } from "./covers";
+import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
 import { icons } from "./icons";
 import {
   codecLabel,
@@ -15,6 +16,7 @@ import {
   playFrom,
   prev,
   rate,
+  reconnectDaemon,
   revealOmakase,
   store,
   surpriseMe,
@@ -24,6 +26,7 @@ import {
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
 import { RadioView } from "./views/RadioView";
+import { SampleJarView } from "./views/SampleJarView";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -38,6 +41,7 @@ app.innerHTML = `
     <button type="button" role="tab" class="tab" id="tab-library" aria-selected="true" aria-controls="view-library">Library</button>
     <button type="button" role="tab" class="tab" id="tab-galaxy" aria-selected="false" aria-controls="view-galaxy" tabindex="-1">3D Galaxy</button>
     <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">DJ Mode</button>
+    <button type="button" role="tab" class="tab" id="tab-jar" aria-selected="false" aria-controls="view-jar" tabindex="-1">Sample Jar</button>
   </nav>
   <div class="search" role="search">
     <span class="search-icon">${icons.search}</span>
@@ -49,6 +53,9 @@ app.innerHTML = `
   </div>
   <div class="topbar-right">
     <span class="track-count" id="track-count">— tracks</span>
+    <button type="button" class="daemon-pill" id="daemon-pill" data-state="connecting" title="music-core daemon status">
+      <span class="daemon-dot" aria-hidden="true"></span><span id="daemon-label">Core…</span>
+    </button>
     <button type="button" class="diag-btn" id="diag-btn">Diagnostics (0)</button>
     <div class="mini-spectrum" id="mini-spectrum" aria-hidden="true">${"<span></span>".repeat(12)}</div>
   </div>
@@ -58,10 +65,12 @@ app.innerHTML = `
   <div class="view" id="view-library" role="tabpanel" aria-labelledby="tab-library"></div>
   <div class="view" id="view-galaxy" role="tabpanel" aria-labelledby="tab-galaxy" hidden></div>
   <div class="view" id="view-radio" role="tabpanel" aria-labelledby="tab-radio" hidden></div>
+  <div class="view" id="view-jar" role="tabpanel" aria-labelledby="tab-jar" hidden></div>
 </main>
 
 <footer class="player" aria-label="Player">
   <div class="scrubber" id="scrubber" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00">
+    <canvas class="scrub-wave" id="scrub-wave" aria-hidden="true"></canvas>
     <div class="scrub-track"><div class="scrub-hover"></div><div class="scrub-fill"></div><div class="scrub-knob"></div></div>
     <div class="scrub-tip" hidden>0:00</div>
   </div>
@@ -91,7 +100,7 @@ app.innerHTML = `
 
   <div class="pb-right">
     <div class="fmt-badge" id="fmt-badge" title="">
-      <span id="fmt-codec">—</span><span class="sep">|</span><span id="fmt-rate">—</span><span class="sep">|</span><span id="fmt-mode">Shared</span>
+      <span id="fmt-codec">—</span><span class="sep">|</span><span id="fmt-rate">—</span><span class="fmt-cue" id="fmt-cue" hidden>CUE</span><span class="sep">|</span><span id="fmt-mode">Shared</span>
     </div>
     <label class="pitch" title="Varispeed (double-click to reset)">
       <span class="pitch-label">Pitch</span>
@@ -127,10 +136,12 @@ const galaxy = new GalaxyView();
 galaxy.mount($("#view-galaxy"));
 const radio = new RadioView();
 radio.mount($("#view-radio"));
+const sampleJar = new SampleJarView();
+sampleJar.mount($("#view-jar"));
 store.sub("radio-seed", () => selectTab(tabs[2]));
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>(".tab")];
-function selectTab(tab: HTMLButtonElement) {
+function selectTab(tab: HTMLButtonElement, persist = true) {
   for (const t of tabs) {
     const on = t === tab;
     t.setAttribute("aria-selected", String(on));
@@ -138,6 +149,11 @@ function selectTab(tab: HTMLButtonElement) {
     $(`#${t.getAttribute("aria-controls")}`).hidden = !on;
   }
   galaxy.setActive(tab === tabs[1]);
+  if (tab === tabs[3]) sampleJar.onShow();
+  if (persist) {
+    const idx = tabs.indexOf(tab);
+    if (idx >= 0) uiPrefs.save({ activeTab: idx });
+  }
 }
 tabs.forEach((t, i) => {
   t.addEventListener("click", () => selectTab(t));
@@ -158,8 +174,9 @@ let semanticTimer = 0;
 let semanticSeq = 0;
 let localHits: Track[] = [];
 let semanticHits: { t: Track; score: number | null }[] = [];
-let semanticState: "idle" | "loading" | "error" = "idle";
+let semanticState: "idle" | "loading" | "retrying" | "error" = "idle";
 let activeIdx = -1;
+let searchReturnFocus: HTMLElement | null = null;
 
 const norm = (s: string) =>
   s
@@ -212,6 +229,7 @@ function renderResults() {
   if (!q) {
     searchResults.hidden = true;
     searchInput.setAttribute("aria-expanded", "false");
+    escapeStack.remove("search-results");
     return;
   }
   let i = 0;
@@ -228,17 +246,31 @@ function renderResults() {
   let html = `<div class="sr-section">Library matches <span class="sr-count">${localHits.length}</span></div>`;
   html += localHits.length ? localHits.map((t) => row(t, fmtTime(t.duration_ms))).join("") : `<div class="sr-empty">No exact matches</div>`;
   html += `<div class="sr-section">Sounds like · CLAP semantic ${
-    semanticState === "loading" ? '<span class="sr-count">searching…</span>' : `<span class="sr-count">${semanticHits.length}</span>`
+    semanticState === "loading"
+      ? '<span class="sr-count">searching…</span>'
+      : semanticState === "retrying"
+        ? '<span class="sr-count">reconnecting…</span>'
+        : `<span class="sr-count">${semanticHits.length}</span>`
   }</div>`;
   if (semanticState === "error") html += `<div class="sr-empty">music-core semantic search unavailable</div>`;
   else if (semanticHits.length) html += semanticHits.map((s) => row(s.t, s.score != null ? s.score.toFixed(3) : "")).join("");
-  else if (semanticState !== "loading") html += `<div class="sr-empty">Type 3+ characters for semantic matches</div>`;
+  else if (semanticState !== "loading" && semanticState !== "retrying") html += `<div class="sr-empty">Type 3+ characters for semantic matches</div>`;
   html += `<div class="sr-foot"><kbd>Enter</kbd> play · <kbd>Shift</kbd>+<kbd>Enter</kbd> reveal in library · <kbd>Esc</kbd> close</div>`;
   searchResults.innerHTML = html;
   searchResults.hidden = false;
   searchInput.setAttribute("aria-expanded", "true");
+  escapeStack.push("search-results", () => closeSearch(), searchReturnFocus ?? searchInput);
   if (activeIdx >= 0) searchInput.setAttribute("aria-activedescendant", `sr-${activeIdx}`);
   else searchInput.removeAttribute("aria-activedescendant");
+}
+
+function applySemanticHits(hits: SearchHit[]) {
+  const seen = new Set(localHits.map((t) => t.id));
+  semanticHits = hits
+    .map((h) => ({ t: store.byId.get(h.track_id)!, score: h.score }))
+    .filter((h) => h.t && !seen.has(h.t.id))
+    .slice(0, 25);
+  semanticState = "idle";
 }
 
 function runSearch() {
@@ -255,15 +287,26 @@ function runSearch() {
       try {
         const hits: SearchHit[] = await api.semanticSearch(q, 40);
         if (seq !== semanticSeq) return;
-        const seen = new Set(localHits.map((t) => t.id));
-        semanticHits = hits
-          .map((h) => ({ t: store.byId.get(h.track_id)!, score: h.score }))
-          .filter((h) => h.t && !seen.has(h.t.id))
-          .slice(0, 25);
-        semanticState = "idle";
+        applySemanticHits(hits);
       } catch {
         if (seq !== semanticSeq) return;
-        semanticState = "error";
+        // Auto-retry once via daemon reconnect when music-core is cold-starting or disconnected.
+        semanticState = "retrying";
+        renderResults();
+        const recovered = await reconnectDaemon();
+        if (seq !== semanticSeq) return;
+        if (recovered) {
+          try {
+            const hits: SearchHit[] = await api.semanticSearch(q, 40);
+            if (seq !== semanticSeq) return;
+            applySemanticHits(hits);
+          } catch {
+            if (seq !== semanticSeq) return;
+            semanticState = "error";
+          }
+        } else {
+          semanticState = "error";
+        }
       }
       if (activeIdx < 0 && resultItems().length) activeIdx = 0;
       renderResults();
@@ -290,14 +333,26 @@ function activate(i: number, reveal: boolean) {
   } else void playFrom(items.map((x) => x.id), i);
 }
 
+function focusSearch(trigger?: HTMLElement | null) {
+  const prevFocus = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  if (prevFocus && prevFocus !== searchInput) searchReturnFocus = prevFocus;
+  searchInput.focus();
+  searchInput.select();
+  if (searchInput.value.trim()) renderResults();
+}
+
 function closeSearch() {
+  escapeStack.remove("search-results");
   searchResults.hidden = true;
   searchInput.setAttribute("aria-expanded", "false");
   searchInput.blur();
 }
 
 searchInput.addEventListener("input", runSearch);
-searchInput.addEventListener("focus", () => {
+searchInput.addEventListener("focus", (e) => {
+  if (e.relatedTarget instanceof HTMLElement && e.relatedTarget !== searchInput) {
+    searchReturnFocus = e.relatedTarget;
+  }
   if (searchInput.value.trim()) renderResults();
 });
 searchInput.addEventListener("keydown", (e) => {
@@ -306,8 +361,12 @@ searchInput.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowUp" && n) activeIdx = (activeIdx - 1 + n) % n;
   else if (e.key === "Enter") return activate(activeIdx, e.shiftKey);
   else if (e.key === "Escape") {
+    // Only reached when search-results is already hidden (otherwise escapeStack handles it).
     if (searchInput.value) searchInput.value = "";
-    return closeSearch();
+    const restore = searchReturnFocus;
+    closeSearch();
+    if (restore && restore.isConnected) restore.focus({ preventScroll: true });
+    return;
   } else return;
   e.preventDefault();
   renderResults();
@@ -320,10 +379,40 @@ searchResults.addEventListener("click", (e) => {
 });
 document.addEventListener("pointerdown", (e) => {
   if (!searchResults.hidden && !(e.target as HTMLElement).closest(".search")) {
+    escapeStack.remove("search-results");
     searchResults.hidden = true;
     searchInput.setAttribute("aria-expanded", "false");
   }
 });
+
+// ---------------------------------------------------------------------------- daemon status pill
+
+const daemonPill = $<HTMLButtonElement>("#daemon-pill");
+const daemonLabel = $("#daemon-label");
+
+function renderDaemonPill() {
+  const d = store.daemon;
+  daemonPill.dataset.state = d.status;
+  if (d.status === "online") {
+    daemonPill.disabled = false;
+    daemonLabel.textContent = d.wsConnected ? "Core" : "Core (HTTP)";
+    daemonPill.title = `music-core online${d.lastSyncAt ? ` · synced ${d.lastSyncAt.slice(11, 19)}` : ""} — click to sync`;
+    if (semanticState === "error" && !searchResults.hidden && searchInput.value.trim().length >= 3) {
+      runSearch();
+    }
+  } else if (d.status === "connecting") {
+    daemonPill.disabled = true;
+    daemonLabel.textContent = d.attempt > 1 ? `Core… (${d.attempt})` : "Core…";
+    daemonPill.title = "Connecting to music-core…";
+  } else {
+    daemonPill.disabled = false;
+    daemonLabel.textContent = "Core offline";
+    daemonPill.title = `${d.lastError ?? "music-core unreachable"} — click to reconnect`;
+  }
+}
+
+daemonPill.addEventListener("click", () => void reconnectDaemon());
+store.sub("daemon", renderDaemonPill);
 
 // ---------------------------------------------------------------------------- diagnostics
 
@@ -350,12 +439,16 @@ const kv = (obj: Record<string, unknown>) =>
     .join("")}</dl>`;
 
 function renderDiagnostics(d: Diagnostics) {
-  const cols = d.anomalies.length ? Object.keys(d.anomalies[0]) : [];
-  const anomalies = d.anomalies.length
-    ? `<div class="diag-table-wrap"><table class="diag-table"><thead><tr>${cols.map((c) => `<th scope="col">${esc(c)}</th>`).join("")}</tr></thead><tbody>${d.anomalies
-        .map((a) => `<tr>${cols.map((c) => `<td>${esc(a[c])}</td>`).join("")}</tr>`)
-        .join("")}</tbody></table></div>`
-    : `<p class="muted">No quarantine anomalies.</p>`;
+  const renderTable = (rows: Record<string, unknown>[], emptyMsg: string) => {
+    const cols = rows.length ? Object.keys(rows[0]) : [];
+    return rows.length
+      ? `<div class="diag-table-wrap"><table class="diag-table"><thead><tr>${cols.map((c) => `<th scope="col">${esc(c)}</th>`).join("")}</tr></thead><tbody>${rows
+          .map((a) => `<tr>${cols.map((c) => `<td>${esc(a[c])}</td>`).join("")}</tr>`)
+          .join("")}</tbody></table></div>`
+      : `<p class="muted">${emptyMsg}</p>`;
+  };
+  const anomalies = renderTable(d.anomalies, "No quarantine anomalies.");
+  const tasteGaps = renderTable(d.taste_gaps ?? [], "All matched 5.0★ favorites are lossless.");
   const log = d.log.length
     ? `<ul class="diag-log">${d.log
         .slice()
@@ -381,6 +474,7 @@ function renderDiagnostics(d: Diagnostics) {
     })}</section>
     <section><h3>Catalog</h3>${kv(d.catalog)}</section>
     <section><h3>Telemetry</h3>${kv(d.telemetry)}</section>
+    <section><h3>5.0★ Taste Gaps / Lossy Upgrades <span class="muted">(${(d.taste_gaps ?? []).length})</span></h3>${tasteGaps}</section>
     <section><h3>Quarantine anomalies <span class="muted">(${d.anomalies.length})</span></h3>${anomalies}</section>
     <section><h3>Runtime log <span class="muted">(${d.log.length})</span></h3>${log}</section>
     ${IS_TAURI ? "" : `<p class="muted">Browser preview — data is synthetic and transport is simulated.</p>`}`;
@@ -417,6 +511,7 @@ requestAnimationFrame(spectrumFrame);
 
 const btnPlay = $<HTMLButtonElement>("#btn-play");
 const scrubber = $("#scrubber");
+const scrubWave = $<HTMLCanvasElement>("#scrub-wave");
 const scrubFill = $(".scrub-fill", scrubber);
 const scrubKnob = $(".scrub-knob", scrubber);
 const scrubHover = $(".scrub-hover", scrubber);
@@ -430,7 +525,114 @@ const npCover = $<HTMLCanvasElement>("#pb-cover");
 
 let dragging = false;
 let dragMs = 0;
+let hoverFrac = -1;
 let currentVolume = 0.8;
+
+// GPU-composited waveform scrubber backed by `tracks.waveform_peaks` (512 interleaved (min_i8, max_i8) pairs).
+const waveCache = new Map<string, Int8Array | null>();
+let activeWaveTrackId: string | null = null;
+let activeWavePeaks: Int8Array | null = null;
+let waveSeq = 0;
+let waveRaf = 0;
+
+function drawWaveform() {
+  waveRaf = 0;
+  const peaks = activeWavePeaks;
+  const hasWave = !!peaks && peaks.length >= 4;
+  scrubber.classList.toggle("has-wave", hasWave);
+  if (!hasWave || !peaks) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = scrubWave.clientWidth;
+  const cssH = scrubWave.clientHeight;
+  if (cssW <= 0 || cssH <= 0) return;
+  const w = Math.max(1, Math.round(cssW * dpr));
+  const h = Math.max(1, Math.round(cssH * dpr));
+  if (scrubWave.width !== w || scrubWave.height !== h) {
+    scrubWave.width = w;
+    scrubWave.height = h;
+  }
+  const ctx = scrubWave.getContext("2d");
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, w, h);
+  const dur = store.durationMs ?? 0;
+  const pos = dragging ? dragMs : store.positionMs;
+  const playF = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
+  const playX = playF * w;
+  const hoverX = hoverFrac >= 0 ? hoverFrac * w : -1;
+
+  const nBins = peaks.length >> 1;
+  const midY = h * 0.5;
+  const halfH = Math.max(1, (h - 2 * dpr) * 0.5);
+  const barW = w / nBins;
+  const drawW = Math.max(dpr, barW - (barW >= 2.5 * dpr ? 0.6 * dpr : 0));
+
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, "#ff0033");
+  grad.addColorStop(1, "#ff2a6d");
+
+  // Subtle center baseline so quiet passages remain scannable.
+  ctx.fillStyle = "rgba(255, 255, 255, 0.10)";
+  ctx.fillRect(0, Math.round(midY - 0.5 * dpr), w, Math.max(1, Math.round(dpr)));
+
+  for (let i = 0; i < nBins; i++) {
+    const mn = peaks[i * 2] / 127;
+    const mx = peaks[i * 2 + 1] / 127;
+    const top = midY - Math.max(0.04, mx) * halfH;
+    const bot = midY - Math.min(-0.04, mn) * halfH;
+    const barH = Math.max(dpr, bot - top);
+    const x = i * barW;
+    const cx = x + barW * 0.5;
+    if (cx <= playX) {
+      ctx.fillStyle = grad;
+    } else if (hoverX >= 0 && cx <= hoverX) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.34)";
+    } else {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+    }
+    ctx.fillRect(x, top, drawW, barH);
+  }
+}
+
+function scheduleWaveformDraw() {
+  if (!waveRaf) waveRaf = requestAnimationFrame(drawWaveform);
+}
+
+async function loadActiveWaveform(trackId: string | null) {
+  if (trackId === activeWaveTrackId) return;
+  activeWaveTrackId = trackId;
+  const seq = ++waveSeq;
+  if (!trackId) {
+    activeWavePeaks = null;
+    scheduleWaveformDraw();
+    return;
+  }
+  if (waveCache.has(trackId)) {
+    activeWavePeaks = waveCache.get(trackId) ?? null;
+    scheduleWaveformDraw();
+    return;
+  }
+  activeWavePeaks = null;
+  scheduleWaveformDraw();
+  try {
+    const buf = await api.loadWaveformPeaks(trackId);
+    if (seq !== waveSeq) return;
+    const arr = buf.byteLength >= 4 ? new Int8Array(buf) : null;
+    if (waveCache.size >= 64) {
+      const oldest = waveCache.keys().next().value;
+      if (oldest !== undefined) waveCache.delete(oldest);
+    }
+    waveCache.set(trackId, arr);
+    activeWavePeaks = arr;
+  } catch {
+    if (seq !== waveSeq) return;
+    activeWavePeaks = null;
+  }
+  scheduleWaveformDraw();
+}
+
+new ResizeObserver(() => scheduleWaveformDraw()).observe(scrubWave);
 
 $("#btn-prev").addEventListener("click", () => void prev());
 $("#btn-next").addEventListener("click", () => void next());
@@ -464,6 +666,7 @@ function renderPosition() {
   scrubber.setAttribute("aria-valuemax", String(Math.round(dur / 1000)));
   scrubber.setAttribute("aria-valuenow", String(Math.round(pos / 1000)));
   scrubber.setAttribute("aria-valuetext", `${fmtTime(pos)} of ${fmtTime(dur)}`);
+  scheduleWaveformDraw();
 }
 
 function renderNowPlaying() {
@@ -509,13 +712,23 @@ function renderFormat() {
   const s = store.status;
   const t = store.nowPlaying;
   $("#fmt-codec").textContent = s?.codec ? codecLabel(s.codec) : t ? codecLabel(t.codec, t.path) : "—";
-  $("#fmt-rate").textContent = fmtRate(s?.sample_rate ?? t?.sample_rate);
+  const bits = s?.bit_depth ?? t?.bit_depth;
+  const hz = s?.sample_rate ?? t?.sample_rate;
+  const rateKhz = hz ? (Number.isInteger(hz / 1000) ? String(hz / 1000) : (hz / 1000).toFixed(1)) : null;
+  $("#fmt-rate").textContent = bits && rateKhz ? `${bits}/${rateKhz}` : rateKhz ? `${rateKhz} kHz` : "—";
+  const isCue = t != null && (t.cue_start_sample != null || t.cue_end_sample != null);
+  $("#fmt-cue").hidden = !isCue;
   const mode = s?.mode ?? "Shared";
   const modeEl = $("#fmt-mode");
   modeEl.textContent = mode;
   modeEl.dataset.mode = mode;
   $("#fmt-badge").title = s
-    ? [`Device: ${s.device ?? "—"}`, `Source: ${s.bit_depth ?? "?"}-bit / ${fmtRate(s.sample_rate)}`, `Container: ${s.container ?? "—"}`, s.note ?? ""]
+    ? [
+        `Device: ${s.device ?? "—"}`,
+        `Source: ${bits ?? "?"}-bit / ${fmtRate(hz)}${isCue ? " (CUE slice)" : ""}`,
+        `Container: ${s.container ?? "—"}`,
+        s.note ?? "",
+      ]
         .filter(Boolean)
         .join("\n")
     : "";
@@ -529,6 +742,7 @@ function renderFormat() {
   }
   if (s && document.activeElement !== volume) setVolumeUi(s.volume);
   volume.classList.toggle("bypassed", locked);
+  volume.setAttribute("aria-disabled", String(locked));
   volume.title = locked ? "Bit-perfect: volume is bypassed (set it on the DAC/amp)" : "Volume";
 }
 
@@ -541,6 +755,7 @@ store.sub("nowplaying", () => {
   renderNowPlaying();
   renderFormat();
   renderPosition();
+  void loadActiveWaveform(store.nowPlayingId);
 });
 store.sub("tracks-meta", renderNowPlaying);
 // DJ Mode: radio://state arrives ~10 Hz; only repaint the now-playing block when the
@@ -555,51 +770,55 @@ store.sub("radio", () => {
   renderNowPlaying();
 });
 
-// Scrubber: hover timestamp, click / drag to seek, arrow keys ±5 s.
+// Scrubber: hover timestamp, complete pointer-capture drag to seek, arrow keys ±5 s.
 const msAt = (clientX: number) => {
   const r = scrubber.getBoundingClientRect();
-  const f = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+  const f = Math.min(1, Math.max(0, (clientX - r.left) / Math.max(1, r.width)));
   return { f, ms: f * (store.durationMs ?? 0) };
 };
 scrubber.addEventListener("pointermove", (e) => {
   const { f, ms } = msAt(e.clientX);
+  hoverFrac = f;
   scrubHover.style.transform = `scaleX(${f})`;
   scrubTip.hidden = !(store.durationMs && store.durationMs > 0);
   scrubTip.textContent = fmtTime(ms);
   const w = scrubber.clientWidth;
   scrubTip.style.left = `${Math.min(w - 28, Math.max(28, f * w))}px`;
-  if (dragging) {
-    dragMs = ms;
-    renderPosition();
-  }
+  if (!dragging) scheduleWaveformDraw();
 });
 scrubber.addEventListener("pointerleave", () => {
+  hoverFrac = -1;
   if (!dragging) {
     scrubTip.hidden = true;
     scrubHover.style.transform = "scaleX(0)";
   }
+  scheduleWaveformDraw();
 });
-scrubber.addEventListener("pointerdown", (e) => {
-  if (!store.durationMs) return;
-  dragging = true;
-  scrubber.setPointerCapture(e.pointerId);
-  scrubber.classList.add("dragging");
-  dragMs = msAt(e.clientX).ms;
-  renderPosition();
-});
-const endDrag = (e: PointerEvent) => {
-  if (!dragging) return;
-  dragging = false;
-  scrubber.classList.remove("dragging");
-  dragMs = msAt(e.clientX).ms;
-  store.positionMs = dragMs;
-  void api.seek(dragMs);
-  renderPosition();
-};
-scrubber.addEventListener("pointerup", endDrag);
-scrubber.addEventListener("pointercancel", () => {
-  dragging = false;
-  scrubber.classList.remove("dragging");
+bindPointerScrub(scrubber, {
+  canStart: () => Boolean(store.durationMs && store.durationMs > 0),
+  onStart: (clientX) => {
+    dragging = true;
+    scrubber.classList.add("dragging");
+    dragMs = msAt(clientX).ms;
+    renderPosition();
+  },
+  onMove: (clientX) => {
+    dragMs = msAt(clientX).ms;
+    renderPosition();
+  },
+  onCommit: (clientX) => {
+    dragging = false;
+    scrubber.classList.remove("dragging");
+    dragMs = msAt(clientX).ms;
+    store.positionMs = dragMs;
+    void api.seek(dragMs);
+    renderPosition();
+  },
+  onCancel: () => {
+    dragging = false;
+    scrubber.classList.remove("dragging");
+    renderPosition();
+  },
 });
 scrubber.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -628,7 +847,7 @@ dacSwitch.addEventListener("click", () => {
   void api.setDacLock(locked).catch((e) => toast(String(e), "error"));
 });
 
-// Volume wedge.
+// Volume wedge (pointer capture + rollback on cancel/lostpointercapture; bypassed when DAC locked).
 function setVolumeUi(v: number) {
   currentVolume = Math.min(1, Math.max(0, v));
   const x = 1 + currentVolume * 62;
@@ -641,23 +860,31 @@ function commitVolume(v: number) {
   setVolumeUi(v);
   void api.setVolume(currentVolume);
 }
-let volDrag = false;
+let volStart = 0.8;
 const volAt = (x: number) => {
   const r = volume.getBoundingClientRect();
-  return (x - r.left) / r.width;
+  return (x - r.left) / Math.max(1, r.width);
 };
-volume.addEventListener("pointerdown", (e) => {
-  volDrag = true;
-  volume.setPointerCapture(e.pointerId);
-  commitVolume(volAt(e.clientX));
+bindPointerScrub(volume, {
+  onStart: (clientX) => {
+    volStart = currentVolume;
+    commitVolume(volAt(clientX));
+  },
+  onMove: (clientX) => commitVolume(volAt(clientX)),
+  onCommit: (clientX) => commitVolume(volAt(clientX)),
+  onCancel: () => commitVolume(volStart),
 });
-volume.addEventListener("pointermove", (e) => volDrag && commitVolume(volAt(e.clientX)));
-volume.addEventListener("pointerup", () => (volDrag = false));
-volume.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  commitVolume(currentVolume + (e.deltaY < 0 ? 0.05 : -0.05));
-}, { passive: false });
+volume.addEventListener(
+  "wheel",
+  (e) => {
+    if (volume.getAttribute("aria-disabled") === "true") return;
+    e.preventDefault();
+    commitVolume(currentVolume + (e.deltaY < 0 ? 0.05 : -0.05));
+  },
+  { passive: false },
+);
 volume.addEventListener("keydown", (e) => {
+  if (volume.getAttribute("aria-disabled") === "true") return;
   const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? 0.05 : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -0.05 : 0;
   if (!d) return;
   e.preventDefault();
@@ -666,40 +893,56 @@ volume.addEventListener("keydown", (e) => {
 
 // ---------------------------------------------------------------------------- keyboard
 
+// Capture-phase listeners so WebView2's default F10 menu activation cannot steal focus
+// and held transport function keys cannot repeat-spam.
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      if (e.key === "F9" || e.key === "F10" || e.key === "F11") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (e.key === "F9") dispatchMediaKey("previous");
+        else if (e.key === "F10") dispatchMediaKey("toggle");
+        else dispatchMediaKey("next");
+        return;
+      }
+    }
+  },
+  { capture: true },
+);
+window.addEventListener(
+  "keyup",
+  (e) => {
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === "F10") {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  },
+  { capture: true },
+);
+
 document.addEventListener("keydown", (e) => {
-  if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
-    if (e.key === "F9") {
-      e.preventDefault();
-      dispatchMediaKey("previous");
-      return;
-    }
-    if (e.key === "F10") {
-      e.preventDefault();
-      dispatchMediaKey("toggle");
-      return;
-    }
-    if (e.key === "F11") {
-      e.preventDefault();
-      dispatchMediaKey("next");
-      return;
-    }
-  }
-  const target = e.target as HTMLElement;
-  const typing = target.matches("input:not([type=range]), textarea, [contenteditable]");
+  const target = e.target as HTMLElement | null;
+  const typing = isEditableTarget(target);
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    searchInput.focus();
-    searchInput.select();
-    if (searchInput.value.trim()) renderResults();
+    focusSearch(target);
     return;
   }
-  if (e.ctrlKey && (e.key === "1" || e.key === "2" || e.key === "3")) {
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")) {
     e.preventDefault();
     selectTab(tabs[Number(e.key) - 1]);
     return;
   }
   if (typing) return;
-  if (e.key === " " && !target.matches("button, [role=switch], [role=slider]")) {
+  if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    focusSearch(target);
+    return;
+  }
+  if (e.key === " " && !target?.matches("button, [role=switch], [role=slider]")) {
     e.preventDefault();
     void togglePlay();
   } else if (e.ctrlKey && e.key === "ArrowRight") {
@@ -740,6 +983,11 @@ async function boot() {
     if (/catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) scheduleLibraryReload(kind);
   });
 
+  const savedTab = uiPrefs.load().activeTab;
+  if (Number.isInteger(savedTab) && savedTab >= 0 && savedTab < tabs.length && savedTab !== 0) {
+    selectTab(tabs[savedTab], false);
+  }
+  renderDaemonPill();
   renderTransport();
   renderNowPlaying();
   renderFormat();
