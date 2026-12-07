@@ -1222,39 +1222,50 @@ pub async fn run_rabbit_hole(app: Option<&AppHandle>, input: RabbitHoleInput) ->
 
     // 4. Bandcamp underground discover_web for extracted tags (fast + direct mp3-128 streams)
     emit("tangents", 5, format!("Digging Bandcamp neighbors for {}…", input.artist), collected.len());
+    let per_tag_target = if seed_tags.len() <= 1 { 18 } else { 10 };
     for tag in seed_tags.iter().take(3) {
-        let slice = if chaos >= 0.4 { "new" } else { "rec" };
-        if let Ok(bc_resp) = client
-            .post("https://bandcamp.com/api/discover/1/discover_web")
-            .json(&serde_json::json!({
-                "category_id": 0,
-                "tag_norm_names": [tag],
-                "geoname_id": 0,
-                "slice": slice,
-                "time_facet_id": null,
-                "cursor": "*",
-                "size": 24,
-                "include_result_types": ["a"]
-            }))
-            .send()
-            .await
-        {
-            if bc_resp.status().is_success() {
-                if let Ok(bc_v) = bc_resp.json::<Value>().await {
-                    let parsed = parse_bandcamp_discover_web(&bc_v, tag, 9.0, &fetched_at);
-                    let fresh: Vec<_> = parsed
-                        .into_iter()
-                        .filter(|it| {
-                            norm_entity(&it.artist) != seed_artist_norm
-                                && !input.owned_artists.contains(&norm_entity(&it.artist))
-                                && !input.prev_item_ids.contains(&it.item_id)
-                        })
-                        .collect();
-                    for mut it in sample_weighted(&fresh, 6, 1.0, false, &mut rng) {
-                        it.seed_reason = format!("Rabbit hole · #{tag}");
-                        let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.0;
-                        it.score = ((8.8 + jitter) * 100.0).round() / 100.0;
-                        push(&mut collected, it);
+        let slices: &[&str] = if chaos >= 0.4 { &["new", "rec"] } else { &["rec", "new"] };
+        for (si, slice) in slices.iter().enumerate() {
+            if si > 0 && collected.len() >= 18 {
+                break;
+            }
+            if let Ok(bc_resp) = client
+                .post("https://bandcamp.com/api/discover/1/discover_web")
+                .json(&serde_json::json!({
+                    "category_id": 0,
+                    "tag_norm_names": [tag],
+                    "geoname_id": 0,
+                    "slice": slice,
+                    "time_facet_id": null,
+                    "cursor": "*",
+                    "size": 40,
+                    "include_result_types": ["a"]
+                }))
+                .send()
+                .await
+            {
+                if bc_resp.status().is_success() {
+                    if let Ok(bc_v) = bc_resp.json::<Value>().await {
+                        let parsed = parse_bandcamp_discover_web(&bc_v, tag, 9.0, &fetched_at);
+                        let fresh: Vec<_> = parsed
+                            .into_iter()
+                            .filter(|it| {
+                                norm_entity(&it.artist) != seed_artist_norm
+                                    && !input.owned_artists.contains(&norm_entity(&it.artist))
+                                    && !input.prev_item_ids.contains(&it.item_id)
+                            })
+                            .collect();
+                        let need = if si == 0 {
+                            per_tag_target
+                        } else {
+                            20usize.saturating_sub(collected.len())
+                        };
+                        for mut it in sample_weighted(&fresh, need, 1.0, false, &mut rng) {
+                            it.seed_reason = format!("Rabbit hole · #{tag}");
+                            let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.0;
+                            it.score = ((8.8 + jitter) * 100.0).round() / 100.0;
+                            push(&mut collected, it);
+                        }
                     }
                 }
             }
