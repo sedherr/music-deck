@@ -14,11 +14,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 symphonia = { version = "0.5", features = ["all"] }
-wasapi = "0.17"
 rtrb = "0.3"
 rustfft = "6"
 biquad = "0.4"
@@ -30,9 +31,20 @@ blake3 = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 parquet = { version = "53", default-features = false, features = ["snap"] }
+dirs = "5"
+walkdir = "2"
+lofty = "0.21"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.17"
 # `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
 # console when the release binary is built with the GUI subsystem.
 windows = { version = "0.58", features = ["Media", "Media_Playback", "Foundation", "Win32_Foundation", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+cpal = "0.15"
+souvlaki = "0.7"
 
 [profile.release]
 opt-level = 3

@@ -10,38 +10,83 @@
 use std::fs::File;
 use std::path::PathBuf;
 
+use crate::config::{self, CatalogMode};
+
 pub const DEFAULT_INDEX_ROOT: &str = r"D:\Music_Index";
 pub const DEFAULT_RAW_ROOT: &str = r"D:\Music";
 pub const DEFAULT_CANONICAL_ROOT: &str = r"D:\Music_Canonical";
 pub const DEFAULT_PACKS_ROOT: &str = r"D:\Ableton_Roulette_Packs";
 pub const DEFAULT_STEMS_ROOT: &str = r"D:\Music_Stems";
 
-fn env_path(var: &str, default: &str) -> String {
-    let raw = std::env::var(var)
+fn env_override(var: &str) -> Option<String> {
+    std::env::var(var)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| default.to_string());
-    raw.trim().trim_end_matches(['\\', '/']).to_string()
+        .map(|s| s.trim().trim_end_matches(['\\', '/']).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn join_sub(base: &str, child: &str) -> String {
+    let sep = if cfg!(windows) && !base.starts_with('/') { '\\' } else { '/' };
+    let trimmed = base.trim_end_matches(['\\', '/']);
+    format!("{trimmed}{sep}{child}")
 }
 
 pub fn index_root() -> String {
-    env_path("MUSIC_CORE_INDEX_ROOT", DEFAULT_INDEX_ROOT)
+    if let Some(v) = env_override("MUSIC_CORE_INDEX_ROOT") {
+        return v;
+    }
+    let cfg = config::get();
+    if cfg.mode == CatalogMode::ExternalCore {
+        if let Some(ext) = cfg.external_index_root.filter(|s| !s.trim().is_empty()) {
+            return ext.trim_end_matches(['\\', '/']).to_string();
+        }
+    }
+    config::local_data_dir()
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string()
 }
 
 pub fn catalog_db() -> String {
-    format!(r"{}\catalog.sqlite", index_root())
+    join_sub(&index_root(), "catalog.sqlite")
 }
 
 pub fn telemetry_db() -> String {
-    format!(r"{}\telemetry.sqlite", index_root())
+    join_sub(&index_root(), "telemetry.sqlite")
+}
+
+pub fn covers_dir() -> String {
+    join_sub(&index_root(), "covers")
 }
 
 pub fn packs_root() -> String {
-    env_path("ABLETON_ROULETTE_PACKS", DEFAULT_PACKS_ROOT)
+    if let Some(v) = env_override("ABLETON_ROULETTE_PACKS") {
+        return v;
+    }
+    let cfg = config::get();
+    if let Some(p) = cfg.packs_root.filter(|s| !s.trim().is_empty()) {
+        return p.trim_end_matches(['\\', '/']).to_string();
+    }
+    if cfg!(windows) && cfg.mode == CatalogMode::ExternalCore {
+        DEFAULT_PACKS_ROOT.to_string()
+    } else {
+        join_sub(&index_root(), "packs")
+    }
 }
 
 pub fn stems_root() -> String {
-    env_path("MUSIC_STEMS_ROOT", DEFAULT_STEMS_ROOT)
+    if let Some(v) = env_override("MUSIC_STEMS_ROOT") {
+        return v;
+    }
+    let cfg = config::get();
+    if let Some(s) = cfg.stems_root.filter(|s| !s.trim().is_empty()) {
+        return s.trim_end_matches(['\\', '/']).to_string();
+    }
+    if cfg!(windows) && cfg.mode == CatalogMode::ExternalCore {
+        DEFAULT_STEMS_ROOT.to_string()
+    } else {
+        join_sub(&index_root(), "stems")
+    }
 }
 
 pub fn is_inside_root(path: &str, root: &str) -> bool {
@@ -50,25 +95,57 @@ pub fn is_inside_root(path: &str, root: &str) -> bool {
     is_inside(&s, root)
 }
 
-/// Roots that must never be opened for writing.
+/// Roots that must never be opened for writing:
+/// all configured user music library folders plus legacy/env raw & canonical archive roots.
 pub fn read_only_roots() -> Vec<String> {
-    vec![
-        env_path("MUSIC_CORE_RAW_ROOT", DEFAULT_RAW_ROOT),
-        env_path("MUSIC_CORE_CANONICAL_ROOT", DEFAULT_CANONICAL_ROOT),
-    ]
+    let mut roots = Vec::new();
+    let cfg = config::get();
+    for f in cfg.library_folders {
+        let t = f.trim().trim_end_matches(['\\', '/']).to_string();
+        if !t.is_empty() {
+            roots.push(t);
+        }
+    }
+    if let Some(raw) = env_override("MUSIC_CORE_RAW_ROOT") {
+        roots.push(raw);
+    } else if cfg!(windows) {
+        roots.push(DEFAULT_RAW_ROOT.to_string());
+    }
+    if let Some(canon) = env_override("MUSIC_CORE_CANONICAL_ROOT") {
+        roots.push(canon);
+    } else if cfg!(windows) {
+        roots.push(DEFAULT_CANONICAL_ROOT.to_string());
+    }
+    roots
 }
 
-/// Normalizes `D:\...` (or `D:/...`, `file:///D:/...`) into `\\?\D:\...`.
-///
-/// `\\?\` disables Win32 path normalization, so `.`/`..` segments and forward
-/// slashes are resolved here first. UNC shares become `\\?\UNC\server\share\...`.
+/// Normalizes paths: on Windows converts `D:\...` (or `file:///D:/...`) into `\\?\D:\...`
+/// extended-length namespace so MAX_PATH truncation never occurs. On macOS/Linux normalizes
+/// `file://` URLs and `.`/`..` segments cleanly.
 pub fn to_unc_path(input: &str) -> PathBuf {
     let mut s = input.trim().to_string();
     if let Some(rest) = s.strip_prefix("file:///") {
-        s = percent_decode(rest);
+        let dec = percent_decode(rest);
+        if cfg!(windows) || (dec.len() >= 2 && dec.as_bytes()[1] == b':') {
+            s = dec;
+        } else {
+            s = format!("/{dec}");
+        }
     } else if let Some(rest) = s.strip_prefix("file://") {
         s = percent_decode(rest);
     }
+
+    #[cfg(not(windows))]
+    {
+        if !(s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
+            && !s.starts_with(r"\\?\")
+            && !s.starts_with(r"\\.\")
+        {
+            let norm = normalize_posix(&s);
+            return PathBuf::from(norm);
+        }
+    }
+
     let s = s.replace('/', "\\");
 
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
@@ -91,9 +168,34 @@ pub fn to_unc_path(input: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+#[cfg(not(windows))]
+fn normalize_posix(p: &str) -> String {
+    let leading = p.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    if leading {
+        format!("/{}", out.join("/"))
+    } else {
+        out.join("/")
+    }
+}
+
 /// Strips the `\\?\` prefix for display / comparison purposes.
 pub fn display_path(p: &str) -> String {
-    p.strip_prefix(r"\\?\").unwrap_or(p).replace('/', "\\")
+    let stripped = p.strip_prefix(r"\\?\").unwrap_or(p);
+    if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped.to_string()
+    }
 }
 
 fn normalize_segments(rest: &str) -> String {
@@ -130,9 +232,15 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn is_inside(path: &str, root: &str) -> bool {
-    let p = display_path(path).to_ascii_lowercase();
-    let r = root.to_ascii_lowercase();
-    p == r || p.starts_with(&format!("{r}\\"))
+    let p = display_path(path).replace('\\', "/").to_ascii_lowercase();
+    let r = display_path(root)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    p == r || p.starts_with(&format!("{r}/"))
 }
 
 /// True if `path` lives under the configured raw or canonical music roots.

@@ -351,14 +351,15 @@ impl Catalog {
             _ => vec![format!("atlas_{atlas_id}.webp")],
         };
         let root = paths::index_root();
+        let root_pb = std::path::PathBuf::from(&root);
         for name in &candidates {
             for dir in ["covers", "atlases", "cover_atlases", "atlas", ""] {
                 let p = if dir.is_empty() {
-                    format!(r"{root}\{name}")
+                    root_pb.join(name)
                 } else {
-                    format!(r"{root}\{dir}\{name}")
+                    root_pb.join(dir).join(name)
                 };
-                if let Ok(mut f) = paths::open_read(&p) {
+                if let Ok(mut f) = paths::open_read(&p.to_string_lossy()) {
                     let mut buf = Vec::new();
                     std::io::Read::read_to_end(&mut f, &mut buf).map_err(|e| e.to_string())?;
                     return Ok(buf);

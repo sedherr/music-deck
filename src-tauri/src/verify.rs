@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::audio::decoder::{is_left_justified, TrackDecoder};
-use crate::audio::wasapi_out::{self, AudioOutput, OutKind};
+use crate::audio::output::{self as wasapi_out, AudioOutput, OutKind};
 use crate::core_client;
 use crate::db::catalog::{Catalog, Track};
 use crate::db::telemetry::Telemetry;
@@ -82,7 +82,7 @@ fn test_vector(bits: u32, frames: usize, channels: usize) -> Vec<i32> {
 fn gate1_wasapi_bit_perfect() -> Value {
     // COM objects must live on one MTA thread.
     let h = thread::spawn(|| {
-        let _ = wasapi::initialize_mta();
+        wasapi_out::init_thread();
         let ep = match wasapi_out::select_endpoint(true) {
             Ok(ep) => ep,
             Err(e) => return json!({ "name": "wasapi_bit_perfect", "pass": false, "error": e }),

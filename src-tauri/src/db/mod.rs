@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod indexer;
 pub mod playlists;
 pub mod telemetry;
 

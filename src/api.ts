@@ -305,6 +305,61 @@ export interface StemCacheStats {
   file_count: number;
 }
 
+export type CatalogMode = "standalone" | "external_core";
+
+export interface AppConfig {
+  version: number;
+  mode: CatalogMode;
+  library_folders: string[];
+  external_index_root: string | null;
+  core_url: string | null;
+  core_dir: string | null;
+  stems_root: string | null;
+  packs_root: string | null;
+  ableton_path: string | null;
+  global_hotkeys: Record<string, string>;
+  check_updates: boolean;
+  onboarding_completed: boolean;
+}
+
+export interface AppConfigPayload {
+  config: AppConfig;
+  platform: string;
+  app_version: string;
+  index_root: string;
+  catalog_exists: boolean;
+  scan_running: boolean;
+  supports_wasapi_exclusive: boolean;
+}
+
+export interface ScanProgress {
+  phase: "scanning" | "covers" | "done" | "error";
+  scanned: number;
+  total: number;
+  added: number;
+  updated: number;
+  message: string;
+}
+
+export interface AiReadiness {
+  platform: string;
+  accelerator: "cuda" | "mps" | "cpu";
+  gpu_name: string | null;
+  uv_available: boolean;
+  core_detected: boolean;
+  core_reachable: boolean;
+  ableton_detected: boolean;
+  ableton_path: string | null;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  note: string | null;
+}
+
 export interface Playlist {
   id: string;
   name: string;
@@ -375,6 +430,8 @@ export interface EventMap {
   "core://sync": unknown;
   "core://status": CoreStatus;
   "core://error": string;
+  "indexer://progress": ScanProgress;
+  "library://updated": ScanProgress;
 }
 
 export type Unlisten = () => void;
@@ -455,6 +512,13 @@ export const api = {
   radioStatus: () => backend.call<RadioStatePayload>("radio_status"),
   loadRadioPeaks: (trackId: string) => backend.call<ArrayBuffer>("load_radio_peaks", { trackId }),
   listRadioCrates: () => backend.call<RadioCrates>("list_radio_crates"),
+  getAppConfig: () => backend.call<AppConfigPayload>("get_app_config"),
+  saveAppConfig: (config: AppConfig) => backend.call<AppConfigPayload>("save_app_config", { config }),
+  pickMusicFolder: () => backend.call<string | null>("pick_music_folder"),
+  startLibraryScan: () => backend.call<void>("start_library_scan"),
+  getScanStatus: () => backend.call<boolean>("get_scan_status"),
+  detectAiReadiness: () => backend.call<AiReadiness>("detect_ai_readiness"),
+  checkForUpdates: () => backend.call<UpdateInfo>("check_for_updates"),
 };
 
 // ---------------------------------------------------------------------------- preview
@@ -1303,6 +1367,57 @@ function createPreviewBackend(): Backend {
     },
     load_radio_peaks: ({ trackId }) => rp54Peaks(String(trackId)),
     radio_status: () => structuredClone(radio),
+    get_app_config: (): AppConfigPayload => ({
+      config: {
+        version: 1,
+        mode: "external_core",
+        library_folders: [],
+        external_index_root: "D:\\Music_Index",
+        core_url: null,
+        core_dir: null,
+        stems_root: "D:\\Music_Stems",
+        packs_root: "D:\\Ableton_Roulette_Packs",
+        ableton_path: null,
+        global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
+        check_updates: true,
+        onboarding_completed: true,
+      },
+      platform: "windows",
+      app_version: "0.1.0",
+      index_root: "D:\\Music_Index",
+      catalog_exists: true,
+      scan_running: false,
+      supports_wasapi_exclusive: true,
+    }),
+    save_app_config: ({ config }) => ({
+      config,
+      platform: "windows",
+      app_version: "0.1.0",
+      index_root: "D:\\Music_Index",
+      catalog_exists: true,
+      scan_running: false,
+      supports_wasapi_exclusive: true,
+    }),
+    pick_music_folder: () => null,
+    start_library_scan: () => undefined,
+    get_scan_status: () => false,
+    detect_ai_readiness: (): AiReadiness => ({
+      platform: "windows",
+      accelerator: "cuda",
+      gpu_name: "Preview GPU",
+      uv_available: true,
+      core_detected: true,
+      core_reachable: true,
+      ableton_detected: false,
+      ableton_path: null,
+    }),
+    check_for_updates: (): UpdateInfo => ({
+      current_version: "0.1.0",
+      latest_version: null,
+      update_available: false,
+      release_url: null,
+      note: "Browser preview",
+    }),
   };
 
   return {

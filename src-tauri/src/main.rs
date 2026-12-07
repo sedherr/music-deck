@@ -3,6 +3,7 @@
 
 mod audio;
 mod commands;
+mod config;
 mod core_client;
 mod db;
 mod hotkeys;
@@ -47,6 +48,8 @@ fn main() {
     let core_exit = core.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -108,6 +111,13 @@ fn main() {
             commands::radio_status,
             commands::load_radio_peaks,
             commands::list_radio_crates,
+            commands::get_app_config,
+            commands::save_app_config,
+            commands::pick_music_folder,
+            commands::start_library_scan,
+            commands::get_scan_status,
+            commands::detect_ai_readiness,
+            commands::check_for_updates,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")

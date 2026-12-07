@@ -5,12 +5,14 @@ import { api, on, type SearchHit, type Track } from "./api";
 import { drawCover } from "./covers";
 import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
 import { icons } from "./icons";
+import { formatChord, keymap } from "./keymap";
 import {
   codecLabel,
   dispatchMediaKey,
   fmtRate,
   fmtTime,
   initStoreEvents,
+  loadAppConfig,
   loadLibrary,
   next,
   playFrom,
@@ -27,9 +29,11 @@ import {
 } from "./store";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
+import { OnboardingModal } from "./views/OnboardingModal";
 import { RadioView } from "./views/RadioView";
 import { SampleJarView } from "./views/SampleJarView";
 import { SettingsController } from "./views/SettingsDialog";
+import { mountTier2Gate } from "./views/Tier2Gate";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -157,8 +161,62 @@ sampleJar.mount($("#view-jar"));
 store.sub("radio-seed", () => selectTab(tabs[2]));
 
 const settings = new SettingsController((issueCount) => {
-  settingsDot.hidden = issueCount === 0;
-  settingsBtn.title = issueCount > 0 ? `Settings & Diagnostics (${issueCount} notices) · Ctrl+,` : "Settings & Diagnostics (Ctrl+,)";
+  const hasUpdate = Boolean(store.updateInfo?.update_available);
+  settingsDot.hidden = issueCount === 0 && !hasUpdate;
+  settingsBtn.title =
+    issueCount > 0
+      ? `Settings & Diagnostics (${issueCount} notices) · ${formatChord(keymap.get("open_settings"))}`
+      : hasUpdate
+        ? `Update available (${store.updateInfo?.latest_version}) · Settings`
+        : `Settings & Diagnostics (${formatChord(keymap.get("open_settings"))})`;
+});
+
+const onboarding = new OnboardingModal();
+
+mountTier2Gate($("#view-galaxy"), {
+  id: "galaxy",
+  badge: "Optional AI Feature",
+  title: "3D Sonic Galaxy",
+  description:
+    "Explore your entire library as a 120 FPS interactive 3D constellation clustered by sound, mood, and texture using local CLAP AI embeddings.",
+  bullets: [
+    "Hover any star to audition tracks instantly through your hardware DAC.",
+    "Trace smooth sonic paths between any two songs across genres.",
+    "Runs 100% locally via the optional music-core companion engine (CUDA, Apple Silicon, or CPU).",
+  ],
+  ctaLabel: "Enable AI Library Mapping…",
+  onEnable: () => void settings.open("core", settingsBtn),
+  onBackToLibrary: () => selectTab(tabs[0]),
+});
+
+mountTier2Gate($("#view-radio"), {
+  id: "radio",
+  badge: "Optional AI Feature",
+  title: "DJ Mode (Autonomous 2-Deck Mix)",
+  description:
+    "Continuous tempo-matched, harmonic 2-deck mixing with automatic bass swaps, half-time tempo folding, and vocal-clash avoidance.",
+  bullets: [
+    "Uses local beatgrids, Camelot key analysis, and LUFS loudness from music-core.",
+    "Zero cloud streaming — mixes directly from your own local audio files.",
+  ],
+  ctaLabel: "Enable AI Library Mapping…",
+  onEnable: () => void settings.open("core", settingsBtn),
+  onBackToLibrary: () => selectTab(tabs[0]),
+});
+
+mountTier2Gate($("#view-jar"), {
+  id: "jar",
+  badge: "Optional Studio Feature",
+  title: "Sample Jar & Ableton Live Packs",
+  description:
+    "Scout 4- and 8-bar loops from your library, split them into clean stems locally, and export ready-to-drop Ableton Live 12 projects.",
+  bullets: [
+    "Requires the optional music-core AI engine for loop scouting and stem separation.",
+    "Automatically detects Ableton Live 12 on Windows or macOS when installed.",
+  ],
+  ctaLabel: "Configure AI & Ableton…",
+  onEnable: () => void settings.open("core", settingsBtn),
+  onBackToLibrary: () => selectTab(tabs[0]),
 });
 
 drawerBtn.addEventListener("click", () => library.toggleDrawer());
@@ -416,6 +474,27 @@ const daemonPill = $<HTMLButtonElement>("#daemon-pill");
 const daemonLabel = $("#daemon-label");
 
 function renderDaemonPill() {
+  if (store.isStandalone) {
+    const sp = store.scanProgress;
+    if (sp && (sp.phase === "scanning" || sp.phase === "covers")) {
+      daemonPill.dataset.state = "connecting";
+      daemonPill.disabled = false;
+      daemonLabel.textContent =
+        sp.phase === "covers"
+          ? `Covers ${sp.scanned}/${sp.total}`
+          : sp.total > 0
+            ? `Scanning ${sp.scanned}/${sp.total}`
+            : "Scanning…";
+      daemonPill.title = `${sp.message} — click to open Library settings`;
+      return;
+    }
+    daemonPill.dataset.state = "local";
+    daemonPill.disabled = false;
+    daemonLabel.textContent = "Local Library";
+    daemonPill.title = "Standalone mode (read-only music folders) — click to manage folders or enable AI";
+    return;
+  }
+
   const d = store.daemon;
   daemonPill.dataset.state = d.status;
   if (d.status === "online") {
@@ -436,8 +515,16 @@ function renderDaemonPill() {
   }
 }
 
-daemonPill.addEventListener("click", () => void reconnectDaemon());
+daemonPill.addEventListener("click", () => {
+  if (store.isStandalone) {
+    void settings.open("library", daemonPill);
+  } else {
+    void reconnectDaemon();
+  }
+});
 store.sub("daemon", renderDaemonPill);
+store.sub("config", renderDaemonPill);
+store.sub("scan", renderDaemonPill);
 
 // ---------------------------------------------------------------------------- mini spectrum
 
@@ -1044,18 +1131,29 @@ volume.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------------------- keyboard
 
 // Capture-phase listeners so WebView2's default F10 menu activation cannot steal focus
-// and held transport function keys cannot repeat-spam.
+// and held global transport function keys cannot repeat-spam.
+function activeGlobalFKeys(): Record<string, "previous" | "toggle" | "next"> {
+  const gh = store.appConfig?.config.global_hotkeys ?? { previous: "F9", toggle: "F10", next: "F11" };
+  const map: Record<string, "previous" | "toggle" | "next"> = {};
+  for (const act of ["previous", "toggle", "next"] as const) {
+    const k = (gh[act] ?? "").trim();
+    if (/^F([1-9]|1[0-2])$/i.test(k)) map[k.toUpperCase()] = act;
+  }
+  return map;
+}
+
 window.addEventListener(
   "keydown",
   (e) => {
+    if (keymap.recording) return;
     if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
-      if (e.key === "F9" || e.key === "F10" || e.key === "F11") {
+      const fMap = activeGlobalFKeys();
+      const act = fMap[e.key.toUpperCase()];
+      if (act) {
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return;
-        if (e.key === "F9") dispatchMediaKey("previous");
-        else if (e.key === "F10") dispatchMediaKey("toggle");
-        else dispatchMediaKey("next");
+        dispatchMediaKey(act);
         return;
       }
     }
@@ -1065,9 +1163,13 @@ window.addEventListener(
 window.addEventListener(
   "keyup",
   (e) => {
+    if (keymap.recording) return;
     if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === "F10") {
-      e.preventDefault();
-      e.stopPropagation();
+      const fMap = activeGlobalFKeys();
+      if ("F10" in fMap) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   },
   { capture: true },
@@ -1076,74 +1178,89 @@ window.addEventListener(
 document.addEventListener("keydown", (e) => {
   const target = e.target as HTMLElement | null;
   const typing = isEditableTarget(target);
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    focusSearch(target);
+  const action = keymap.match(e, typing);
+  if (!action) return;
+
+  if (action === "play_pause" && target?.matches("button, [role=switch], [role=slider]")) {
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key === ",") {
-    e.preventDefault();
-    void settings.open(undefined, target);
-    return;
-  }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-    e.preventDefault();
-    if (store.nowPlayingId && store.byId.has(store.nowPlayingId)) {
-      selectTab(tabs[0]);
-      library.revealTrack(store.nowPlayingId);
-    } else {
-      toast("Nothing playing in library");
-    }
-    return;
-  }
-  if ((e.ctrlKey || e.metaKey) && e.key === "]") {
-    e.preventDefault();
-    if (tabs[0].getAttribute("aria-selected") !== "true") {
-      selectTab(tabs[0]);
-      library.openDrawer();
-    } else {
-      library.toggleDrawer();
-    }
-    return;
-  }
-  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")) {
-    e.preventDefault();
-    selectTab(tabs[Number(e.key) - 1]);
-    return;
-  }
-  if (typing) return;
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
-    if (triggerLastUndo()) {
+
+  switch (action) {
+    case "focus_search":
+    case "focus_search_alt":
       e.preventDefault();
-      return;
-    }
-  }
-  if (e.key === "?" && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    e.preventDefault();
-    settings.openHotkeys(target);
-    return;
-  }
-  if (e.key.toLowerCase() === "o" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
-    e.preventDefault();
-    void surpriseMe();
-    return;
-  }
-  if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    e.preventDefault();
-    focusSearch(target);
-    return;
-  }
-  if (e.key === " " && !target?.matches("button, [role=switch], [role=slider]")) {
-    e.preventDefault();
-    void togglePlay();
-  } else if (e.ctrlKey && e.key === "ArrowRight") {
-    e.preventDefault();
-    void next();
-  } else if (e.ctrlKey && e.key === "ArrowLeft") {
-    e.preventDefault();
-    void prev();
+      focusSearch(target);
+      break;
+    case "open_settings":
+      e.preventDefault();
+      void settings.open(undefined, target);
+      break;
+    case "locate_playing":
+      e.preventDefault();
+      if (store.nowPlayingId && store.byId.has(store.nowPlayingId)) {
+        selectTab(tabs[0]);
+        library.revealTrack(store.nowPlayingId);
+      } else {
+        toast("Nothing playing in library");
+      }
+      break;
+    case "toggle_drawer":
+      e.preventDefault();
+      if (tabs[0].getAttribute("aria-selected") !== "true") {
+        selectTab(tabs[0]);
+        library.openDrawer();
+      } else {
+        library.toggleDrawer();
+      }
+      break;
+    case "tab_library":
+      e.preventDefault();
+      selectTab(tabs[0]);
+      break;
+    case "tab_galaxy":
+      e.preventDefault();
+      selectTab(tabs[1]);
+      break;
+    case "tab_radio":
+      e.preventDefault();
+      selectTab(tabs[2]);
+      break;
+    case "tab_jar":
+      e.preventDefault();
+      selectTab(tabs[3]);
+      break;
+    case "undo":
+      if (triggerLastUndo()) e.preventDefault();
+      break;
+    case "show_hotkeys":
+      e.preventDefault();
+      settings.openHotkeys(target);
+      break;
+    case "surprise_me":
+      e.preventDefault();
+      void surpriseMe();
+      break;
+    case "play_pause":
+      e.preventDefault();
+      void togglePlay();
+      break;
+    case "next_track":
+      e.preventDefault();
+      void next();
+      break;
+    case "prev_track":
+      e.preventDefault();
+      void prev();
+      break;
   }
 });
+
+const syncShortcutHints = () => {
+  const kbd = document.querySelector<HTMLElement>(".search-kbd");
+  if (kbd) kbd.textContent = formatChord(keymap.get("focus_search"));
+};
+keymap.sub(syncShortcutHints);
+syncShortcutHints();
 
 // ---------------------------------------------------------------------------- boot
 
@@ -1168,12 +1285,37 @@ store.sub("tracks", () => {
 async function boot() {
   document.documentElement.style.setProperty("--row-h", `${store.rowHeight}px`);
   initStoreEvents();
+  const cfgPayload = await loadAppConfig();
+
+  // Boot-time WebView cache hygiene: clear transient caches when app version upgrades.
+  if (cfgPayload?.app_version) {
+    const prevVer = localStorage.getItem("music-deck:app-version");
+    if (prevVer && prevVer !== cfgPayload.app_version) {
+      if ("caches" in window) {
+        void caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))).catch(() => {});
+      }
+    }
+    localStorage.setItem("music-deck:app-version", cfgPayload.app_version);
+  }
+
   on("core://sync", () => scheduleLibraryReload("music-core sync"));
-  on("core://error", (e) => console.warn("music-core:", e));
+  on("core://error", (e) => {
+    if (!store.isStandalone) console.warn("music-core:", e);
+  });
   on("core://event", (ev) => {
     const kind = String((ev as { type?: string; event?: string })?.type ?? (ev as { event?: string })?.event ?? "");
     if (/catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) scheduleLibraryReload(kind);
   });
+  on("indexer://progress", (prog) => {
+    store.scanProgress = prog;
+    store.emit("scan");
+    if (prog.phase === "done") {
+      toast(prog.message);
+    } else if (prog.phase === "error") {
+      toast(`Library scan error: ${prog.message}`, "error");
+    }
+  });
+  on("library://updated", () => scheduleLibraryReload("local scan"));
 
   const savedPrefs = uiPrefs.load();
   const savedTab = savedPrefs.activeTab;
@@ -1188,10 +1330,25 @@ async function boot() {
   if (savedPrefs.preferredDevice) {
     void api.setAudioDevice(savedPrefs.preferredDevice).catch(() => {});
   }
-  try {
-    await loadLibrary();
-  } catch (e) {
-    toast(`Catalog unavailable: ${e}`, "error");
+
+  const needsOnboarding =
+    cfgPayload &&
+    cfgPayload.config.mode === "standalone" &&
+    !cfgPayload.catalog_exists &&
+    cfgPayload.config.library_folders.length === 0;
+
+  if (needsOnboarding) {
+    onboarding.open(false);
+  } else {
+    try {
+      await loadLibrary();
+    } catch (e) {
+      if (cfgPayload?.config.mode === "standalone" && cfgPayload.config.library_folders.length > 0) {
+        void api.startLibraryScan().catch(() => {});
+      } else {
+        toast(`Catalog unavailable: ${e}`, "error");
+      }
+    }
   }
   try {
     store.status = await api.engineStatus();
@@ -1201,6 +1358,20 @@ async function boot() {
   }
   void settings.refreshDiagnostics();
   setInterval(() => void settings.refreshDiagnostics(), 30_000);
+
+  if (cfgPayload?.config.check_updates) {
+    void api
+      .checkForUpdates()
+      .then((u) => {
+        store.updateInfo = u;
+        store.emit("update");
+        if (u.update_available && u.latest_version) {
+          settingsDot.hidden = false;
+          toast(`music-deck ${u.latest_version} is available in Settings → Diagnostics`);
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 void boot();

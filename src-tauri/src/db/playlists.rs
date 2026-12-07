@@ -101,41 +101,89 @@ fn parse_fplite(text: &str, index: &HashMap<String, String>) -> (Vec<String>, us
 }
 
 pub fn import(path_index: &HashMap<String, String>) -> Result<Vec<Playlist>, String> {
-    let Some(dir_buf) = fb2k_playlist_dir() else {
-        return Ok(vec![]);
-    };
-    let dir = dir_buf.as_path();
-    if !dir.is_dir() {
-        return Ok(vec![]);
-    }
-    let all: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("fplite")).unwrap_or(false))
-        .collect();
-
-    let mut entries = read_text(&dir.join("index.txt")).map(|t| parse_index(&t)).unwrap_or_default();
-    if entries.is_empty() {
-        entries = all
-            .iter()
-            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-            .map(|s| (s.clone(), s))
-            .collect();
-    }
-
     let mut out = Vec::new();
-    for (id, name) in entries {
-        let Some(file) = find_fplite(dir, &id, &all) else { continue };
-        let Some(text) = read_text(&file) else { continue };
-        let (track_ids, unresolved) = parse_fplite(&text, path_index);
-        out.push(Playlist {
-            id,
-            name: if name.is_empty() { "Untitled".into() } else { name },
-            track_ids,
-            unresolved,
-        });
+    if let Some(dir_buf) = fb2k_playlist_dir() {
+        let dir = dir_buf.as_path();
+        if dir.is_dir() {
+            let all: Vec<PathBuf> = fs::read_dir(dir)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("fplite")).unwrap_or(false))
+                .collect();
+
+            let mut entries = read_text(&dir.join("index.txt")).map(|t| parse_index(&t)).unwrap_or_default();
+            if entries.is_empty() {
+                entries = all
+                    .iter()
+                    .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                    .map(|s| (s.clone(), s))
+                    .collect();
+            }
+
+            for (id, name) in entries {
+                let Some(file) = find_fplite(dir, &id, &all) else { continue };
+                let Some(text) = read_text(&file) else { continue };
+                let (track_ids, unresolved) = parse_fplite(&text, path_index);
+                out.push(Playlist {
+                    id,
+                    name: if name.is_empty() { "Untitled".into() } else { name },
+                    track_ids,
+                    unresolved,
+                });
+            }
+        }
     }
+
+    // Cross-platform M3U / M3U8 discovery inside configured library folders (depth <= 2).
+    for folder in crate::config::get().library_folders {
+        let root = crate::paths::to_unc_path(&folder);
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&root).max_depth(2).into_iter().filter_map(Result::ok) {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let is_m3u = p
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+                .unwrap_or(false);
+            if !is_m3u {
+                continue;
+            }
+            let Some(text) = read_text(p) else { continue };
+            let parent = p.parent().unwrap_or(&root);
+            let mut track_ids = Vec::new();
+            let mut unresolved = 0usize;
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let candidate = if Path::new(line).is_absolute() || line.starts_with("file://") {
+                    line.to_string()
+                } else {
+                    parent.join(line).to_string_lossy().to_string()
+                };
+                if let Some(id) = path_index.get(&normalize_key(&candidate)) {
+                    track_ids.push(id.clone());
+                } else {
+                    unresolved += 1;
+                }
+            }
+            if !track_ids.is_empty() {
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Playlist".into());
+                let id = format!("m3u:{}", normalize_key(&p.to_string_lossy()));
+                out.push(Playlist { id, name, track_ids, unresolved });
+            }
+        }
+    }
+
     Ok(out)
 }
 

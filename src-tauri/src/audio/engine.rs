@@ -33,8 +33,8 @@ use super::radio::{
     shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
     RadioParams, RadioStatePayload, RADIO_PITCH_MAX, RADIO_PITCH_MIN, RADIO_SR,
 };
-use super::smtc::Smtc;
-use super::wasapi_out::{self, AudioOutput, Endpoint, OutKind};
+use super::media_controls::MediaControls;
+use super::output::{self as wasapi_out, AudioOutput, Endpoint, OutKind};
 
 pub const PITCH_MIN: f32 = -16.0;
 pub const PITCH_MAX: f32 = 8.0;
@@ -249,10 +249,10 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
         thread::Builder::new()
             .name("audio-actor".into())
             .spawn(move || {
-                let _ = wasapi::initialize_mta();
-                let smtc = Smtc::new(cmd_tx, evt_tx.clone())
+                wasapi_out::init_thread();
+                let smtc = MediaControls::new(cmd_tx, evt_tx.clone())
                     .map_err(|e| {
-                        let _ = evt_tx.send(EngineEvent::Error(format!("SMTC unavailable: {e}")));
+                        let _ = evt_tx.send(EngineEvent::Error(format!("Media controls unavailable: {e}")));
                     })
                     .ok();
                 let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq, last_radio_for_actor, r_tx, r_peaks);
@@ -280,7 +280,7 @@ struct PreviewVoice {
 struct Engine {
     evt: Sender<EngineEvent>,
     shared_status: Arc<Mutex<EngineStatus>>,
-    smtc: Option<Smtc>,
+    smtc: Option<MediaControls>,
     endpoint: Option<Endpoint>,
     endpoint_hw_pref: bool,
     preferred_device: Option<String>,
@@ -354,7 +354,7 @@ impl Engine {
     fn new(
         evt: Sender<EngineEvent>,
         shared_status: Arc<Mutex<EngineStatus>>,
-        smtc: Option<Smtc>,
+        smtc: Option<MediaControls>,
         spec_tx: Producer<f32>,
         spec_rate: Arc<AtomicU32>,
         spec_playing: Arc<AtomicBool>,

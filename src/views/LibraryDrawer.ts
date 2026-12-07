@@ -446,7 +446,11 @@ export class LibraryDrawer {
       <section class="insp-section">
         <div class="insp-sec-head" title="Audio similarity (512-D CLAP / UMAP)">Sounds Similar</div>
         <div class="insp-neighbors" id="insp-neighbors">${
-          cachedNeighbors ? this.renderNeighborItems(cachedNeighbors) : `<div class="muted">Finding similar tracks…</div>`
+          store.isStandalone
+            ? `<div class="muted">Enable AI Library Mapping in Settings to unlock 512-D audio similarity.</div>`
+            : cachedNeighbors
+              ? this.renderNeighborItems(cachedNeighbors)
+              : `<div class="muted">Finding similar tracks…</div>`
         }</div>
       </section>
       ${
@@ -548,6 +552,7 @@ export class LibraryDrawer {
   }
 
   private async loadNeighbors(trackId: string) {
+    if (store.isStandalone) return;
     const run = this.neighborRunner.next();
     try {
       const hits = await api.trackNeighbors(trackId, 8);

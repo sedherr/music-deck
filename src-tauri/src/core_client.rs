@@ -22,6 +22,7 @@ pub fn core_base() -> String {
     let raw = std::env::var("MUSIC_CORE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::config::get().core_url.filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| DEFAULT_CORE_URL.to_string());
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.ends_with("/v1") {
@@ -49,6 +50,16 @@ fn resolve_core_dir() -> Option<std::path::PathBuf> {
         if !trimmed.is_empty() {
             return Some(std::path::PathBuf::from(trimmed));
         }
+    }
+    if let Some(cfg_dir) = crate::config::get().core_dir.filter(|s| !s.trim().is_empty()) {
+        let p = std::path::PathBuf::from(cfg_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let managed = crate::config::local_data_dir().join("sidecar").join("music-core");
+    if managed.is_dir() {
+        return Some(managed);
     }
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors().take(4) {
@@ -313,16 +324,27 @@ impl CoreClient {
         let Some(core_dir) = resolve_core_dir() else {
             return;
         };
-        let exe = core_dir.join(r".venv\Scripts\music-core.exe");
+        let (exe, py) = if cfg!(windows) {
+            (
+                core_dir.join(r".venv\Scripts\music-core.exe"),
+                core_dir.join(r".venv\Scripts\python.exe"),
+            )
+        } else {
+            (
+                core_dir.join(".venv/bin/music-core"),
+                core_dir.join(".venv/bin/python"),
+            )
+        };
         let mut cmd = if exe.exists() {
             let mut c = std::process::Command::new(exe);
             c.arg("serve");
             c
-        } else {
-            let py = core_dir.join(r".venv\Scripts\python.exe");
+        } else if py.exists() {
             let mut c = std::process::Command::new(py);
             c.args(["-m", "music_core.cli", "serve"]);
             c
+        } else {
+            return;
         };
         cmd.current_dir(&core_dir)
             .stdin(std::process::Stdio::null())
@@ -356,20 +378,32 @@ impl CoreClient {
         }
     }
 
+pub fn is_core_enabled() -> bool {
+    if std::env::var("MUSIC_CORE_URL").ok().is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    let cfg = crate::config::get();
+    cfg.mode == crate::config::CatalogMode::ExternalCore
+        || cfg.core_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
     /// Boot sequence: ensure daemon is running, incremental sync, then a reconnecting event stream.
+    /// In Standalone mode (no music-core configured), stays silent until the user opts in.
     pub fn spawn_boot(&self, app: AppHandle) {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            me.ensure_daemon_running().await;
-            match me.sync_incremental().await {
-                Ok(v) => {
-                    let _ = app.emit("core://sync", v);
+            if Self::is_core_enabled() {
+                me.ensure_daemon_running().await;
+                match me.sync_incremental().await {
+                    Ok(v) => {
+                        let _ = app.emit("core://sync", v);
+                    }
+                    Err(e) => {
+                        let _ = app.emit("core://error", e);
+                    }
                 }
-                Err(e) => {
-                    let _ = app.emit("core://error", e);
-                }
+                let _ = app.emit("core://status", me.snapshot());
             }
-            let _ = app.emit("core://status", me.snapshot());
             me.events_loop(app).await;
         });
     }
@@ -377,6 +411,11 @@ impl CoreClient {
     async fn events_loop(&self, app: AppHandle) {
         let mut backoff = 1u64;
         loop {
+            if !Self::is_core_enabled() {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                backoff = 1;
+                continue;
+            }
             match connect_async(core_ws()).await {
                 Ok((mut ws, _)) => {
                     backoff = 1;

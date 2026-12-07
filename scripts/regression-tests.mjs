@@ -89,3 +89,17 @@ test("Bug 6: Broad sweep — no silent catches on SampleJar/Radio interactive ac
   const replenishBlock = cmds.slice(cmds.indexOf("EngineEvent::RadioNeedReplenish"), cmds.indexOf("EngineEvent::MediaKey"));
   assert.match(replenishBlock, /Err\(/, "RadioNeedReplenish must handle planner errors instead of stranding radio_replenishing");
 });
+
+test("Track B: Cross-platform Cargo gating, standalone onboarding, Tier-2 opt-in gates, and configurable shortcuts", () => {
+  const cargo = read("src-tauri/Cargo.toml");
+  const settings = read("src/views/SettingsDialog.ts");
+  const keymap = read("src/keymap.ts");
+  const mainTs = read("src/main.ts");
+
+  assert.match(cargo, /\[target\.'cfg\(windows\)'\.dependencies\][\s\S]*wasapi\s*=/, "wasapi must be gated under Windows target dependencies");
+  assert.match(cargo, /\[target\.'cfg\(not\(windows\)\)'\.dependencies\][\s\S]*cpal\s*=/, "cpal must be declared for non-Windows audio output");
+  assert.doesNotMatch(settings, /D:\\\\Music_Stems/, "SettingsDialog must not hardcode D:\\Music_Stems");
+  assert.match(keymap, /findConflicts/, "keymap.ts must expose shortcut conflict detection");
+  assert.match(mainTs, /mountTier2Gate/, "main.ts must mount calm Tier-2 opt-in gates");
+  assert.match(mainTs, /OnboardingModal/, "main.ts must wire First-Run OnboardingModal");
+});

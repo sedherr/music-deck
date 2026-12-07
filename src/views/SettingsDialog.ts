@@ -1,10 +1,28 @@
-// Tabbed Settings dialog (Ctrl+,) with Diagnostics folded in, plus the `?` Hotkey Sheet.
+// Tabbed Settings dialog (Ctrl+,) with Folders, Shortcuts recorder, AI/Engine setup,
+// Updates, and Diagnostics, plus the live `?` Hotkey Sheet.
 
-import { api, IS_TAURI, type AudioDeviceInfo, type Diagnostics, type StemCacheStats } from "../api";
+import {
+  api,
+  IS_TAURI,
+  type AiReadiness,
+  type AppConfig,
+  type AudioDeviceInfo,
+  type Diagnostics,
+  type StemCacheStats,
+} from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
+import {
+  eventToChord,
+  findConflicts,
+  formatChord,
+  keymap,
+  SHORTCUT_ACTIONS,
+  type ActionId,
+} from "../keymap";
 import {
   codecLabel,
   fmtRate,
+  loadLibrary,
   reconnectDaemon,
   setFollowPlaying,
   setRowHeight,
@@ -13,7 +31,7 @@ import {
   toast,
 } from "../store";
 
-export type SettingsTab = "audio" | "playback" | "library" | "core" | "diag";
+export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -37,6 +55,9 @@ export class SettingsController {
   private lastDiag: Diagnostics | null = null;
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
+  private aiReadiness: AiReadiness | null = null;
+  private recordingTarget: { kind: "window"; id: ActionId } | { kind: "global"; id: "previous" | "toggle" | "next" } | null =
+    null;
   private onIssueCount: (count: number) => void;
 
   constructor(onIssueCount: (count: number) => void) {
@@ -50,7 +71,7 @@ export class SettingsController {
       <div class="settings-head">
         <div class="settings-title-wrap">
           <h2 id="settings-title">Settings</h2>
-          <kbd class="settings-kbd">Ctrl ,</kbd>
+          <kbd class="settings-kbd" id="settings-kbd-hint">${esc(formatChord(keymap.get("open_settings")))}</kbd>
         </div>
         <button type="button" class="ibtn" id="settings-close" aria-label="Close settings">✕</button>
       </div>
@@ -58,8 +79,9 @@ export class SettingsController {
         <nav class="settings-nav" role="tablist" aria-label="Settings sections">
           <button type="button" role="tab" class="stab" data-stab="audio" aria-selected="true">Audio &amp; Output</button>
           <button type="button" role="tab" class="stab" data-stab="playback" aria-selected="false">Playback &amp; Surprise Me</button>
-          <button type="button" role="tab" class="stab" data-stab="library" aria-selected="false">Library &amp; Density</button>
-          <button type="button" role="tab" class="stab" data-stab="core" aria-selected="false">Engine &amp; Stem Cache</button>
+          <button type="button" role="tab" class="stab" data-stab="library" aria-selected="false">Library &amp; Folders</button>
+          <button type="button" role="tab" class="stab" data-stab="shortcuts" aria-selected="false">Shortcuts</button>
+          <button type="button" role="tab" class="stab" data-stab="core" aria-selected="false">AI Engine &amp; Studio</button>
           <button type="button" role="tab" class="stab" data-stab="diag" aria-selected="false">Diagnostics <span id="stab-diag-count" class="muted">(0)</span></button>
         </nav>
         <div class="settings-body" id="settings-body"></div>
@@ -71,6 +93,20 @@ export class SettingsController {
     this.hotkeyDialog.id = "hotkey-dialog";
     this.hotkeyDialog.className = "hotkey-dialog";
     this.hotkeyDialog.setAttribute("aria-labelledby", "hotkey-title");
+    document.body.append(this.hotkeyDialog);
+    this.renderHotkeySheet();
+
+    this.bindEvents();
+  }
+
+  private renderHotkeySheet() {
+    const gh = store.appConfig?.config.global_hotkeys ?? { previous: "F9", toggle: "F10", next: "F11" };
+    const playbackRows = SHORTCUT_ACTIONS.filter((a) => a.group === "Playback")
+      .map((a) => `<div class="hotkey-row"><span>${esc(a.label)}</span><kbd>${esc(formatChord(keymap.get(a.id)))}</kbd></div>`)
+      .join("");
+    const navRows = SHORTCUT_ACTIONS.filter((a) => a.group === "Navigation & Workbench")
+      .map((a) => `<div class="hotkey-row"><span>${esc(a.label)}</span><kbd>${esc(formatChord(keymap.get(a.id)))}</kbd></div>`)
+      .join("");
     this.hotkeyDialog.innerHTML = `
       <div class="settings-head">
         <h2 id="hotkey-title">Keyboard Shortcuts</h2>
@@ -79,26 +115,30 @@ export class SettingsController {
       <div class="hotkey-body">
         <div class="hotkey-group">
           <h3>Playback</h3>
-          <div class="hotkey-row"><span>Play / Pause</span><kbd>Space</kbd> / <kbd>F10</kbd></div>
-          <div class="hotkey-row"><span>Previous / Next track</span><kbd>F9</kbd> / <kbd>F11</kbd> or <kbd>Ctrl ← / →</kbd></div>
-          <div class="hotkey-row"><span>Surprise Me</span><kbd>O</kbd></div>
+          ${playbackRows}
+          <div class="hotkey-row"><span>Global Play / Pause</span><kbd>${esc(formatChord(gh.toggle ?? ""))}</kbd></div>
+          <div class="hotkey-row"><span>Global Previous / Next</span><kbd>${esc(formatChord(gh.previous ?? ""))} / ${esc(formatChord(gh.next ?? ""))}</kbd></div>
         </div>
         <div class="hotkey-group">
           <h3>Navigation &amp; Workbench</h3>
-          <div class="hotkey-row"><span>Unified search</span><kbd>Ctrl K</kbd> or <kbd>/</kbd></div>
-          <div class="hotkey-row"><span>Switch tabs (Library / Galaxy / DJ / Jar)</span><kbd>Ctrl 1–4</kbd></div>
-          <div class="hotkey-row"><span>Locate playing track</span><kbd>Ctrl L</kbd></div>
-          <div class="hotkey-row"><span>Toggle Queue / Inspector drawer</span><kbd>Ctrl ]</kbd></div>
-          <div class="hotkey-row"><span>Open Settings</span><kbd>Ctrl ,</kbd></div>
-          <div class="hotkey-row"><span>Undo recent queue / dislike edit</span><kbd>Ctrl Z</kbd></div>
-          <div class="hotkey-row"><span>Keyboard shortcuts</span><kbd>?</kbd></div>
+          ${navRows}
           <div class="hotkey-row"><span>Close top overlay</span><kbd>Esc</kbd></div>
         </div>
       </div>
+      <div class="hotkey-foot">
+        <button type="button" class="settings-btn" id="hotkey-customize">Customize in Settings →</button>
+      </div>
     `;
-    document.body.append(this.hotkeyDialog);
+    this.hotkeyDialog.querySelector("#hotkey-close")?.addEventListener("click", () => this.closeHotkeys());
+    this.hotkeyDialog.querySelector("#hotkey-customize")?.addEventListener("click", () => {
+      this.closeHotkeys();
+      void this.open("shortcuts");
+    });
+  }
 
-    this.bindEvents();
+  private stopRecording() {
+    this.recordingTarget = null;
+    keymap.recording = false;
   }
 
   private bindEvents() {
@@ -106,7 +146,10 @@ export class SettingsController {
     this.dialog.addEventListener("click", (e) => {
       if (e.target === this.dialog) this.close();
     });
-    this.dialog.addEventListener("close", () => escapeStack.remove("settings-dialog"));
+    this.dialog.addEventListener("close", () => {
+      this.stopRecording();
+      escapeStack.remove("settings-dialog");
+    });
     this.dialog.querySelectorAll<HTMLButtonElement>(".stab").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tab = btn.dataset.stab as SettingsTab;
@@ -114,11 +157,53 @@ export class SettingsController {
       });
     });
 
-    this.hotkeyDialog.querySelector("#hotkey-close")?.addEventListener("click", () => this.closeHotkeys());
     this.hotkeyDialog.addEventListener("click", (e) => {
       if (e.target === this.hotkeyDialog) this.closeHotkeys();
     });
     this.hotkeyDialog.addEventListener("close", () => escapeStack.remove("hotkey-dialog"));
+
+    // Capture-phase key recorder when actively binding a shortcut inside Settings -> Shortcuts.
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!this.recordingTarget || !this.dialog.open) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (e.key === "Escape") {
+          this.stopRecording();
+          this.renderBody();
+          return;
+        }
+        const target = this.recordingTarget;
+        if (e.key === "Backspace" || e.key === "Delete") {
+          this.stopRecording();
+          if (target.kind === "window") {
+            keymap.set(target.id, "");
+          } else {
+            void this.saveGlobalHotkey(target.id, "");
+          }
+          this.renderBody();
+          return;
+        }
+        const chord = eventToChord(e);
+        if (!chord) return;
+        this.stopRecording();
+        if (target.kind === "window") {
+          keymap.set(target.id, chord);
+        } else {
+          void this.saveGlobalHotkey(target.id, chord);
+        }
+        this.renderBody();
+      },
+      { capture: true },
+    );
+
+    keymap.sub(() => {
+      const kbd = this.dialog.querySelector("#settings-kbd-hint");
+      if (kbd) kbd.textContent = formatChord(keymap.get("open_settings"));
+      this.renderHotkeySheet();
+      if (this.dialog.open && this.activeTab === "shortcuts") this.renderBody();
+    });
 
     store.sub("status", () => {
       if (this.dialog.open && this.activeTab === "audio") this.renderBody();
@@ -135,6 +220,52 @@ export class SettingsController {
     store.sub("prefs", () => {
       if (this.dialog.open && this.activeTab === "playback") this.renderBody();
     });
+    store.sub("config", () => {
+      this.renderHotkeySheet();
+      if (this.dialog.open && (this.activeTab === "library" || this.activeTab === "core" || this.activeTab === "shortcuts")) {
+        this.renderBody();
+      }
+    });
+    store.sub("scan", () => {
+      if (this.dialog.open && this.activeTab === "library") this.renderBody();
+    });
+    store.sub("update", () => {
+      if (this.dialog.open && this.activeTab === "diag") this.renderBody();
+    });
+  }
+
+  private async saveConfigPatch(patch: Partial<AppConfig>): Promise<boolean> {
+    const base: AppConfig = store.appConfig?.config ?? {
+      version: 1,
+      mode: "standalone",
+      library_folders: [],
+      external_index_root: null,
+      core_url: null,
+      core_dir: null,
+      stems_root: null,
+      packs_root: null,
+      ableton_path: null,
+      global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
+      check_updates: true,
+      onboarding_completed: true,
+    };
+    try {
+      const next = await api.saveAppConfig({ ...base, ...patch });
+      store.appConfig = next;
+      store.emit("config");
+      return true;
+    } catch (e) {
+      toast(`Could not save settings: ${e}`, "error");
+      return false;
+    }
+  }
+
+  private async saveGlobalHotkey(action: "previous" | "toggle" | "next", chord: string) {
+    const cur = { ...(store.appConfig?.config.global_hotkeys ?? { previous: "F9", toggle: "F10", next: "F11" }) };
+    if (chord) cur[action] = chord;
+    else delete cur[action];
+    const ok = await this.saveConfigPatch({ global_hotkeys: cur });
+    if (ok) toast(chord ? `Global ${action} bound to ${formatChord(chord)}` : `Global ${action} unbound`);
   }
 
   async open(tab: SettingsTab = this.activeTab, trigger?: HTMLElement | null) {
@@ -149,11 +280,13 @@ export class SettingsController {
   }
 
   close() {
+    this.stopRecording();
     if (this.dialog.open) this.dialog.close();
     escapeStack.remove("settings-dialog");
   }
 
   openHotkeys(trigger?: HTMLElement | null) {
+    this.renderHotkeySheet();
     if (!this.hotkeyDialog.open) {
       this.hotkeyDialog.showModal();
       escapeStack.push("hotkey-dialog", () => this.closeHotkeys(), trigger ?? null);
@@ -166,6 +299,7 @@ export class SettingsController {
   }
 
   private selectTab(tab: SettingsTab) {
+    this.stopRecording();
     this.activeTab = tab;
     this.syncTabs();
     this.renderBody();
@@ -189,7 +323,12 @@ export class SettingsController {
       }
     } else if (tab === "core") {
       try {
-        this.stemStats = await api.getStemCacheStats();
+        const [st, hw] = await Promise.all([
+          api.getStemCacheStats().catch(() => null),
+          api.detectAiReadiness().catch(() => null),
+        ]);
+        this.stemStats = st;
+        this.aiReadiness = hw;
         if (this.dialog.open && this.activeTab === "core") this.renderBody();
       } catch {
         /* ignore */
@@ -220,15 +359,17 @@ export class SettingsController {
     if (this.activeTab === "audio") this.renderAudio(body);
     else if (this.activeTab === "playback") this.renderPlayback(body);
     else if (this.activeTab === "library") this.renderLibrary(body);
+    else if (this.activeTab === "shortcuts") this.renderShortcuts(body);
     else if (this.activeTab === "core") this.renderCore(body);
     else this.renderDiag(body);
   }
 
   private renderAudio(body: HTMLElement) {
     const s = store.status;
+    const supportsExcl = store.appConfig?.supports_wasapi_exclusive ?? true;
     const pref = uiPrefs.load().preferredDevice ?? s?.preferred_device ?? "";
     const devOpts = [
-      `<option value=""${!pref ? " selected" : ""}>System Default (Follow Windows)</option>`,
+      `<option value=""${!pref ? " selected" : ""}>System Default</option>`,
       ...this.devices.map((d) => {
         const tag = [d.is_default ? "Default" : "", d.is_virtual ? "Virtual" : ""].filter(Boolean).join(", ");
         const label = tag ? `${d.name} (${tag})` : d.name;
@@ -238,7 +379,7 @@ export class SettingsController {
 
     body.innerHTML = `
       <div class="settings-section">
-        <h3>Windows WASAPI Output</h3>
+        <h3>${supportsExcl ? "Windows WASAPI Output" : "Native Audio Output"}</h3>
         <label class="settings-field">
           <span class="settings-label">Output Device</span>
           <div class="settings-row-inline">
@@ -247,13 +388,20 @@ export class SettingsController {
           </div>
           <span class="settings-hint">Active endpoint: <strong>${esc(s?.device ?? "Default")}</strong> · ${esc(s?.mode ?? "Shared")}</span>
         </label>
-        <label class="settings-toggle-card">
-          <div>
-            <div class="settings-card-title">Exclusive Mode (Bit-Perfect DAC Lock)</div>
-            <div class="settings-hint">Bypasses the Windows mixer and matches the hardware DAC to each track's native sample rate.</div>
-          </div>
-          <input type="checkbox" id="set-dac-lock" ${s?.dac_locked ? "checked" : ""} />
-        </label>
+        ${
+          supportsExcl
+            ? `<label class="settings-toggle-card">
+                <div>
+                  <div class="settings-card-title">Exclusive Mode (Bit-Perfect DAC Lock)</div>
+                  <div class="settings-hint">Bypasses the Windows mixer and matches the hardware DAC to each track's native sample rate.</div>
+                </div>
+                <input type="checkbox" id="set-dac-lock" ${s?.dac_locked ? "checked" : ""} />
+              </label>`
+            : `<div class="settings-info-card">
+                <div class="settings-card-title">Native Shared Audio Output</div>
+                <div class="settings-hint">Uses your OS native audio stack (CoreAudio on macOS, PipeWire/ALSA on Linux). Bit-perfect WASAPI Exclusive mode is Windows-specific.</div>
+              </div>`
+        }
         ${s?.note ? `<p class="settings-note">${esc(s.note)}</p>` : ""}
       </div>
     `;
@@ -300,7 +448,7 @@ export class SettingsController {
         </label>
         <div class="settings-info-card">
           <div class="settings-card-title">Likes &amp; Dislikes</div>
-          <div class="settings-hint">Thumbs Up (Like) and Thumbs Down (Dislike) sync under the hood as 5.0★ / 0.5★ for RateYourMusic preference seeding.</div>
+          <div class="settings-hint">Thumbs Up (Like) and Thumbs Down (Dislike) are stored locally in telemetry.sqlite and carry over automatically if you enable AI mapping later.</div>
         </div>
       </div>
     `;
@@ -315,13 +463,54 @@ export class SettingsController {
   }
 
   private renderLibrary(body: HTMLElement) {
+    const cfg = store.appConfig?.config;
+    const isExt = cfg?.mode === "external_core";
+    const folders = cfg?.library_folders ?? [];
+    const sp = store.scanProgress;
+    const scanning = sp?.phase === "scanning" || sp?.phase === "covers";
+    const pct = sp && sp.total > 0 ? Math.min(100, Math.round((sp.scanned / sp.total) * 100)) : 0;
+
     const densities: { px: RowDensity; label: string }[] = [
       { px: 26, label: "Compact (26px)" },
       { px: 30, label: "Normal (30px)" },
       { px: 34, label: "Relaxed (34px)" },
     ];
+
+    const folderRows = folders.length
+      ? folders
+          .map(
+            (f, i) => `
+            <div class="onboard-folder-row">
+              <span class="onboard-folder-path" title="${esc(f)}">${esc(f)}</span>
+              <button type="button" class="settings-btn set-rm-folder" data-idx="${i}">Remove</button>
+            </div>`,
+          )
+          .join("")
+      : `<div class="muted" style="font-size:12px">No standalone folders configured yet.</div>`;
+
     body.innerHTML = `
       <div class="settings-section">
+        <h3>Music Folders (Strictly Read-Only)</h3>
+        <div class="settings-info-card">
+          ${
+            isExt
+              ? `<div class="settings-kv-row"><span class="muted">Active Mode</span><span>External Engine (music-core)</span></div>
+                 <div class="settings-kv-row"><span class="muted">Index Directory</span><span>${esc(store.appConfig?.index_root ?? "—")}</span></div>
+                 <div class="settings-hint">In External Engine mode, music-core owns catalog.sqlite. Switch to Standalone Mode under AI Engine &amp; Studio to scan folders directly in music-deck.</div>`
+              : `<div class="settings-folder-list">${folderRows}</div>
+                 <div class="settings-row-inline" style="margin-top:8px">
+                   <button type="button" id="set-add-folder" class="settings-btn">+ Add Music Folder</button>
+                   <button type="button" id="set-rescan" class="settings-btn" ${!folders.length || scanning ? "disabled" : ""}>${scanning ? "Scanning…" : "Rescan Library Now"}</button>
+                 </div>
+                 ${
+                   scanning && sp
+                     ? `<div class="settings-bar"><div class="settings-bar-fill" style="width:${pct}%"></div></div>
+                        <div class="settings-hint">${esc(sp.message)}</div>`
+                     : `<div class="settings-hint">Index stored safely at ${esc(store.appConfig?.index_root ?? "AppData")}. Your music folders are never modified.</div>`
+                 }`
+          }
+        </div>
+
         <h3>Library Table &amp; Row Density</h3>
         <div class="settings-field">
           <span class="settings-label">Row Height (integer-locked for smooth scrolling)</span>
@@ -344,6 +533,45 @@ export class SettingsController {
       </div>
     `;
 
+    body.querySelector("#set-add-folder")?.addEventListener("click", async () => {
+      try {
+        const picked = await api.pickMusicFolder();
+        if (!picked) return;
+        const nextFolders = folders.some((f) => f.toLowerCase() === picked.toLowerCase())
+          ? folders
+          : [...folders, picked];
+        const ok = await this.saveConfigPatch({ library_folders: nextFolders, onboarding_completed: true });
+        if (ok) {
+          await api.startLibraryScan();
+          toast("Added folder — scanning in background…");
+        }
+      } catch (e) {
+        toast(`Could not add folder: ${e}`, "error");
+      }
+    });
+
+    body.querySelectorAll<HTMLButtonElement>(".set-rm-folder").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.idx);
+        if (Number.isNaN(idx)) return;
+        const nextFolders = folders.filter((_, i) => i !== idx);
+        const ok = await this.saveConfigPatch({ library_folders: nextFolders });
+        if (ok && nextFolders.length > 0) {
+          void api.startLibraryScan().catch(() => {});
+          toast("Folder removed — updating library…");
+        }
+      });
+    });
+
+    body.querySelector("#set-rescan")?.addEventListener("click", async () => {
+      try {
+        await api.startLibraryScan();
+        toast("Rescanning music folders…");
+      } catch (e) {
+        toast(`Rescan failed: ${e}`, "error");
+      }
+    });
+
     body.querySelectorAll<HTMLButtonElement>("[data-rowh]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const px = Number(btn.dataset.rowh) as RowDensity;
@@ -357,10 +585,93 @@ export class SettingsController {
     });
   }
 
+  private renderShortcuts(body: HTMLElement) {
+    const bindings = keymap.getAll();
+    const conflicts = findConflicts(bindings);
+    const gh = store.appConfig?.config.global_hotkeys ?? { previous: "F9", toggle: "F10", next: "F11" };
+    const globalDefs: { id: "toggle" | "previous" | "next"; label: string }[] = [
+      { id: "toggle", label: "Global Play / Pause" },
+      { id: "previous", label: "Global Previous track" },
+      { id: "next", label: "Global Next track" },
+    ];
+
+    const renderGlobalRow = (g: { id: "toggle" | "previous" | "next"; label: string }) => {
+      const rec = this.recordingTarget?.kind === "global" && this.recordingTarget.id === g.id;
+      const val = gh[g.id] ?? "";
+      return `
+        <div class="shortcut-row">
+          <span>${esc(g.label)}</span>
+          <button type="button" class="shortcut-btn${rec ? " is-recording" : ""}" data-rec-global="${g.id}">
+            ${rec ? "Press keys… (Esc cancel · Backspace clear)" : esc(formatChord(val))}
+          </button>
+        </div>`;
+    };
+
+    const renderWinRow = (id: ActionId, label: string) => {
+      const rec = this.recordingTarget?.kind === "window" && this.recordingTarget.id === id;
+      const hasConflict = conflicts.has(id);
+      return `
+        <div class="shortcut-row">
+          <span>${esc(label)}${hasConflict ? ` <span class="shortcut-conflict">Conflict</span>` : ""}</span>
+          <button type="button" class="shortcut-btn${rec ? " is-recording" : ""}${hasConflict ? " is-conflict" : ""}" data-rec-win="${id}">
+            ${rec ? "Press keys… (Esc cancel · Backspace clear)" : esc(formatChord(bindings[id]))}
+          </button>
+        </div>`;
+    };
+
+    body.innerHTML = `
+      <div class="settings-section">
+        <div class="settings-head-inline">
+          <h3>System-Wide Global Transport Hotkeys</h3>
+          <button type="button" class="settings-btn" id="set-reset-shortcuts">Reset All to Defaults</button>
+        </div>
+        <p class="settings-hint">Work even when music-deck is minimized or in the background (Windows, macOS, Linux). Click any shortcut to rebind.</p>
+        <div class="settings-info-card">
+          ${globalDefs.map(renderGlobalRow).join("")}
+        </div>
+
+        <h3>In-Window Shortcuts</h3>
+        <div class="settings-info-card">
+          ${SHORTCUT_ACTIONS.map((a) => renderWinRow(a.id, a.label)).join("")}
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll<HTMLButtonElement>("[data-rec-global]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.recGlobal as "previous" | "toggle" | "next";
+        this.recordingTarget = { kind: "global", id };
+        keymap.recording = true;
+        this.renderBody();
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>("[data-rec-win]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.recWin as ActionId;
+        this.recordingTarget = { kind: "window", id };
+        keymap.recording = true;
+        this.renderBody();
+      });
+    });
+
+    body.querySelector("#set-reset-shortcuts")?.addEventListener("click", async () => {
+      this.stopRecording();
+      keymap.resetAll();
+      await this.saveConfigPatch({ global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" } });
+      toast("All shortcuts reset to defaults");
+      this.renderBody();
+    });
+  }
+
   private renderCore(body: HTMLElement) {
+    const cfg = store.appConfig?.config;
+    const isExt = cfg?.mode === "external_core";
     const d = store.daemon;
-    const statusText =
-      d.status === "online"
+    const hw = this.aiReadiness;
+    const statusText = !isExt
+      ? "Disabled (Running in Standalone Local Mode)"
+      : d.status === "online"
         ? `Online${d.wsConnected ? " (Live WebSocket)" : " (HTTP)"}${d.lastSyncAt ? ` · synced ${d.lastSyncAt.slice(11, 19)}` : ""}`
         : d.status === "connecting"
           ? "Connecting…"
@@ -368,16 +679,49 @@ export class SettingsController {
     const st = this.stemStats;
     const pct = st && st.cap_bytes > 0 ? Math.min(100, Math.round((st.bytes / st.cap_bytes) * 100)) : 0;
 
+    const hwLabel = hw
+      ? hw.accelerator === "cuda"
+        ? `NVIDIA CUDA (${hw.gpu_name ?? "GPU"})`
+        : hw.accelerator === "mps"
+          ? "Apple Silicon (MPS)"
+          : "CPU Mode"
+      : "Detecting…";
+
     body.innerHTML = `
       <div class="settings-section">
-        <h3>Library Engine (music-core)</h3>
-        <div class="settings-info-card">
-          <div class="settings-kv-row"><span class="muted">Status</span><span>${esc(statusText)}</span></div>
-          <div class="settings-kv-row"><span class="muted">Tracks indexed</span><span>${store.tracks.length.toLocaleString()}</span></div>
-          <div class="settings-row-inline" style="margin-top:8px">
-            <button type="button" id="set-sync-now" class="settings-btn">Sync Library Now</button>
-          </div>
+        <h3>Library &amp; AI Mode</h3>
+        <div class="settings-seg">
+          <button type="button" class="settings-seg-btn${!isExt ? " is-active" : ""}" data-mode="standalone">Standalone Player (No Python)</button>
+          <button type="button" class="settings-seg-btn${isExt ? " is-active" : ""}" data-mode="external_core">AI Engine (music-core)</button>
         </div>
+
+        <div class="settings-info-card">
+          <div class="settings-kv-row"><span class="muted">AI Engine Status</span><span>${esc(statusText)}</span></div>
+          <div class="settings-kv-row"><span class="muted">Hardware Acceleration</span><span>${esc(hwLabel)}</span></div>
+          <div class="settings-kv-row"><span class="muted">uv Python Manager</span><span>${hw ? (hw.uv_available ? "Detected on PATH" : "Not installed") : "Checking…"}</span></div>
+          <div class="settings-kv-row"><span class="muted">Ableton Live</span><span>${hw ? (hw.ableton_detected ? hw.ableton_path : "Not detected") : "Checking…"}</span></div>
+          <div class="settings-kv-row"><span class="muted">Tracks Indexed</span><span>${store.tracks.length.toLocaleString()}</span></div>
+        </div>
+
+        <div class="settings-info-card">
+          <label class="settings-field">
+            <span class="settings-label">External music-core Index Folder</span>
+            <div class="settings-row-inline">
+              <input type="text" id="set-ext-root" class="settings-input" value="${esc(cfg?.external_index_root ?? "")}" placeholder="e.g. D:\\Music_Index or ~/Music_Index" />
+              <button type="button" id="set-pick-ext" class="settings-btn">Browse…</button>
+            </div>
+          </label>
+          <label class="settings-field" style="margin-top:8px">
+            <span class="settings-label">music-core Server URL (optional)</span>
+            <input type="text" id="set-core-url" class="settings-input" value="${esc(cfg?.core_url ?? "")}" placeholder="Leave blank for default local server" />
+          </label>
+          <div class="settings-row-inline" style="margin-top:10px">
+            <button type="button" id="set-save-core" class="settings-btn">Save &amp; Apply</button>
+            ${isExt ? `<button type="button" id="set-sync-now" class="settings-btn">Sync Library Now</button>` : ""}
+          </div>
+          <div class="settings-hint">Tracks use identical content-addressed IDs in both modes, so your likes, play counts, and crates carry over seamlessly.</div>
+        </div>
+
         <h3>Stem Cache</h3>
         <div class="settings-info-card">
           <div class="settings-kv-row">
@@ -385,10 +729,51 @@ export class SettingsController {
             <span>${st ? `${fmtBytes(st.bytes)} / ${fmtBytes(st.cap_bytes)} (${st.file_count} files)` : "Reading…"}</span>
           </div>
           <div class="settings-bar"><div class="settings-bar-fill" style="width:${pct}%"></div></div>
-          <div class="settings-hint">${esc(st?.path ?? "D:\\Music_Stems")} · automatically pruned when approaching 40 GB</div>
+          <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · automatically pruned when approaching 40 GB</div>
         </div>
       </div>
     `;
+
+    body.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.mode === "external_core" ? "external_core" : "standalone";
+        const ok = await this.saveConfigPatch({ mode });
+        if (ok) {
+          toast(mode === "external_core" ? "Switched to AI Engine (music-core) mode" : "Switched to Standalone mode");
+          try {
+            await loadLibrary();
+          } catch {
+            /* catalog may not be scanned yet */
+          }
+        }
+      });
+    });
+
+    body.querySelector("#set-pick-ext")?.addEventListener("click", async () => {
+      const picked = await api.pickMusicFolder().catch(() => null);
+      if (picked) {
+        const inp = body.querySelector<HTMLInputElement>("#set-ext-root");
+        if (inp) inp.value = picked;
+      }
+    });
+
+    body.querySelector("#set-save-core")?.addEventListener("click", async () => {
+      const extRoot = body.querySelector<HTMLInputElement>("#set-ext-root")?.value.trim() || null;
+      const coreUrl = body.querySelector<HTMLInputElement>("#set-core-url")?.value.trim() || null;
+      const ok = await this.saveConfigPatch({
+        external_index_root: extRoot,
+        core_url: coreUrl,
+        mode: extRoot || coreUrl ? "external_core" : cfg?.mode ?? "standalone",
+      });
+      if (ok) {
+        toast("Engine settings saved");
+        try {
+          await loadLibrary();
+        } catch {
+          /* ignore if not yet built */
+        }
+      }
+    });
 
     body.querySelector("#set-sync-now")?.addEventListener("click", async () => {
       toast("Syncing library…");
@@ -399,6 +784,8 @@ export class SettingsController {
 
   private renderDiag(body: HTMLElement) {
     const d = this.lastDiag;
+    const upd = store.updateInfo;
+    const cfg = store.appConfig?.config;
     if (!d) {
       body.innerHTML = `<p class="muted">Loading diagnostics…</p>`;
       return;
@@ -423,6 +810,24 @@ export class SettingsController {
     const e = d.engine;
     body.innerHTML = `
       <div class="diag-body">
+        <section>
+          <h3>App Version &amp; Updates</h3>
+          <div class="settings-info-card">
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.1.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Update status</span><span>${
+              upd?.update_available
+                ? `Update available: v${esc(upd.latest_version)}`
+                : upd?.note ?? (upd?.latest_version ? `Up to date (v${esc(upd.latest_version)})` : "Not checked yet")
+            }</span></div>
+            <div class="settings-row-inline" style="margin-top:8px">
+              <button type="button" id="set-check-updates" class="settings-btn">Check for Updates</button>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px">
+                <input type="checkbox" id="set-auto-updates" ${cfg?.check_updates !== false ? "checked" : ""} />
+                <span>Check on startup</span>
+              </label>
+            </div>
+          </div>
+        </section>
         <section><h3>Audio engine</h3>${kv({
           mode: e.mode,
           device: e.device,
@@ -445,5 +850,19 @@ export class SettingsController {
         ${IS_TAURI ? "" : `<p class="muted">Browser preview — data is synthetic and transport is simulated.</p>`}
       </div>
     `;
+
+    body.querySelector("#set-check-updates")?.addEventListener("click", async () => {
+      try {
+        const res = await api.checkForUpdates();
+        store.updateInfo = res;
+        store.emit("update");
+        toast(res.update_available ? `Version v${res.latest_version} available!` : res.note ?? "music-deck is up to date");
+      } catch (err) {
+        toast(`Update check failed: ${err}`, "error");
+      }
+    });
+    body.querySelector<HTMLInputElement>("#set-auto-updates")?.addEventListener("change", (ev) => {
+      void this.saveConfigPatch({ check_updates: (ev.target as HTMLInputElement).checked });
+    });
   }
 }

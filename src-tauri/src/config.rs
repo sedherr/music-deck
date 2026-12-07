@@ -1,0 +1,208 @@
+//! Persistent cross-platform user configuration (`config.json`).
+//!
+//! Resolution precedence:
+//! 1. Explicit environment variables (`MUSIC_CORE_INDEX_ROOT`, `MUSIC_CORE_URL`, etc.)
+//! 2. Persisted `config.json` in the OS config directory (`%APPDATA%\music-deck\config.json` on
+//!    Windows, `~/Library/Application Support/music-deck/config.json` on macOS,
+//!    `$XDG_CONFIG_HOME/music-deck/config.json` on Linux).
+//! 3. Auto-detected legacy `D:\Music_Index\catalog.sqlite` on Windows (`ExternalCore` mode)
+//!    so existing power-user setups continue working untouched.
+//! 4. Clean `Standalone` defaults (triggers First-Run Onboarding when no folders are configured).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogMode {
+    Standalone,
+    ExternalCore,
+}
+
+impl Default for CatalogMode {
+    fn default() -> Self {
+        Self::Standalone
+    }
+}
+
+pub fn default_global_hotkeys() -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    m.insert("previous".into(), "F9".into());
+    m.insert("toggle".into(), "F10".into());
+    m.insert("next".into(), "F11".into());
+    m
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub version: u32,
+    pub mode: CatalogMode,
+    pub library_folders: Vec<String>,
+    pub external_index_root: Option<String>,
+    pub core_url: Option<String>,
+    pub core_dir: Option<String>,
+    pub stems_root: Option<String>,
+    pub packs_root: Option<String>,
+    pub ableton_path: Option<String>,
+    pub global_hotkeys: HashMap<String, String>,
+    pub check_updates: bool,
+    pub onboarding_completed: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            mode: CatalogMode::Standalone,
+            library_folders: Vec::new(),
+            external_index_root: None,
+            core_url: None,
+            core_dir: None,
+            stems_root: None,
+            packs_root: None,
+            ableton_path: None,
+            global_hotkeys: default_global_hotkeys(),
+            check_updates: true,
+            onboarding_completed: false,
+        }
+    }
+}
+
+static STATE: OnceLock<RwLock<AppConfig>> = OnceLock::new();
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MUSIC_DECK_CONFIG_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("music-deck")
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+pub fn local_data_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MUSIC_DECK_DATA_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("music-deck")
+        .join("data")
+}
+
+fn detect_initial_config() -> AppConfig {
+    // 1. If explicit MUSIC_CORE_INDEX_ROOT env var is present, respect ExternalCore mode.
+    if let Ok(idx) = std::env::var("MUSIC_CORE_INDEX_ROOT") {
+        let trimmed = idx.trim();
+        if !trimmed.is_empty() {
+            return AppConfig {
+                mode: CatalogMode::ExternalCore,
+                external_index_root: Some(trimmed.trim_end_matches(['\\', '/']).to_string()),
+                onboarding_completed: true,
+                ..AppConfig::default()
+            };
+        }
+    }
+
+    // 2. Auto-detect existing Windows D:\Music_Index\catalog.sqlite power-user setup.
+    #[cfg(windows)]
+    {
+        let legacy_cat = paths::to_unc_path(r"D:\Music_Index\catalog.sqlite");
+        if legacy_cat.is_file() {
+            return AppConfig {
+                mode: CatalogMode::ExternalCore,
+                external_index_root: Some(paths::DEFAULT_INDEX_ROOT.to_string()),
+                stems_root: Some(paths::DEFAULT_STEMS_ROOT.to_string()),
+                packs_root: Some(paths::DEFAULT_PACKS_ROOT.to_string()),
+                onboarding_completed: true,
+                ..AppConfig::default()
+            };
+        }
+    }
+
+    // 3. Brand-new public install: clean standalone defaults.
+    AppConfig::default()
+}
+
+fn load_from_disk() -> AppConfig {
+    let path = config_file();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
+            if parsed.version == 0 {
+                parsed.version = CONFIG_VERSION;
+            }
+            return parsed;
+        }
+    }
+    detect_initial_config()
+}
+
+fn lock() -> &'static RwLock<AppConfig> {
+    STATE.get_or_init(|| RwLock::new(load_from_disk()))
+}
+
+pub fn get() -> AppConfig {
+    lock().read().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
+    cfg.version = CONFIG_VERSION;
+    // Normalize and deduplicate library folders.
+    let mut seen = std::collections::HashSet::new();
+    let mut clean_folders = Vec::new();
+    for f in cfg.library_folders.drain(..) {
+        let trimmed = f.trim().trim_end_matches(['\\', '/']).to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            clean_folders.push(trimmed);
+        }
+    }
+    cfg.library_folders = clean_folders;
+
+    let file = config_file();
+    let file_str = file.to_string_lossy().to_string();
+    let writable_target = paths::assert_writable(&file_str)?;
+    if let Some(parent) = writable_target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let tmp = writable_target.with_extension("json.tmp");
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let writable_tmp = paths::assert_writable(&tmp_str)?;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| format!("serialize config: {e}"))?;
+    fs::write(&writable_tmp, json).map_err(|e| format!("write config tmp: {e}"))?;
+    fs::rename(&writable_tmp, &writable_target).map_err(|e| format!("commit config: {e}"))?;
+
+    if let Ok(mut g) = lock().write() {
+        *g = cfg.clone();
+    }
+    Ok(cfg)
+}
+
+#[cfg(test)]
+pub fn replace_in_memory_for_test(cfg: AppConfig) {
+    if let Ok(mut g) = lock().write() {
+        *g = cfg;
+    }
+}

@@ -1,6 +1,16 @@
 // App-wide state: library, play queue, engine status and Blind Omakase session.
 
-import { api, on, type CoreStatus, type EngineStatus, type RadioStatePayload, type Track } from "./api";
+import {
+  api,
+  on,
+  type AppConfigPayload,
+  type CoreStatus,
+  type EngineStatus,
+  type RadioStatePayload,
+  type ScanProgress,
+  type Track,
+  type UpdateInfo,
+} from "./api";
 import { createLatestRunner, uiPrefs, type RowDensity } from "./dom";
 
 export type DaemonState =
@@ -29,7 +39,10 @@ export type StoreEvent =
   | "queue"
   | "radio"
   | "radio-seed"
-  | "daemon";
+  | "daemon"
+  | "config"
+  | "scan"
+  | "update";
 
 class Store extends EventTarget {
   tracks: Track[] = [];
@@ -50,6 +63,9 @@ class Store extends EventTarget {
   surpriseScope: "library" | "filter" = uiPrefs.load().surpriseScope === "filter" ? "filter" : "library";
   radio: RadioStatePayload | null = null;
   daemon: DaemonState = { status: "connecting", attempt: 1 };
+  appConfig: AppConfigPayload | null = null;
+  scanProgress: ScanProgress | null = null;
+  updateInfo: UpdateInfo | null = null;
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
   /** Human-readable description of the active Library filter (null when showing All Tracks). */
@@ -68,6 +84,13 @@ class Store extends EventTarget {
     return this.nowPlayingId != null ? this.byId.get(this.nowPlayingId) ?? null : null;
   }
 
+  /** True when running in Tier-1 Standalone mode without music-core enabled. */
+  get isStandalone(): boolean {
+    const cfg = this.appConfig?.config;
+    if (!cfg) return false;
+    return cfg.mode === "standalone" && !cfg.core_url && this.daemon.status !== "online";
+  }
+
   /** Always false: Surprise Me plays unplayed gems openly per settled /grill-me UX. */
   get blind(): boolean {
     return false;
@@ -75,6 +98,17 @@ class Store extends EventTarget {
 }
 
 export const store = new Store();
+
+export async function loadAppConfig(): Promise<AppConfigPayload | null> {
+  try {
+    const payload = await api.getAppConfig();
+    store.appConfig = payload;
+    store.emit("config");
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 export async function loadLibrary(): Promise<void> {
   const tracks = await api.listTracks();

@@ -162,6 +162,71 @@ fn surprise_me_bans_negative_poles_normalizes_prior_and_logs_release_id() {
 }
 
 #[test]
+fn standalone_indexer_writes_compatible_catalog_and_protects_user_folders() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = temp_dir("standalone_idx");
+    let music_dir = root.join("MyMusic").join("ArtistA").join("AlbumA");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+    // Seed a minimal valid FLAC header file inside the user's music folder.
+    let flac_p = music_dir.join("01 Intro.flac");
+    let mut flac_bytes = Vec::new();
+    flac_bytes.extend_from_slice(b"fLaC");
+    flac_bytes.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    let mut si = [0u8; 34];
+    let packed: u64 = (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 88_200u64;
+    si[10..18].copy_from_slice(&packed.to_be_bytes());
+    si[18..34].copy_from_slice(&[0x12; 16]);
+    flac_bytes.extend_from_slice(&si);
+    std::fs::write(&flac_p, &flac_bytes).expect("write flac");
+
+    let folder_str = root.join("MyMusic").to_string_lossy().to_string();
+    let prev_cfg = crate::config::get();
+    let mut test_cfg = crate::config::AppConfig::default();
+    test_cfg.mode = crate::config::CatalogMode::Standalone;
+    test_cfg.library_folders = vec![folder_str.clone()];
+    crate::config::replace_in_memory_for_test(test_cfg);
+
+    // Every configured user music folder must be strictly write-blocked.
+    assert!(paths::is_read_only_root(&flac_p.to_string_lossy()));
+    assert!(paths::assert_writable(&music_dir.join("catalog.sqlite").to_string_lossy()).is_err());
+
+    // Run standalone indexer into data_dir and read back via strictly read-only Catalog::open.
+    let cat_path = data_dir.join("catalog.sqlite").to_string_lossy().to_string();
+    let covers_path = data_dir.join("covers").to_string_lossy().to_string();
+    let prog = crate::db::indexer::index_folders_at(&[folder_str], &cat_path, &covers_path, |_| {})
+        .expect("index_folders_at");
+    assert_eq!(prog.phase, "done");
+    assert_eq!(prog.added, 1);
+
+    let prev_env = std::env::var("MUSIC_CORE_INDEX_ROOT").ok();
+    std::env::set_var("MUSIC_CORE_INDEX_ROOT", data_dir.to_string_lossy().as_ref());
+    let cat = Catalog::open().expect("Catalog::open on standalone db");
+    match prev_env {
+        Some(v) => std::env::set_var("MUSIC_CORE_INDEX_ROOT", v),
+        None => std::env::remove_var("MUSIC_CORE_INDEX_ROOT"),
+    }
+    let tracks = cat.tracks().expect("list standalone tracks");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].id, format!("flac_{}", "12".repeat(16)));
+    assert_eq!(tracks[0].sample_rate, Some(44_100));
+    assert_eq!(tracks[0].bit_depth, Some(16));
+    assert_eq!(tracks[0].duration_ms, Some(2000));
+    drop(cat);
+
+    // ExternalCore mode must refuse standalone indexer writes.
+    let mut ext_cfg = crate::config::AppConfig::default();
+    ext_cfg.mode = crate::config::CatalogMode::ExternalCore;
+    crate::config::replace_in_memory_for_test(ext_cfg);
+    assert!(crate::db::indexer::run_standalone_scan(|_| {}).is_err());
+
+    crate::config::replace_in_memory_for_test(prev_cfg);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn telemetry_recently_played_and_clipped_roulette_window() {
     let dir = std::env::temp_dir().join(format!("music_deck_track_a_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
