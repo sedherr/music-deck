@@ -104,10 +104,39 @@ export class ScoutView {
       this.render();
     });
 
-    store.sub("nowplaying", () => this.render());
-    store.sub("status", () => this.render());
+    store.sub("nowplaying", () => this.syncPlayState());
+    store.sub("status", () => this.syncPlayState());
     store.sub("tracks", () => {
       if (this.loadedOnce) void this.loadSnapshot();
+    });
+  }
+
+  /** Patches play/pause state in-place without rebuilding DOM or resetting scroll. */
+  private syncPlayState() {
+    if (!this.root) return;
+    this.root.querySelectorAll<HTMLElement>(".scout-card[data-item-id]").forEach((card) => {
+      const id = card.dataset.itemId!;
+      const playing = this.isItemPlaying(id);
+      const loading = this.loadingPreviewId === id;
+      card.classList.toggle("is-playing", playing);
+      const btn = card.querySelector<HTMLButtonElement>("[data-play]");
+      if (btn) {
+        btn.classList.toggle("is-active", playing);
+        btn.setAttribute("aria-label", playing ? "Pause preview" : "Play preview");
+        btn.innerHTML = loading ? "…" : playing ? icons.pause : icons.play;
+      }
+    });
+    this.root.querySelectorAll<HTMLElement>(".scout-card[data-want-id]").forEach((card) => {
+      const id = card.dataset.wantId!;
+      const playing = this.isItemPlaying(id);
+      const loading = this.loadingPreviewId === id;
+      card.classList.toggle("is-playing", playing);
+      const btn = card.querySelector<HTMLButtonElement>("[data-want-play]");
+      if (btn) {
+        btn.classList.toggle("is-active", playing);
+        btn.setAttribute("aria-label", playing ? "Pause preview" : "Play preview");
+        btn.innerHTML = loading ? "…" : playing ? icons.pause : icons.play;
+      }
     });
   }
 
@@ -179,7 +208,7 @@ export class ScoutView {
       return;
     }
     this.loadingPreviewId = itemId;
-    this.render();
+    this.syncPlayState();
     try {
       const res = await api.scoutPlayPreview({
         itemId,
@@ -197,7 +226,7 @@ export class ScoutView {
       toast(`${e}`, "error");
     } finally {
       if (this.loadingPreviewId === itemId) this.loadingPreviewId = null;
-      this.render();
+      this.syncPlayState();
     }
   }
 
@@ -256,6 +285,7 @@ export class ScoutView {
 
   private render() {
     if (!this.root) return;
+    const prevScroll = this.root.querySelector<HTMLElement>("#scout-body")?.scrollTop ?? 0;
     const newDrops = this.snapshot.items.filter((i) => i.kind === "new_drop");
     const similar = this.snapshot.items.filter((i) => i.kind === "similar_artist");
     const wanted = this.snapshot.wantlist.filter((w) => w.status !== "acquired");
@@ -330,6 +360,8 @@ export class ScoutView {
     `;
 
     this.bindEvents(wantLookup);
+    const body = this.root.querySelector<HTMLElement>("#scout-body");
+    if (body && prevScroll > 0) body.scrollTop = prevScroll;
   }
 
   private renderContent(
