@@ -103,3 +103,11 @@ test("Track B: Cross-platform Cargo gating, standalone onboarding, Tier-2 opt-in
   assert.match(mainTs, /mountTier2Gate/, "main.ts must mount calm Tier-2 opt-in gates");
   assert.match(mainTs, /OnboardingModal/, "main.ts must wire First-Run OnboardingModal");
 });
+
+test("Track B layout guard: .view must remain position:absolute inset:0 with no position:relative override", () => {
+  const css = read("src/styles.css");
+  const viewRules = [...css.matchAll(/(?:^|\n)\.view\s*\{([^}]*)\}/g)];
+  assert.equal(viewRules.length, 1, `Expected exactly 1 .view {} rule in src/styles.css, found ${viewRules.length}`);
+  assert.match(viewRules[0][1], /position:\s*absolute/, ".view must stay position: absolute");
+  assert.match(viewRules[0][1], /inset:\s*0/, ".view must stay inset: 0");
+});
