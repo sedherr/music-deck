@@ -138,8 +138,7 @@ pub fn to_unc_path(input: &str) -> PathBuf {
     #[cfg(not(windows))]
     {
         if !(s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
-            && !s.starts_with(r"\\?\")
-            && !s.starts_with(r"\\.\")
+            && !s.starts_with(r"\\")
         {
             let norm = normalize_posix(&s);
             return PathBuf::from(norm);
