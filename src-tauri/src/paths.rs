@@ -108,12 +108,12 @@ pub fn read_only_roots() -> Vec<String> {
     }
     if let Some(raw) = env_override("MUSIC_CORE_RAW_ROOT") {
         roots.push(raw);
-    } else if cfg!(windows) {
+    } else {
         roots.push(DEFAULT_RAW_ROOT.to_string());
     }
     if let Some(canon) = env_override("MUSIC_CORE_CANONICAL_ROOT") {
         roots.push(canon);
-    } else if cfg!(windows) {
+    } else {
         roots.push(DEFAULT_CANONICAL_ROOT.to_string());
     }
     roots

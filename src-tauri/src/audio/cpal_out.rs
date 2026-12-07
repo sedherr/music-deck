@@ -243,6 +243,10 @@ impl AudioOutput {
         true
     }
 
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
         self.playing.store(true, Ordering::Release);
         self.started = true;
