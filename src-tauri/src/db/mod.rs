@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod indexer;
 pub mod playlists;
+pub mod taste;
 pub mod telemetry;
 
 use rusqlite::types::ValueRef;

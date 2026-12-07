@@ -482,23 +482,28 @@ export function initStoreEvents(): void {
   });
   on("audio://track-started", (e) => {
     store.nowPlayingId = e.trackId;
+    const isScoutPreview = e.trackId.startsWith("scout_preview:");
     if (!store.byId.has(e.trackId) && e.title) {
       store.ephemeralTrack = {
         id: e.trackId,
         title: e.title,
-        artist: e.artist || "Sample Jar",
-        album: "Ableton Roulette",
+        artist: e.artist || (isScoutPreview ? "Release Scout" : "Sample Jar"),
+        album: isScoutPreview ? "Release Scout Preview" : "Ableton Roulette",
       };
     } else {
       store.ephemeralTrack = null;
     }
     store.positionMs = 0;
     store.durationMs = store.byId.get(e.trackId)?.duration_ms ?? null;
-    const idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));
-    if (idx >= 0) store.queueIndex = idx;
-    else {
-      store.queue = [e.trackId];
-      store.queueIndex = 0;
+    if (!isScoutPreview) {
+      const idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));
+      if (idx >= 0) store.queueIndex = idx;
+      else {
+        store.queue = [e.trackId];
+        store.queueIndex = 0;
+      }
+      syncQueueNext();
+      store.emit("queue");
     }
     if (e.omakaseSession) {
       if (!store.omakase || store.omakase.sessionId !== e.omakaseSession) {
@@ -514,8 +519,6 @@ export function initStoreEvents(): void {
     } else if (store.omakase && store.omakase.trackId !== e.trackId) {
       store.omakase = null;
     }
-    syncQueueNext();
-    store.emit("queue");
     store.emit("nowplaying");
   });
   on("audio://track-ended", (e) => {
@@ -524,7 +527,7 @@ export function initStoreEvents(): void {
       t.play_count += 1;
       store.emit("tracks-meta");
     }
-    if (e.completed && store.status?.mode !== "32f DJ") {
+    if (e.completed && store.status?.mode !== "32f DJ" && !e.trackId.startsWith("scout_preview:")) {
       const endedId = e.trackId;
       window.setTimeout(() => {
         if (store.nowPlayingId !== endedId || store.status?.playing) return;

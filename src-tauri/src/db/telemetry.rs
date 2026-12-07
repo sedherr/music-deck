@@ -41,6 +41,56 @@ pub struct RecentPlayItem {
     pub completion_ratio: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlayBehaviorStat {
+    pub plays: i64,
+    pub completed_plays: i64,
+    pub early_skips: i64,
+    pub completion_sum: f64,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ScoutItem {
+    pub item_id: String,
+    pub source: String,
+    pub kind: String,
+    pub artist: String,
+    pub title: String,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    pub cover_url: Option<String>,
+    pub external_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub seed_reason: String,
+    pub score: f64,
+    pub fetched_at: String,
+    pub dismissed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct WantlistItem {
+    pub want_id: String,
+    pub artist: String,
+    pub title: String,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    pub cover_url: Option<String>,
+    pub external_url: Option<String>,
+    pub source: String,
+    pub status: String,
+    pub matched_release_id: Option<String>,
+    pub added_at: String,
+    pub acquired_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ScoutMute {
+    pub kind: String,
+    pub name_norm: String,
+    pub display_name: String,
+    pub created_at: String,
+}
+
 const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS play_events (
     event_id        TEXT PRIMARY KEY,
@@ -81,6 +131,47 @@ CREATE TABLE IF NOT EXISTS track_ratings (
     stars      REAL NOT NULL CHECK (stars >= 0.0 AND stars <= 5.0),
     source     TEXT NOT NULL DEFAULT 'manual',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scout_items (
+    item_id      TEXT PRIMARY KEY,
+    source       TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    artist       TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    label        TEXT,
+    release_date TEXT,
+    cover_url    TEXT,
+    external_url TEXT,
+    preview_url  TEXT,
+    seed_reason  TEXT NOT NULL,
+    score        REAL NOT NULL DEFAULT 0.0,
+    fetched_at   TEXT NOT NULL,
+    dismissed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scout_items_kind ON scout_items(kind, score DESC);
+
+CREATE TABLE IF NOT EXISTS scout_wantlist (
+    want_id            TEXT PRIMARY KEY,
+    artist             TEXT NOT NULL,
+    title              TEXT NOT NULL,
+    label              TEXT,
+    release_date       TEXT,
+    cover_url          TEXT,
+    external_url       TEXT,
+    source             TEXT NOT NULL DEFAULT 'scout',
+    status             TEXT NOT NULL DEFAULT 'wanted',
+    matched_release_id TEXT,
+    added_at           TEXT NOT NULL,
+    acquired_at        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS scout_mutes (
+    kind         TEXT NOT NULL,
+    name_norm    TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (kind, name_norm)
 );
 "#;
 
@@ -379,6 +470,280 @@ impl Telemetry {
             self.rate_track(tid, Some(stars), "omakase")?;
         }
         Ok(track_id)
+    }
+
+    pub fn play_behavior_stats(&self) -> Result<HashMap<String, PlayBehaviorStat>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT track_id,
+                        COUNT(*) AS plays,
+                        SUM(CASE WHEN completion_ratio >= 0.75 THEN 1 ELSE 0 END) AS completed,
+                        SUM(CASE WHEN skipped_at_ms IS NOT NULL AND skipped_at_ms < 20000 AND completion_ratio < 0.25 THEN 1 ELSE 0 END) AS early_skips,
+                        SUM(COALESCE(completion_ratio, 0.0)) AS comp_sum
+                 FROM play_events
+                 WHERE listen_mode != 'verify'
+                 GROUP BY track_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    PlayBehaviorStat {
+                        plays: r.get(1)?,
+                        completed_plays: r.get(2)?,
+                        early_skips: r.get(3)?,
+                        completion_sum: r.get(4)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for r in rows.flatten() {
+            out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
+    pub fn omakase_ratings(&self) -> Result<HashMap<String, i64>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT track_id, post_reveal_rating
+                 FROM omakase_sessions
+                 WHERE post_reveal_rating IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for r in rows.flatten() {
+            out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
+    /// Replaces the active (non-dismissed) Scout feed with a fresh batch while
+    /// preserving `dismissed_at IS NOT NULL` rows so dismissed releases stay hidden.
+    pub fn replace_scout_items(&self, items: &[ScoutItem]) -> Result<usize, String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM scout_items WHERE dismissed_at IS NULL", [])
+            .map_err(|e| e.to_string())?;
+        let mut n = 0usize;
+        for it in items {
+            let changed = tx
+                .execute(
+                    "INSERT INTO scout_items
+                        (item_id, source, kind, artist, title, label, release_date, cover_url, external_url, preview_url, seed_reason, score, fetched_at, dismissed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)
+                     ON CONFLICT(item_id) DO NOTHING",
+                    params![
+                        it.item_id,
+                        it.source,
+                        it.kind,
+                        it.artist,
+                        it.title,
+                        it.label,
+                        it.release_date,
+                        it.cover_url,
+                        it.external_url,
+                        it.preview_url,
+                        it.seed_reason,
+                        it.score,
+                        it.fetched_at,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            n += changed;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(n)
+    }
+
+    pub fn update_scout_preview_url(&self, item_id: &str, preview_url: &str, cover_url: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE scout_items
+                 SET preview_url = ?2, cover_url = COALESCE(cover_url, ?3)
+                 WHERE item_id = ?1",
+                params![item_id, preview_url, cover_url],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_scout_items(&self) -> Result<Vec<ScoutItem>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT item_id, source, kind, artist, title, label, release_date,
+                        cover_url, external_url, preview_url, seed_reason, score, fetched_at, dismissed_at
+                 FROM scout_items
+                 WHERE dismissed_at IS NULL
+                 ORDER BY score DESC, release_date DESC, fetched_at DESC
+                 LIMIT 200",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(ScoutItem {
+                    item_id: r.get(0)?,
+                    source: r.get(1)?,
+                    kind: r.get(2)?,
+                    artist: r.get(3)?,
+                    title: r.get(4)?,
+                    label: r.get(5)?,
+                    release_date: r.get(6)?,
+                    cover_url: r.get(7)?,
+                    external_url: r.get(8)?,
+                    preview_url: r.get(9)?,
+                    seed_reason: r.get(10)?,
+                    score: r.get(11)?,
+                    fetched_at: r.get(12)?,
+                    dismissed_at: r.get(13)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn dismiss_scout_item(&self, item_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE scout_items SET dismissed_at = ?2 WHERE item_id = ?1",
+                params![item_id, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn mute_scout_entity(&self, kind: &str, name_norm: &str, display_name: &str) -> Result<(), String> {
+        let k = if kind == "label" { "label" } else { "artist" };
+        self.conn
+            .execute(
+                "INSERT INTO scout_mutes (kind, name_norm, display_name, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(kind, name_norm) DO UPDATE SET display_name = excluded.display_name",
+                params![k, name_norm, display_name, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn unmute_scout_entity(&self, kind: &str, name_norm: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM scout_mutes WHERE kind = ?1 AND name_norm = ?2",
+                params![kind, name_norm],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_scout_mutes(&self) -> Result<Vec<ScoutMute>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT kind, name_norm, display_name, created_at FROM scout_mutes ORDER BY created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(ScoutMute {
+                    kind: r.get(0)?,
+                    name_norm: r.get(1)?,
+                    display_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn add_to_wantlist(&self, item: &WantlistItem) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO scout_wantlist
+                    (want_id, artist, title, label, release_date, cover_url, external_url, source, status, matched_release_id, added_at, acquired_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(want_id) DO UPDATE SET
+                    label = COALESCE(excluded.label, scout_wantlist.label),
+                    release_date = COALESCE(excluded.release_date, scout_wantlist.release_date),
+                    cover_url = COALESCE(excluded.cover_url, scout_wantlist.cover_url),
+                    external_url = COALESCE(excluded.external_url, scout_wantlist.external_url)",
+                params![
+                    item.want_id,
+                    item.artist,
+                    item.title,
+                    item.label,
+                    item.release_date,
+                    item.cover_url,
+                    item.external_url,
+                    item.source,
+                    item.status,
+                    item.matched_release_id,
+                    item.added_at,
+                    item.acquired_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_from_wantlist(&self, want_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM scout_wantlist WHERE want_id = ?1", params![want_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_wantlist(&self) -> Result<Vec<WantlistItem>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT want_id, artist, title, label, release_date, cover_url, external_url,
+                        source, status, matched_release_id, added_at, acquired_at
+                 FROM scout_wantlist
+                 ORDER BY CASE status WHEN 'wanted' THEN 0 ELSE 1 END, added_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(WantlistItem {
+                    want_id: r.get(0)?,
+                    artist: r.get(1)?,
+                    title: r.get(2)?,
+                    label: r.get(3)?,
+                    release_date: r.get(4)?,
+                    cover_url: r.get(5)?,
+                    external_url: r.get(6)?,
+                    source: r.get(7)?,
+                    status: r.get(8)?,
+                    matched_release_id: r.get(9)?,
+                    added_at: r.get(10)?,
+                    acquired_at: r.get(11)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn mark_wantlist_acquired(&self, want_id: &str, matched_release_id: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE scout_wantlist
+                 SET status = 'acquired', matched_release_id = COALESCE(?2, matched_release_id), acquired_at = COALESCE(acquired_at, ?3)
+                 WHERE want_id = ?1 AND status != 'acquired'",
+                params![want_id, matched_release_id, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn last_scout_fetch_at(&self) -> Result<Option<String>, String> {
+        self.conn
+            .query_row("SELECT MAX(fetched_at) FROM scout_items", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
     }
 
     pub fn probe_write(&self, run_id: &str, seq: usize) -> rusqlite::Result<()> {

@@ -19,6 +19,7 @@ export type ActionId =
   | "tab_galaxy"
   | "tab_radio"
   | "tab_jar"
+  | "tab_scout"
   | "undo"
   | "show_hotkeys";
 
@@ -41,6 +42,7 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
   { id: "tab_galaxy", label: "3D Galaxy tab", group: "Navigation & Workbench", defaultChord: "Mod+2", allowInInput: true },
   { id: "tab_radio", label: "DJ Mode tab", group: "Navigation & Workbench", defaultChord: "Mod+3", allowInInput: true },
   { id: "tab_jar", label: "Sample Jar tab", group: "Navigation & Workbench", defaultChord: "Mod+4", allowInInput: true },
+  { id: "tab_scout", label: "Release Scout tab", group: "Navigation & Workbench", defaultChord: "Mod+5", allowInInput: true },
   { id: "locate_playing", label: "Locate playing track", group: "Navigation & Workbench", defaultChord: "Mod+L", allowInInput: true },
   { id: "toggle_drawer", label: "Toggle Queue / Inspector drawer", group: "Navigation & Workbench", defaultChord: "Mod+]", allowInInput: true },
   { id: "open_settings", label: "Open Settings", group: "Navigation & Workbench", defaultChord: "Mod+,", allowInInput: true },

@@ -32,6 +32,7 @@ import { LibraryView } from "./views/LibraryView";
 import { OnboardingModal } from "./views/OnboardingModal";
 import { RadioView } from "./views/RadioView";
 import { SampleJarView } from "./views/SampleJarView";
+import { ScoutView } from "./views/ScoutView";
 import { SettingsController } from "./views/SettingsDialog";
 import { mountTier2Gate } from "./views/Tier2Gate";
 
@@ -49,6 +50,7 @@ app.innerHTML = `
     <button type="button" role="tab" class="tab" id="tab-galaxy" aria-selected="false" aria-controls="view-galaxy" tabindex="-1">3D Galaxy</button>
     <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">DJ Mode</button>
     <button type="button" role="tab" class="tab" id="tab-jar" aria-selected="false" aria-controls="view-jar" tabindex="-1">Sample Jar</button>
+    <button type="button" role="tab" class="tab" id="tab-scout" aria-selected="false" aria-controls="view-scout" tabindex="-1">Scout</button>
   </nav>
   <div class="search" role="search">
     <span class="search-icon">${icons.search}</span>
@@ -74,6 +76,7 @@ app.innerHTML = `
   <div class="view" id="view-galaxy" role="tabpanel" aria-labelledby="tab-galaxy" hidden></div>
   <div class="view" id="view-radio" role="tabpanel" aria-labelledby="tab-radio" hidden></div>
   <div class="view" id="view-jar" role="tabpanel" aria-labelledby="tab-jar" hidden></div>
+  <div class="view" id="view-scout" role="tabpanel" aria-labelledby="tab-scout" hidden></div>
 </main>
 
 <footer class="player" aria-label="Player">
@@ -158,6 +161,16 @@ const radio = new RadioView();
 radio.mount($("#view-radio"));
 const sampleJar = new SampleJarView();
 sampleJar.mount($("#view-jar"));
+const scout = new ScoutView({
+  onJumpToLibrary: (q) => {
+    selectTab(tabs[0]);
+    const inp = $<HTMLInputElement>("#search-input");
+    inp.value = q;
+    inp.focus();
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  },
+});
+scout.mount($("#view-scout"));
 store.sub("radio-seed", () => selectTab(tabs[2]));
 
 const settings = new SettingsController((issueCount) => {
@@ -233,6 +246,7 @@ function selectTab(tab: HTMLButtonElement, persist = true) {
   drawerBtn.hidden = tab !== tabs[0];
   galaxy.setActive(tab === tabs[1]);
   if (tab === tabs[3]) sampleJar.onShow();
+  if (tab === tabs[4]) scout.onShow();
   if (persist) {
     const idx = tabs.indexOf(tab);
     if (idx >= 0) uiPrefs.save({ activeTab: idx });
@@ -1228,6 +1242,10 @@ document.addEventListener("keydown", (e) => {
     case "tab_jar":
       e.preventDefault();
       selectTab(tabs[3]);
+      break;
+    case "tab_scout":
+      e.preventDefault();
+      selectTab(tabs[4]);
       break;
     case "undo":
       if (triggerLastUndo()) e.preventDefault();

@@ -332,7 +332,7 @@ struct Engine {
 }
 
 pub fn is_ephemeral_pack_id(track_id: &str) -> bool {
-    track_id.starts_with("pack:")
+    track_id.starts_with("pack:") || track_id.starts_with("scout_preview:")
 }
 
 fn out_channels(src: usize) -> usize {
@@ -2205,6 +2205,7 @@ mod tests {
     #[test]
     fn ephemeral_pack_id_skips_telemetry() {
         assert!(is_ephemeral_pack_id(r"pack:D:\Ableton_Roulette_Packs\test\preview_mix.flac"));
+        assert!(is_ephemeral_pack_id("scout_preview:0123456789abcdef"));
         assert!(!is_ephemeral_pack_id("abc123def456"));
     }
 }

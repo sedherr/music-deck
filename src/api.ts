@@ -360,6 +360,86 @@ export interface UpdateInfo {
   note: string | null;
 }
 
+export interface TasteSeed {
+  name: string;
+  score: number;
+  plays: number;
+  avg_completion: number;
+  likes: number;
+  track_count: number;
+}
+
+export interface TasteProfile {
+  top_artists: TasteSeed[];
+  top_labels: TasteSeed[];
+  top_genres: TasteSeed[];
+  avoided_artists: string[];
+  signal_source: string;
+  total_play_events: number;
+}
+
+export interface ScoutItem {
+  item_id: string;
+  source: string;
+  kind: string;
+  artist: string;
+  title: string;
+  label: string | null;
+  release_date: string | null;
+  cover_url: string | null;
+  external_url: string | null;
+  preview_url: string | null;
+  seed_reason: string;
+  score: number;
+  fetched_at: string;
+  dismissed_at: string | null;
+}
+
+export interface WantlistItem {
+  want_id: string;
+  artist: string;
+  title: string;
+  label: string | null;
+  release_date: string | null;
+  cover_url: string | null;
+  external_url: string | null;
+  source: string;
+  status: string;
+  matched_release_id: string | null;
+  added_at: string;
+  acquired_at: string | null;
+}
+
+export interface ScoutMute {
+  kind: string;
+  name_norm: string;
+  display_name: string;
+  created_at: string;
+}
+
+export interface ScoutProgress {
+  phase: string;
+  done: number;
+  total: number;
+  message: string;
+  found: number;
+}
+
+export interface ScoutSnapshot {
+  items: ScoutItem[];
+  wantlist: WantlistItem[];
+  mutes: ScoutMute[];
+  last_fetched_at: string | null;
+  refreshing: boolean;
+}
+
+export interface PreviewResolved {
+  local_path: string;
+  track_id: string;
+  preview_url: string;
+  cover_url: string | null;
+}
+
 export interface Playlist {
   id: string;
   name: string;
@@ -432,6 +512,7 @@ export interface EventMap {
   "core://error": string;
   "indexer://progress": ScanProgress;
   "library://updated": ScanProgress;
+  "scout://progress": ScoutProgress;
 }
 
 export type Unlisten = () => void;
@@ -519,6 +600,46 @@ export const api = {
   getScanStatus: () => backend.call<boolean>("get_scan_status"),
   detectAiReadiness: () => backend.call<AiReadiness>("detect_ai_readiness"),
   checkForUpdates: () => backend.call<UpdateInfo>("check_for_updates"),
+  getTasteProfile: () => backend.call<TasteProfile>("get_taste_profile"),
+  scoutSnapshot: () => backend.call<ScoutSnapshot>("scout_snapshot"),
+  scoutRefresh: (chaos = 0.5) => backend.call<ScoutSnapshot>("scout_refresh", { chaos }),
+  scoutPlayPreview: (args: {
+    itemId: string;
+    artist: string;
+    title: string;
+    existingPreviewUrl?: string | null;
+  }) =>
+    backend.call<PreviewResolved>("scout_play_preview", {
+      itemId: args.itemId,
+      artist: args.artist,
+      title: args.title,
+      existingPreviewUrl: args.existingPreviewUrl ?? null,
+    }),
+  scoutDismissItem: (itemId: string) => backend.call<void>("scout_dismiss_item", { itemId }),
+  scoutMuteEntity: (kind: "artist" | "label", name: string) =>
+    backend.call<ScoutSnapshot>("scout_mute_entity", { kind, name }),
+  scoutUnmuteEntity: (kind: "artist" | "label", nameNorm: string) =>
+    backend.call<ScoutMute[]>("scout_unmute_entity", { kind, nameNorm }),
+  scoutWantlistAdd: (args: {
+    artist: string;
+    title: string;
+    label?: string | null;
+    releaseDate?: string | null;
+    coverUrl?: string | null;
+    externalUrl?: string | null;
+    source?: string | null;
+  }) =>
+    backend.call<WantlistItem[]>("scout_wantlist_add", {
+      artist: args.artist,
+      title: args.title,
+      label: args.label ?? null,
+      releaseDate: args.releaseDate ?? null,
+      coverUrl: args.coverUrl ?? null,
+      externalUrl: args.externalUrl ?? null,
+      source: args.source ?? null,
+    }),
+  scoutWantlistRemove: (wantId: string) => backend.call<WantlistItem[]>("scout_wantlist_remove", { wantId }),
+  openExternalUrl: (url: string) => backend.call<void>("open_external_url", { url }),
 };
 
 // ---------------------------------------------------------------------------- preview
@@ -1418,6 +1539,43 @@ function createPreviewBackend(): Backend {
       release_url: null,
       note: "Browser preview",
     }),
+    get_taste_profile: (): TasteProfile => ({
+      top_artists: [],
+      top_labels: [],
+      top_genres: [],
+      avoided_artists: [],
+      signal_source: "catalog_cold_start",
+      total_play_events: 0,
+    }),
+    scout_snapshot: (): ScoutSnapshot => ({
+      items: [],
+      wantlist: [],
+      mutes: [],
+      last_fetched_at: null,
+      refreshing: false,
+    }),
+    scout_refresh: (): ScoutSnapshot => ({
+      items: [],
+      wantlist: [],
+      mutes: [],
+      last_fetched_at: new Date().toISOString(),
+      refreshing: false,
+    }),
+    scout_play_preview: () => {
+      throw new Error("Preview streaming requires the desktop app");
+    },
+    scout_dismiss_item: () => undefined,
+    scout_mute_entity: (): ScoutSnapshot => ({
+      items: [],
+      wantlist: [],
+      mutes: [],
+      last_fetched_at: null,
+      refreshing: false,
+    }),
+    scout_unmute_entity: () => [],
+    scout_wantlist_add: () => [],
+    scout_wantlist_remove: () => [],
+    open_external_url: () => undefined,
   };
 
   return {

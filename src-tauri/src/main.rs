@@ -8,11 +8,14 @@ mod core_client;
 mod db;
 mod hotkeys;
 mod paths;
+mod scout;
 mod verify;
 #[cfg(test)]
 mod invariants_test;
 
 use std::sync::mpsc;
+
+use tauri::Manager;
 
 use commands::AppState;
 
@@ -71,6 +74,12 @@ fn main() {
             }
             core.spawn_boot(handle.clone());
             hotkeys::spawn(handle);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.center();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -128,6 +137,16 @@ fn main() {
             commands::get_scan_status,
             commands::detect_ai_readiness,
             commands::check_for_updates,
+            commands::get_taste_profile,
+            commands::scout_snapshot,
+            commands::scout_refresh,
+            commands::scout_play_preview,
+            commands::scout_dismiss_item,
+            commands::scout_mute_entity,
+            commands::scout_unmute_entity,
+            commands::scout_wantlist_add,
+            commands::scout_wantlist_remove,
+            commands::open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")

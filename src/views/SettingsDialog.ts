@@ -712,6 +712,13 @@ export class SettingsController {
             </div>
           </label>
           <label class="settings-field" style="margin-top:8px">
+            <span class="settings-label">music-core Checkout Folder (optional, for auto-start)</span>
+            <div class="settings-row-inline">
+              <input type="text" id="set-core-dir" class="settings-input" value="${esc(cfg?.core_dir ?? "")}" placeholder="e.g. C:\\path\\to\\music-core (or set MUSIC_CORE_DIR)" />
+              <button type="button" id="set-pick-core-dir" class="settings-btn">Browse…</button>
+            </div>
+          </label>
+          <label class="settings-field" style="margin-top:8px">
             <span class="settings-label">music-core Server URL (optional)</span>
             <input type="text" id="set-core-url" class="settings-input" value="${esc(cfg?.core_url ?? "")}" placeholder="Leave blank for default local server" />
           </label>
@@ -757,13 +764,23 @@ export class SettingsController {
       }
     });
 
+    body.querySelector("#set-pick-core-dir")?.addEventListener("click", async () => {
+      const picked = await api.pickMusicFolder().catch(() => null);
+      if (picked) {
+        const inp = body.querySelector<HTMLInputElement>("#set-core-dir");
+        if (inp) inp.value = picked;
+      }
+    });
+
     body.querySelector("#set-save-core")?.addEventListener("click", async () => {
       const extRoot = body.querySelector<HTMLInputElement>("#set-ext-root")?.value.trim() || null;
+      const coreDir = body.querySelector<HTMLInputElement>("#set-core-dir")?.value.trim() || null;
       const coreUrl = body.querySelector<HTMLInputElement>("#set-core-url")?.value.trim() || null;
       const ok = await this.saveConfigPatch({
         external_index_root: extRoot,
+        core_dir: coreDir,
         core_url: coreUrl,
-        mode: extRoot || coreUrl ? "external_core" : cfg?.mode ?? "standalone",
+        mode: extRoot || coreDir || coreUrl ? "external_core" : cfg?.mode ?? "standalone",
       });
       if (ok) {
         toast("Engine settings saved");
