@@ -140,6 +140,7 @@ fn main() {
             commands::get_taste_profile,
             commands::scout_snapshot,
             commands::scout_refresh,
+            commands::scout_rabbit_hole,
             commands::scout_play_preview,
             commands::scout_dismiss_item,
             commands::scout_mute_entity,

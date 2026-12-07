@@ -602,7 +602,21 @@ export const api = {
   checkForUpdates: () => backend.call<UpdateInfo>("check_for_updates"),
   getTasteProfile: () => backend.call<TasteProfile>("get_taste_profile"),
   scoutSnapshot: () => backend.call<ScoutSnapshot>("scout_snapshot"),
-  scoutRefresh: (chaos = 0.5) => backend.call<ScoutSnapshot>("scout_refresh", { chaos }),
+  scoutRefresh: (chaos = 0.5, reroll = false) => backend.call<ScoutSnapshot>("scout_refresh", { chaos, reroll }),
+  scoutRabbitHole: (args: {
+    artist: string;
+    title: string;
+    label?: string | null;
+    seedReason?: string | null;
+    chaos?: number;
+  }) =>
+    backend.call<ScoutSnapshot>("scout_rabbit_hole", {
+      artist: args.artist,
+      title: args.title,
+      label: args.label ?? null,
+      seedReason: args.seedReason ?? null,
+      chaos: args.chaos ?? 0.5,
+    }),
   scoutPlayPreview: (args: {
     itemId: string;
     artist: string;
@@ -1555,6 +1569,13 @@ function createPreviewBackend(): Backend {
       refreshing: false,
     }),
     scout_refresh: (): ScoutSnapshot => ({
+      items: [],
+      wantlist: [],
+      mutes: [],
+      last_fetched_at: new Date().toISOString(),
+      refreshing: false,
+    }),
+    scout_rabbit_hole: (): ScoutSnapshot => ({
       items: [],
       wantlist: [],
       mutes: [],

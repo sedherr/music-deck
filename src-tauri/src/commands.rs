@@ -19,7 +19,7 @@ use crate::db::playlists::{self, Playlist};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
 use crate::paths::{catalog_db, telemetry_db};
-use crate::scout::{self, PreviewResolved, ScoutRefreshInput, ScoutSnapshot};
+use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
 
 type R<T> = Result<T, String>;
 
@@ -30,6 +30,7 @@ pub struct AppState {
     pub core: CoreClient,
     pub log: Mutex<Vec<Value>>,
     pub scout_busy: AtomicBool,
+    pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AppState {
@@ -41,6 +42,7 @@ impl AppState {
             core,
             log: Mutex::new(Vec::new()),
             scout_busy: AtomicBool::new(false),
+            last_scout_seeds: Mutex::new(std::collections::HashSet::new()),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -1409,7 +1411,12 @@ pub fn scout_snapshot(state: State<AppState>) -> R<ScoutSnapshot> {
 }
 
 #[tauri::command]
-pub async fn scout_refresh(app: AppHandle, state: State<'_, AppState>, chaos: Option<f64>) -> R<ScoutSnapshot> {
+pub async fn scout_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chaos: Option<f64>,
+    reroll: Option<bool>,
+) -> R<ScoutSnapshot> {
     if state
         .scout_busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1426,8 +1433,13 @@ pub async fn scout_refresh(app: AppHandle, state: State<'_, AppState>, chaos: Op
     }
     let _guard = BusyGuard(&state.scout_busy);
 
-    // 1. Snapshot taste, owned catalog, mutes, and previous batch synchronously (never hold Mutex across await).
+    // 1. Snapshot taste, owned catalog, mutes, previous items, and previous seeds synchronously.
     let tracks = state.with_catalog(|c| c.tracks()).unwrap_or_default();
+    let prev_seeds = state
+        .last_scout_seeds
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
     let (profile, muted_artists, muted_labels, prev_item_ids) = state.with_telemetry(|t| {
         let _ = scout::reconcile_wantlist(t, &tracks);
         let prof = taste::compute_taste_profile(&tracks, t)?;
@@ -1456,10 +1468,98 @@ pub async fn scout_refresh(app: AppHandle, state: State<'_, AppState>, chaos: Op
     let owned_artists = scout::owned_artist_set(&tracks);
 
     // 2. Run external discovery lock-free.
-    let items = scout::run_scout_refresh(
+    let res = scout::run_scout_refresh(
         Some(&app),
         ScoutRefreshInput {
             profile,
+            owned_releases,
+            owned_artists,
+            muted_artists,
+            muted_labels,
+            prev_item_ids,
+            prev_seeds,
+            chaos: chaos.unwrap_or(0.5),
+            reroll: reroll.unwrap_or(false),
+        },
+    )
+    .await?;
+
+    if let Ok(mut g) = state.last_scout_seeds.lock() {
+        *g = res.used_seeds.into_iter().collect();
+    }
+
+    // 3. Replace active view in one brief transaction (preserves dismissed_at rows & wantlist).
+    state.with_telemetry(|t| {
+        if !res.items.is_empty() {
+            t.replace_scout_items(&res.items)?;
+        }
+        let _ = scout::reconcile_wantlist(t, &tracks);
+        Ok(ScoutSnapshot {
+            items: t.list_scout_items()?,
+            wantlist: t.list_wantlist()?,
+            mutes: t.list_scout_mutes()?,
+            last_fetched_at: t.last_scout_fetch_at()?,
+            refreshing: false,
+        })
+    })
+}
+
+#[tauri::command]
+pub async fn scout_rabbit_hole(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+    label: Option<String>,
+    seed_reason: Option<String>,
+    chaos: Option<f64>,
+) -> R<ScoutSnapshot> {
+    if state
+        .scout_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return scout_snapshot(state);
+    }
+
+    struct BusyGuard<'a>(&'a AtomicBool);
+    impl Drop for BusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = BusyGuard(&state.scout_busy);
+
+    let tracks = state.with_catalog(|c| c.tracks()).unwrap_or_default();
+    let (muted_artists, muted_labels, prev_item_ids) = state.with_telemetry(|t| {
+        let mutes = t.list_scout_mutes()?;
+        let prev: std::collections::HashSet<String> = t
+            .list_scout_items()?
+            .into_iter()
+            .map(|i| i.item_id)
+            .collect();
+        let mut ma = std::collections::HashSet::new();
+        let mut ml = std::collections::HashSet::new();
+        for m in mutes {
+            if m.kind == "label" {
+                ml.insert(m.name_norm);
+            } else {
+                ma.insert(m.name_norm);
+            }
+        }
+        Ok((ma, ml, prev))
+    })?;
+
+    let owned_releases = scout::owned_release_map(&tracks).into_keys().collect();
+    let owned_artists = scout::owned_artist_set(&tracks);
+
+    let items = scout::run_rabbit_hole(
+        Some(&app),
+        RabbitHoleInput {
+            artist,
+            _title: title,
+            label,
+            seed_reason,
             owned_releases,
             owned_artists,
             muted_artists,
@@ -1470,7 +1570,6 @@ pub async fn scout_refresh(app: AppHandle, state: State<'_, AppState>, chaos: Op
     )
     .await?;
 
-    // 3. Replace active view in one brief transaction (preserves dismissed_at rows & wantlist).
     state.with_telemetry(|t| {
         if !items.is_empty() {
             t.replace_scout_items(&items)?;

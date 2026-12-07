@@ -4817,13 +4817,36 @@ input[type="range"].rd-slider:focus-visible {
   color: var(--text);
 }
 .scout-taste-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   padding: 4px 9px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--hairline);
   color: var(--text-2);
-  cursor: help;
+}
+.scout-taste-btn {
+  cursor: pointer;
+}
+.scout-taste-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--active-border);
+  background: rgba(255, 255, 255, 0.09);
+}
+.scout-rabbit-pill {
+  cursor: pointer;
+  border-color: rgba(255, 42, 109, 0.5);
+  background: rgba(255, 42, 109, 0.14);
+  color: var(--text);
+}
+.scout-rabbit-pill:hover {
+  background: rgba(255, 42, 109, 0.24);
+}
+.scout-pill-x {
+  font-weight: 700;
+  opacity: 0.75;
 }
 .scout-updated {
   font-size: 11px;

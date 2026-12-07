@@ -82,6 +82,7 @@ export class ScoutView {
   };
   private taste: TasteProfile | null = null;
   private progress: ScoutProgress | null = null;
+  private rabbitHole: { artist: string; title: string; label: string | null; seedReason: string; trail: string[] } | null = null;
   private loadingPreviewId: string | null = null;
   private activePreviewMap = new Map<string, string>(); // item_id -> scout_preview:<hash>
   private loadedOnce = false;
@@ -174,20 +175,74 @@ export class ScoutView {
     }
   }
 
-  private async refresh() {
+  private async refresh(reroll = false) {
     if (this.snapshot.refreshing) return;
+    if (reroll) this.rabbitHole = null;
     this.snapshot.refreshing = true;
-    this.progress = { phase: "start", done: 0, total: 12, message: "Analyzing listening taste…", found: 0 };
+    this.progress = {
+      phase: "start",
+      done: 0,
+      total: 12,
+      message: reroll ? "Rerolling fresh taste seeds…" : "Analyzing listening taste…",
+      found: 0,
+    };
     this.render();
     try {
       await this.loadTaste();
-      this.snapshot = await api.scoutRefresh(this.chaos);
+      if (this.rabbitHole && !reroll) {
+        this.snapshot = await api.scoutRabbitHole({
+          artist: this.rabbitHole.artist,
+          title: this.rabbitHole.title,
+          label: this.rabbitHole.label,
+          seedReason: this.rabbitHole.seedReason,
+          chaos: this.chaos,
+        });
+      } else {
+        this.snapshot = await api.scoutRefresh(this.chaos, reroll);
+      }
       this.progress = null;
-      toast(`Scout refreshed · ${this.snapshot.items.length} discoveries`);
+      toast(
+        this.rabbitHole
+          ? `Rabbit hole (${this.rabbitHole.artist}) · ${this.snapshot.items.length} picks`
+          : `Scout refreshed · ${this.snapshot.items.length} discoveries`,
+      );
     } catch (e) {
       this.snapshot.refreshing = false;
       this.progress = null;
       toast(`Scout refresh failed: ${e}`, "error");
+    }
+    this.render();
+  }
+
+  private async enterRabbitHole(artist: string, title: string, label: string | null, seedReason: string) {
+    if (this.snapshot.refreshing) return;
+    const prevTrail = this.rabbitHole?.trail ?? [];
+    const nextTrail = [...prevTrail.filter((a) => a !== artist), artist].slice(-2);
+    this.rabbitHole = { artist, title, label, seedReason, trail: nextTrail };
+    this.subTab = "similar_artist";
+    this.snapshot.refreshing = true;
+    this.progress = {
+      phase: "similar",
+      done: 1,
+      total: 5,
+      message: `Entering rabbit hole from ${artist}…`,
+      found: 0,
+    };
+    this.render();
+    try {
+      this.snapshot = await api.scoutRabbitHole({
+        artist,
+        title,
+        label,
+        seedReason,
+        chaos: this.chaos,
+      });
+      this.progress = null;
+      toast(`Rabbit hole: ${artist} · ${this.snapshot.items.length} similar picks`);
+    } catch (e) {
+      this.snapshot.refreshing = false;
+      this.progress = null;
+      toast(`Rabbit hole failed: ${e}`, "error");
     }
     this.render();
   }
@@ -336,7 +391,16 @@ export class ScoutView {
               <button type="button" class="scout-chaos-btn${this.chaos >= 0.25 && this.chaos < 0.75 ? " is-active" : ""}" data-chaos="0.5">Balanced</button>
               <button type="button" class="scout-chaos-btn${this.chaos >= 0.75 ? " is-active" : ""}" data-chaos="1">Wild</button>
             </div>
-            <span class="scout-taste-pill" title="${esc(tasteTitle)}">${esc(tasteBadge)}</span>
+            ${
+              this.rabbitHole
+                ? `<button type="button" class="scout-taste-pill scout-rabbit-pill" id="scout-exit-rabbit" title="Exit rabbit hole and return to Behavioral Taste">
+                     <span>Rabbit hole: ${esc(this.rabbitHole.trail.join(" → "))}</span>
+                     <span class="scout-pill-x" aria-hidden="true">×</span>
+                   </button>`
+                : `<button type="button" class="scout-taste-pill scout-taste-btn" id="scout-reroll-taste" ${this.snapshot.refreshing ? "disabled" : ""} title="${esc(tasteTitle)}&#10;&#10;Click to reroll a fresh slice of your library's taste seeds">
+                     ↻ ${esc(tasteBadge)}
+                   </button>`
+            }
             <span class="scout-updated muted">${esc(relTime(this.snapshot.last_fetched_at))}</span>
             <button type="button" class="scout-refresh-btn" id="scout-refresh" ${this.snapshot.refreshing ? "disabled" : ""}>
               ${this.snapshot.refreshing ? "Scanning…" : "Refresh Scout"}
@@ -469,6 +533,7 @@ export class ScoutView {
             <button type="button" class="scout-btn-sm${want ? " is-wanted" : ""}" data-want="${esc(it.item_id)}" title="${want ? "Remove from Wantlist" : "Save to Wantlist"}">
               ${want ? (want.status === "acquired" ? "✓ Acquired" : "★ Wanted") : "☆ Want"}
             </button>
+            <button type="button" class="scout-btn-sm" data-similar="${esc(it.item_id)}" title="Go down the rabbit hole from ${esc(it.artist)}">Similar</button>
             <button type="button" class="scout-btn-sm" data-copy="${esc(`${it.artist} - ${it.title}`)}" title="Copy Artist - Title">Copy</button>
             ${extUrl ? `<button type="button" class="scout-btn-sm" data-open="${esc(extUrl)}" title="Open release page">Link</button>` : ""}
             <span class="scout-spacer"></span>
@@ -515,7 +580,8 @@ export class ScoutView {
             ${
               isAcq
                 ? `<button type="button" class="scout-btn-sm is-wanted" data-jump-lib="${esc(`${w.artist} ${w.title}`)}">View in Library</button>`
-                : `<button type="button" class="scout-btn-sm" data-copy="${esc(`${w.artist} - ${w.title}`)}">Copy</button>`
+                : `<button type="button" class="scout-btn-sm" data-want-similar="${esc(w.want_id)}" title="Go down the rabbit hole from ${esc(w.artist)}">Similar</button>
+                   <button type="button" class="scout-btn-sm" data-copy="${esc(`${w.artist} - ${w.title}`)}">Copy</button>`
             }
             ${extUrl ? `<button type="button" class="scout-btn-sm" data-open="${esc(extUrl)}">Link</button>` : ""}
             <span class="scout-spacer"></span>
@@ -537,8 +603,27 @@ export class ScoutView {
       });
     });
 
-    this.root.querySelector("#scout-refresh")?.addEventListener("click", () => void this.refresh());
-    this.root.querySelector("[data-empty-refresh]")?.addEventListener("click", () => void this.refresh());
+    this.root.querySelector("#scout-refresh")?.addEventListener("click", () => void this.refresh(false));
+    this.root.querySelector("[data-empty-refresh]")?.addEventListener("click", () => void this.refresh(false));
+    this.root.querySelector("#scout-reroll-taste")?.addEventListener("click", () => void this.refresh(true));
+    this.root.querySelector("#scout-exit-rabbit")?.addEventListener("click", () => {
+      this.rabbitHole = null;
+      void this.refresh(true);
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-similar]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const it = this.snapshot.items.find((x) => x.item_id === btn.dataset.similar);
+        if (it) void this.enterRabbitHole(it.artist, it.title, it.label, it.seed_reason);
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-want-similar]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const w = this.snapshot.wantlist.find((x) => x.want_id === btn.dataset.wantSimilar);
+        if (w) void this.enterRabbitHole(w.artist, w.title, w.label, "");
+      });
+    });
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-chaos]").forEach((btn) => {
       btn.addEventListener("click", () => {

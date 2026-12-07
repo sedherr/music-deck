@@ -608,8 +608,43 @@ pub struct ScoutRefreshInput {
     pub muted_artists: HashSet<String>,
     pub muted_labels: HashSet<String>,
     pub prev_item_ids: HashSet<String>,
+    pub prev_seeds: HashSet<String>,
     /// 0.0 = Focused, 0.5 = Balanced (default), 1.0 = Wild.
     pub chaos: f64,
+    /// When true, drops fixed top anchors to force a fresh slice of the taste pool.
+    pub reroll: bool,
+}
+
+pub struct ScoutRefreshResult {
+    pub items: Vec<ScoutItem>,
+    pub used_seeds: Vec<String>,
+}
+
+pub struct RabbitHoleInput {
+    pub artist: String,
+    pub _title: String,
+    pub label: Option<String>,
+    pub seed_reason: Option<String>,
+    pub owned_releases: HashSet<(String, String)>,
+    pub owned_artists: HashSet<String>,
+    pub muted_artists: HashSet<String>,
+    pub muted_labels: HashSet<String>,
+    pub prev_item_ids: HashSet<String>,
+    pub chaos: f64,
+}
+
+pub fn extract_seed_tag(seed_reason: Option<&str>) -> Option<String> {
+    let s = seed_reason?;
+    let idx = s.find('#')?;
+    let tag: String = s[idx + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if tag.len() >= 3 {
+        Some(tag.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn is_major_label(name: &str) -> bool {
@@ -651,23 +686,29 @@ fn pseudo_rand_u64(state: &mut u64) -> u64 {
     x ^ (x >> 33)
 }
 
-fn sample_weighted<T: Clone>(items: &[T], count: usize, chaos: f64, rng: &mut u64) -> Vec<T> {
+fn sample_weighted<T: Clone>(items: &[T], count: usize, chaos: f64, keep_anchors: bool, rng: &mut u64) -> Vec<T> {
     if items.is_empty() || count == 0 {
         return Vec::new();
     }
-    if chaos <= 0.05 || items.len() <= count {
+    if chaos <= 0.05 && keep_anchors {
         return items.iter().take(count).cloned().collect();
+    }
+    if items.len() <= count {
+        return items.to_vec();
     }
     let mut pool: Vec<(usize, T)> = items.iter().cloned().enumerate().collect();
     let mut picked = Vec::with_capacity(count);
-    // Keep 1-2 top anchors in Balanced mode; pure wide sampling in Wild mode.
-    let anchors = if chaos < 0.75 { 2.min(count).min(pool.len()) } else { 0 };
+    let anchors = if keep_anchors && chaos < 0.75 {
+        1.min(count).min(pool.len())
+    } else {
+        0
+    };
     for _ in 0..anchors {
         picked.push(pool.remove(0).1);
     }
     while picked.len() < count && !pool.is_empty() {
-        // Higher chaos flattens rank bias so deeper artists/genres get picked.
-        let power = (1.5 - chaos * 1.2).max(0.15);
+        let eff_chaos = if keep_anchors { chaos } else { chaos.max(0.65) };
+        let power = (1.5 - eff_chaos * 1.2).max(0.15);
         let weights: Vec<f64> = pool
             .iter()
             .map(|(orig_idx, _)| 1.0 / ((*orig_idx as f64) + 1.0).powf(power))
@@ -688,7 +729,7 @@ fn sample_weighted<T: Clone>(items: &[T], count: usize, chaos: f64, rng: &mut u6
     picked
 }
 
-pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput) -> Result<Vec<ScoutItem>, String> {
+pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput) -> Result<ScoutRefreshResult, String> {
     let client = http_client()?;
     let fetched_at = now_iso();
     let chaos = input.chaos.clamp(0.0, 1.0);
@@ -697,14 +738,21 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x5eed_cafe);
 
-    let avail_artists: Vec<_> = input
+    let all_artists: Vec<_> = input
         .profile
         .top_artists
         .iter()
         .filter(|s| !input.muted_artists.contains(&norm_entity(&s.name)))
         .cloned()
         .collect();
-    let avail_labels: Vec<_> = input
+    let fresh_artists: Vec<_> = all_artists
+        .iter()
+        .filter(|s| !input.prev_seeds.contains(&norm_entity(&s.name)))
+        .cloned()
+        .collect();
+    let avail_artists = if fresh_artists.len() >= 5 { fresh_artists } else { all_artists };
+
+    let all_labels: Vec<_> = input
         .profile
         .top_labels
         .iter()
@@ -712,14 +760,31 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
         .filter(|s| chaos < 0.4 || !is_major_label(&s.name))
         .cloned()
         .collect();
+    let fresh_labels: Vec<_> = all_labels
+        .iter()
+        .filter(|s| !input.prev_seeds.contains(&norm_entity(&s.name)))
+        .cloned()
+        .collect();
+    let avail_labels = if fresh_labels.len() >= 3 { fresh_labels } else { all_labels };
+
     let avail_genres: Vec<_> = input.profile.top_genres.clone();
 
-    let artist_seeds = sample_weighted(&avail_artists, 5, chaos, &mut rng);
-    let label_seeds = sample_weighted(&avail_labels, 4, chaos, &mut rng);
-    let genre_seeds = sample_weighted(&avail_genres, if chaos >= 0.75 { 5 } else { 3 }, chaos, &mut rng);
+    let keep_anchors = !input.reroll;
+    let artist_seeds = sample_weighted(&avail_artists, 5, chaos, keep_anchors, &mut rng);
+    let label_seeds = sample_weighted(&avail_labels, 4, chaos, keep_anchors, &mut rng);
+    let genre_seeds = sample_weighted(&avail_genres, if chaos >= 0.75 { 5 } else { 3 }, chaos, keep_anchors, &mut rng);
+
+    let used_seeds: Vec<String> = artist_seeds
+        .iter()
+        .map(|s| norm_entity(&s.name))
+        .chain(label_seeds.iter().map(|s| norm_entity(&s.name)))
+        .collect();
 
     if artist_seeds.is_empty() && label_seeds.is_empty() && genre_seeds.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ScoutRefreshResult {
+            items: Vec::new(),
+            used_seeds,
+        });
     }
 
     let total_steps = artist_seeds.len() + label_seeds.len() + genre_seeds.len() + 2;
@@ -852,7 +917,7 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
             }
         }
     }
-    let bc_tags = sample_weighted(&bc_tags, if chaos >= 0.75 { 5 } else { 3 }, 1.0, &mut rng);
+    let bc_tags = sample_weighted(&bc_tags, if chaos >= 0.75 { 5 } else { 3 }, 1.0, false, &mut rng);
     for tag in &bc_tags {
         done += 1;
         emit("tangents", done, format!("Digging underground #{tag} on Bandcamp…"), collected.len());
@@ -882,7 +947,7 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
                                 && !input.prev_item_ids.contains(&it.item_id)
                         })
                         .collect();
-                    for mut it in sample_weighted(&unowned, 4, 1.0, &mut rng) {
+                    for mut it in sample_weighted(&unowned, 4, 1.0, false, &mut rng) {
                         let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.5;
                         it.score = ((8.5 + jitter) * 100.0).round() / 100.0;
                         push_item(&mut collected, &input, it);
@@ -986,6 +1051,224 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
             .then_with(|| b.release_date.cmp(&a.release_date))
     });
     emit("done", total_steps, format!("Scout updated ({} discoveries)", out.len()), out.len());
+    Ok(ScoutRefreshResult {
+        items: out,
+        used_seeds,
+    })
+}
+
+/// Focused Rabbit Hole discovery seeded from a single picked release (artist + label + tag).
+pub async fn run_rabbit_hole(app: Option<&AppHandle>, input: RabbitHoleInput) -> Result<Vec<ScoutItem>, String> {
+    let client = http_client()?;
+    let fetched_at = now_iso();
+    let chaos = input.chaos.clamp(0.0, 1.0);
+    let seed_artist_norm = norm_entity(&input.artist);
+    let mut rng = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xface_b00c);
+
+    let mut collected: HashMap<(String, String), ScoutItem> = HashMap::new();
+    let total_steps = 5usize;
+    let emit = |phase: &str, done: usize, msg: String, found: usize| {
+        if let Some(h) = app {
+            let _ = h.emit(
+                "scout://progress",
+                ScoutProgress {
+                    phase: phase.into(),
+                    done,
+                    total: total_steps,
+                    message: msg,
+                    found,
+                },
+            );
+        }
+    };
+
+    let push = |collected: &mut HashMap<(String, String), ScoutItem>, it: ScoutItem| {
+        let norm_a = norm_entity(&it.artist);
+        if norm_a == seed_artist_norm || input.muted_artists.contains(&norm_a) {
+            return;
+        }
+        if let Some(lbl) = it.label.as_deref() {
+            if input.muted_labels.contains(&norm_entity(lbl)) {
+                return;
+            }
+        }
+        let Some(k) = release_key(&it.artist, &it.title) else {
+            return;
+        };
+        if input.owned_releases.contains(&k) || input.prev_item_ids.contains(&it.item_id) {
+            return;
+        }
+        collected.entry(k).or_insert(it);
+    };
+
+    // 1. Resolve picked artist MBID -> ListenBrainz similar artists + MB tags
+    emit("similar", 1, format!("Entering rabbit hole from {}…", input.artist), 0);
+    let mut seed_tags: Vec<String> = Vec::new();
+    if let Some(t) = extract_seed_tag(input.seed_reason.as_deref()) {
+        seed_tags.push(t);
+    }
+
+    let q = url_encode(&format!("artist:\"{}\"", input.artist));
+    let mb_url = format!("https://musicbrainz.org/ws/2/artist/?query={q}&fmt=json&limit=5");
+    let mut resolved_mbid: Option<String> = None;
+    if let Ok(resp) = client.get(&mb_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some((mbid, _)) = parse_mb_artist_search(&v, &input.artist) {
+                    resolved_mbid = Some(mbid);
+                }
+                if let Some(tags) = v
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|a| a.get("tags"))
+                    .and_then(|t| t.as_array())
+                {
+                    for tg in tags.iter().take(4) {
+                        if let Some(name) = tg.get("name").and_then(|x| x.as_str()) {
+                            for slug in extract_bandcamp_tags(name) {
+                                if !seed_tags.contains(&slug) {
+                                    seed_tags.push(slug);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ListenBrainz similar artists to the picked artist
+    if let Some(mbid) = resolved_mbid {
+        emit("similar", 2, format!("Tracing neighbors of {}…", input.artist), collected.len());
+        let lb_url = format!(
+            "https://labs.api.listenbrainz.org/similar-artists/json?artist_mbids={mbid}&algorithm=session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+        );
+        let mut cands: Vec<(String, String, f64)> = Vec::new();
+        if let Ok(resp) = client.get(&lb_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let parsed = parse_listenbrainz_similar(&v);
+                    let skip = if chaos >= 0.75 { 14 } else if chaos >= 0.4 { 4 } else { 0 };
+                    let tail = if parsed.len() > skip { &parsed[skip..] } else { &parsed[..] };
+                    for (smbid, sname, sscore) in tail {
+                        let norm = norm_entity(sname);
+                        if norm.is_empty()
+                            || norm == seed_artist_norm
+                            || input.owned_artists.contains(&norm)
+                            || input.muted_artists.contains(&norm)
+                        {
+                            continue;
+                        }
+                        let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * (1.5 + chaos * 4.0);
+                        cands.push((smbid.clone(), sname.clone(), (sscore / 100.0).min(4.0) + jitter));
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        cands.truncate(6);
+
+        tokio::time::sleep(Duration::from_millis(MB_PACE_MS)).await;
+        for (smbid, sname, score) in cands {
+            emit("similar", 3, format!("Checking {} (via {})…", sname, input.artist), collected.len());
+            let rg_url = format!(
+                "https://musicbrainz.org/ws/2/release-group?artist={smbid}&type=album|ep&fmt=json&limit=25"
+            );
+            if let Ok(resp) = client.get(&rg_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        let rg_count = v.get("release-groups").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                        if chaos >= 0.4 && rg_count >= 25 {
+                            tokio::time::sleep(Duration::from_millis(MB_PACE_MS)).await;
+                            continue;
+                        }
+                        let reason = format!("Similar to {}", input.artist);
+                        for mut it in parse_mb_release_groups(&v, &sname, &reason, "similar_artist", 9.0 + score, &fetched_at)
+                            .into_iter()
+                            .take(2)
+                        {
+                            it.source = "listenbrainz".into();
+                            it.item_id = make_item_id("listenbrainz", &it.artist, &it.title);
+                            push(&mut collected, it);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(MB_PACE_MS)).await;
+        }
+    }
+
+    // 3. Label-mates on the picked release's label
+    if let Some(lbl) = input.label.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_major_label(s)) {
+        emit("labels", 4, format!("Digging label-mates on {lbl}…"), collected.len());
+        let lq = url_encode(&format!("label:\"{lbl}\""));
+        let lurl = format!("https://musicbrainz.org/ws/2/release/?query={lq}&fmt=json&limit=20");
+        if let Ok(resp) = client.get(&lurl).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    for mut it in parse_mb_label_releases(&v, lbl, 9.5, &fetched_at) {
+                        it.kind = "similar_artist".into();
+                        it.seed_reason = format!("Label-mate · {lbl}");
+                        push(&mut collected, it);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Bandcamp underground discover_web for extracted tags (fast + direct mp3-128 streams)
+    emit("tangents", 5, format!("Digging Bandcamp neighbors for {}…", input.artist), collected.len());
+    for tag in seed_tags.iter().take(3) {
+        let slice = if chaos >= 0.4 { "new" } else { "rec" };
+        if let Ok(bc_resp) = client
+            .post("https://bandcamp.com/api/discover/1/discover_web")
+            .json(&serde_json::json!({
+                "category_id": 0,
+                "tag_norm_names": [tag],
+                "geoname_id": 0,
+                "slice": slice,
+                "time_facet_id": null,
+                "cursor": "*",
+                "size": 24,
+                "include_result_types": ["a"]
+            }))
+            .send()
+            .await
+        {
+            if bc_resp.status().is_success() {
+                if let Ok(bc_v) = bc_resp.json::<Value>().await {
+                    let parsed = parse_bandcamp_discover_web(&bc_v, tag, 9.0, &fetched_at);
+                    let fresh: Vec<_> = parsed
+                        .into_iter()
+                        .filter(|it| {
+                            norm_entity(&it.artist) != seed_artist_norm
+                                && !input.owned_artists.contains(&norm_entity(&it.artist))
+                                && !input.prev_item_ids.contains(&it.item_id)
+                        })
+                        .collect();
+                    for mut it in sample_weighted(&fresh, 6, 1.0, false, &mut rng) {
+                        it.seed_reason = format!("Rabbit hole · #{tag}");
+                        let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.0;
+                        it.score = ((8.8 + jitter) * 100.0).round() / 100.0;
+                        push(&mut collected, it);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ScoutItem> = collected.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.release_date.cmp(&a.release_date))
+    });
+    emit("done", total_steps, format!("Rabbit hole ready ({} picks)", out.len()), out.len());
     Ok(out)
 }
 
@@ -1289,6 +1572,13 @@ mod tests {
         let (p2, c2) = parse_itunes_preview(&it).unwrap();
         assert!(p2.ends_with(".m4a"));
         assert_eq!(c2.as_deref(), Some("https://is1-ssl.mzstatic.com/300x300bb.jpg"));
+    }
+
+    #[test]
+    fn extract_seed_tag_parses_hash_tags() {
+        assert_eq!(extract_seed_tag(Some("Deep cut · #dreampunk")), Some("dreampunk".into()));
+        assert_eq!(extract_seed_tag(Some("Rabbit hole · #dub-techno")), Some("dub-techno".into()));
+        assert_eq!(extract_seed_tag(Some("Similar to Burial")), None);
     }
 
     #[test]
