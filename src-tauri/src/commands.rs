@@ -1160,11 +1160,24 @@ pub fn save_app_config(
     state: State<'_, AppState>,
     config: crate::config::AppConfig,
 ) -> R<AppConfigPayload> {
+    let prev = crate::config::get();
     let saved = crate::config::save(config)?;
     state.reload_databases();
     let warnings = crate::hotkeys::apply_bindings(&app, &saved.global_hotkeys);
     for w in warnings {
         state.push_log("hotkeys", &format!("shortcut warning: {w}"));
+    }
+    let core_changed = prev.core_bearer_token != saved.core_bearer_token
+        || prev.core_tailscale_enabled != saved.core_tailscale_enabled
+        || prev.core_tailscale_ip != saved.core_tailscale_ip
+        || prev.core_url != saved.core_url
+        || prev.core_dir != saved.core_dir
+        || prev.mode != saved.mode;
+    if core_changed && crate::core_client::CoreClient::is_core_enabled() {
+        let core = state.core.clone();
+        tauri::async_runtime::spawn(async move {
+            core.restart_daemon().await;
+        });
     }
     let cat_path = crate::paths::to_unc_path(&catalog_db());
     Ok(AppConfigPayload {
@@ -1244,6 +1257,78 @@ pub struct AiReadiness {
     pub core_reachable: bool,
     pub ableton_detected: bool,
     pub ableton_path: Option<String>,
+    pub m4l_bridge_installed: bool,
+}
+
+#[derive(Serialize)]
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub ipv4: Option<String>,
+    pub mobile_url: Option<String>,
+}
+
+fn detect_m4l_bridge_installed() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let rel = ["Ableton", "User Library", "Presets", "Audio Effects", "Max Audio Effect", "Music Core Bridge", "Music Core Bridge.amxd"];
+    let mut win_cand = home.join("Documents");
+    for seg in rel {
+        win_cand.push(seg);
+    }
+    if win_cand.is_file() {
+        return true;
+    }
+    let mut mac_cand = home.join("Music");
+    for seg in rel {
+        mac_cand.push(seg);
+    }
+    mac_cand.is_file()
+}
+
+fn core_port_from_base() -> u16 {
+    let base = crate::core_client::core_base();
+    if let Ok(u) = reqwest::Url::parse(&base) {
+        if let Some(p) = u.port() {
+            return p;
+        }
+    }
+    7700
+}
+
+#[tauri::command]
+pub async fn detect_tailscale_status() -> R<TailscaleStatus> {
+    let info = tokio::task::spawn_blocking(|| {
+        let mut bins: Vec<&str> = vec!["tailscale"];
+        #[cfg(windows)]
+        {
+            bins.push(r"C:\Program Files\Tailscale\tailscale.exe");
+        }
+        let mut installed = false;
+        let mut ipv4: Option<String> = None;
+        for bin in bins {
+            if let Some(out) = command_stdout(bin, &["ip", "-4"]) {
+                installed = true;
+                if let Some(line) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    ipv4 = Some(line.to_string());
+                    break;
+                }
+            } else if command_stdout(bin, &["version"]).is_some() {
+                installed = true;
+            }
+        }
+        let port = core_port_from_base();
+        let mobile_url = ipv4.as_ref().map(|ip| format!("http://{ip}:{port}/mobile"));
+        TailscaleStatus { installed, ipv4, mobile_url }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn generate_core_token() -> String {
+    format!("{:x}{:x}", uuid::Uuid::new_v4().as_simple(), uuid::Uuid::new_v4().as_simple())
 }
 
 fn command_stdout(bin: &str, args: &[&str]) -> Option<String> {
@@ -1321,6 +1406,7 @@ pub async fn detect_ai_readiness(state: State<'_, AppState>) -> R<AiReadiness> {
             core_reachable,
             ableton_detected: ableton_path.is_some(),
             ableton_path,
+            m4l_bridge_installed: detect_m4l_bridge_installed(),
         }
     })
     .await

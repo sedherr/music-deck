@@ -526,7 +526,7 @@ export class ScoutView {
           <div class="scout-title" title="${esc(it.title)}">${esc(it.title)}</div>
           <div class="scout-artist" title="${esc(it.artist)}">${esc(it.artist)}${it.label ? ` <span class="muted">· ${esc(it.label)}</span>` : ""}</div>
           <div class="scout-meta-row">
-            <span class="scout-reason" title="${esc(it.seed_reason)}">${esc(it.seed_reason)}</span>
+            <span class="scout-reason" title="${esc(it.seed_reason.replace(/^Rabbit hole\s*[·:]\s*/i, ""))}">${esc(it.seed_reason.replace(/^Rabbit hole\s*[·:]\s*/i, ""))}</span>
             ${year ? `<span class="scout-date muted">${esc(year)}</span>` : ""}
           </div>
           <div class="scout-actions">

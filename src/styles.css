@@ -4287,6 +4287,64 @@ input[type="range"].rd-slider:focus-visible {
   border: 1px solid var(--hairline);
 }
 
+.settings-steps {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.settings-steps-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}
+.settings-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.settings-steps-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.settings-steps-list li strong {
+  color: var(--ink);
+}
+.settings-steps-list li code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--ink);
+}
+.settings-step-badge {
+  flex: 0 0 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  margin-top: 1px;
+}
+.settings-steps-list li.is-done .settings-step-badge {
+  background: rgba(61, 220, 132, 0.16);
+  border-color: rgba(61, 220, 132, 0.55);
+  color: #3ddc84;
+}
+
 .settings-toggle-card {
   display: flex;
   align-items: center;

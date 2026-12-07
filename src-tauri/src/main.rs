@@ -136,6 +136,8 @@ fn main() {
             commands::start_library_scan,
             commands::get_scan_status,
             commands::detect_ai_readiness,
+            commands::detect_tailscale_status,
+            commands::generate_core_token,
             commands::check_for_updates,
             commands::get_taste_profile,
             commands::scout_snapshot,

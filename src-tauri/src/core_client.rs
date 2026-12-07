@@ -14,9 +14,44 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderValue, AUTHORIZATION},
+        Message,
+    },
+};
 
 pub const DEFAULT_CORE_URL: &str = "http://127.0.0.1:7700";
+
+pub fn core_token() -> Option<String> {
+    std::env::var("MUSIC_CORE_BEARER_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            crate::config::get()
+                .core_bearer_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub fn build_ws_request(
+    ws_url: &str,
+    token: Option<&str>,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("invalid ws url: {e}"))?;
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|e| format!("invalid bearer token header: {e}"))?;
+        req.headers_mut().insert(AUTHORIZATION, val);
+    }
+    Ok(req)
+}
 
 pub fn core_base() -> String {
     let raw = std::env::var("MUSIC_CORE_URL")
@@ -162,9 +197,35 @@ impl CoreClient {
         }
     }
 
+    pub fn authed_get_with_token(&self, url: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+        let rb = self.http.get(url);
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            rb.bearer_auth(tok)
+        } else {
+            rb
+        }
+    }
+
+    pub fn authed_post_with_token(&self, url: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+        let rb = self.http.post(url);
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            rb.bearer_auth(tok)
+        } else {
+            rb
+        }
+    }
+
+    pub fn authed_get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.authed_get_with_token(url, core_token().as_deref())
+    }
+
+    pub fn authed_post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.authed_post_with_token(url, core_token().as_deref())
+    }
+
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
         let url = format!("{}{path}", core_base());
-        let res = self.http.post(&url).json(&body).send().await;
+        let res = self.authed_post(&url).json(&body).send().await;
         let res = match res {
             Ok(r) => r,
             Err(e) => {
@@ -228,8 +289,7 @@ impl CoreClient {
             params.push(("exclude".into(), exclude.join(",")));
         }
         let res = self
-            .http
-            .get(&url)
+            .authed_get(&url)
             .query(&params)
             .timeout(Duration::from_secs(3))
             .send()
@@ -247,7 +307,7 @@ impl CoreClient {
 
     pub async fn radio_crates(&self) -> Result<Value, String> {
         let url = format!("{}/radio/crates", core_base());
-        let res = self.http.get(&url).send().await.map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        let res = self.authed_get(&url).send().await.map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
@@ -259,8 +319,7 @@ impl CoreClient {
     pub async fn search_loops(&self, params: &[(String, String)]) -> Result<Value, String> {
         let url = format!("{}/loops/search", core_base());
         let res = self
-            .http
-            .get(&url)
+            .authed_get(&url)
             .query(params)
             .send()
             .await
@@ -281,8 +340,7 @@ impl CoreClient {
     pub async fn get_stem_job(&self, job_id: &str) -> Result<Value, String> {
         let url = format!("{}/stems/{job_id}", core_base());
         let res = self
-            .http
-            .get(&url)
+            .authed_get(&url)
             .send()
             .await
             .map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
@@ -299,8 +357,7 @@ impl CoreClient {
         let url = format!("{}/radio/plan-arc", core_base());
         let timeout_ms = if body.get("horizon").and_then(|x| x.as_u64()).unwrap_or(8) > 16 { 15_000 } else { 8_000 };
         let res = self
-            .http
-            .post(&url)
+            .authed_post(&url)
             .timeout(Duration::from_millis(timeout_ms))
             .json(&body)
             .send()
@@ -317,7 +374,13 @@ impl CoreClient {
 
     pub async fn ensure_daemon_running(&self) {
         let health_url = format!("{}/health", core_base());
-        if self.http.get(&health_url).timeout(Duration::from_millis(700)).send().await.is_ok_and(|r| r.status().is_success()) {
+        if self
+            .authed_get(&health_url)
+            .timeout(Duration::from_millis(700))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
             self.note(|s| s.reachable = true);
             return;
         }
@@ -350,6 +413,15 @@ impl CoreClient {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        if let Some(tok) = core_token() {
+            cmd.env("MUSIC_CORE_BEARER_TOKEN", tok);
+        }
+        let cfg = crate::config::get();
+        if cfg.core_tailscale_enabled {
+            if let Some(ts_ip) = cfg.core_tailscale_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.env("MUSIC_CORE_EXTRA_HOSTS", ts_ip);
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -361,12 +433,23 @@ impl CoreClient {
             }
             for _ in 0..36 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if self.http.get(&health_url).timeout(Duration::from_millis(500)).send().await.is_ok_and(|r| r.status().is_success()) {
+                if self
+                    .authed_get(&health_url)
+                    .timeout(Duration::from_millis(500))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+                {
                     self.note(|s| s.reachable = true);
                     return;
                 }
             }
         }
+    }
+
+    pub async fn restart_daemon(&self) {
+        self.shutdown_daemon();
+        self.ensure_daemon_running().await;
     }
 
     pub fn shutdown_daemon(&self) {
@@ -416,7 +499,19 @@ pub fn is_core_enabled() -> bool {
                 backoff = 1;
                 continue;
             }
-            match connect_async(core_ws()).await {
+            let ws_req = match build_ws_request(&core_ws(), core_token().as_deref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.note(|s| {
+                        s.ws_connected = false;
+                        s.last_error = Some(e);
+                    });
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(30);
+                    continue;
+                }
+            };
+            match connect_async(ws_req).await {
                 Ok((mut ws, _)) => {
                     backoff = 1;
                     self.note(|s| {
@@ -456,9 +551,13 @@ pub fn sync_incremental_blocking() -> Result<Value, String> {
         .connect_timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
-    let res = client
+    let mut rb = client
         .post(format!("{}/sync/incremental", core_base()))
-        .json(&json!({ "source": "music-deck/verify-stage2" }))
+        .json(&json!({ "source": "music-deck/verify-stage2" }));
+    if let Some(tok) = core_token() {
+        rb = rb.bearer_auth(tok);
+    }
+    let res = rb
         .send()
         .map_err(|e| format!("music-core unreachable: {e}"))?;
     let status = res.status();
@@ -467,4 +566,37 @@ pub fn sync_incremental_blocking() -> Result<Value, String> {
         return Err(format!("sync/incremental -> {status}: {}", text.chars().take(300).collect::<String>()));
     }
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_header_injected_on_http_and_ws_requests() {
+        let client = CoreClient::new();
+        let get_req = client
+            .authed_get_with_token("http://127.0.0.1:7700/v1/health", Some("unit-test-token-123"))
+            .build()
+            .expect("get req");
+        assert_eq!(
+            get_req.headers().get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer unit-test-token-123")
+        );
+
+        let post_req = client
+            .authed_post_with_token("http://127.0.0.1:7700/v1/stems/request", Some("unit-test-token-123"))
+            .build()
+            .expect("post req");
+        assert_eq!(
+            post_req.headers().get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer unit-test-token-123")
+        );
+
+        let ws_req = build_ws_request("ws://127.0.0.1:7700/v1/events", Some("unit-test-token-123")).expect("ws req");
+        assert_eq!(
+            ws_req.headers().get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer unit-test-token-123")
+        );
+    }
 }

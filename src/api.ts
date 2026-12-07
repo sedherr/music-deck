@@ -314,6 +314,9 @@ export interface AppConfig {
   external_index_root: string | null;
   core_url: string | null;
   core_dir: string | null;
+  core_bearer_token?: string | null;
+  core_tailscale_enabled?: boolean;
+  core_tailscale_ip?: string | null;
   stems_root: string | null;
   packs_root: string | null;
   ableton_path: string | null;
@@ -350,6 +353,13 @@ export interface AiReadiness {
   core_reachable: boolean;
   ableton_detected: boolean;
   ableton_path: string | null;
+  m4l_bridge_installed?: boolean;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  ipv4: string | null;
+  mobile_url: string | null;
 }
 
 export interface UpdateInfo {
@@ -599,6 +609,8 @@ export const api = {
   startLibraryScan: () => backend.call<void>("start_library_scan"),
   getScanStatus: () => backend.call<boolean>("get_scan_status"),
   detectAiReadiness: () => backend.call<AiReadiness>("detect_ai_readiness"),
+  detectTailscaleStatus: () => backend.call<TailscaleStatus>("detect_tailscale_status"),
+  generateCoreToken: () => backend.call<string>("generate_core_token"),
   checkForUpdates: () => backend.call<UpdateInfo>("check_for_updates"),
   getTasteProfile: () => backend.call<TasteProfile>("get_taste_profile"),
   scoutSnapshot: () => backend.call<ScoutSnapshot>("scout_snapshot"),
@@ -1510,6 +1522,9 @@ function createPreviewBackend(): Backend {
         external_index_root: "D:\\Music_Index",
         core_url: null,
         core_dir: null,
+        core_bearer_token: null,
+        core_tailscale_enabled: false,
+        core_tailscale_ip: null,
         stems_root: "D:\\Music_Stems",
         packs_root: "D:\\Ableton_Roulette_Packs",
         ableton_path: null,
@@ -1545,7 +1560,15 @@ function createPreviewBackend(): Backend {
       core_reachable: true,
       ableton_detected: false,
       ableton_path: null,
+      m4l_bridge_installed: false,
     }),
+    detect_tailscale_status: (): TailscaleStatus => ({
+      installed: false,
+      ipv4: null,
+      mobile_url: null,
+    }),
+    generate_core_token: (): string =>
+      Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
       current_version: "0.1.0",
       latest_version: null,

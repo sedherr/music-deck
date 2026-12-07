@@ -9,6 +9,7 @@ import {
   type AudioDeviceInfo,
   type Diagnostics,
   type StemCacheStats,
+  type TailscaleStatus,
 } from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
 import {
@@ -56,6 +57,8 @@ export class SettingsController {
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
   private aiReadiness: AiReadiness | null = null;
+  private tailscaleStatus: TailscaleStatus | null = null;
+  private showCoreToken = false;
   private recordingTarget: { kind: "window"; id: ActionId } | { kind: "global"; id: "previous" | "toggle" | "next" } | null =
     null;
   private onIssueCount: (count: number) => void;
@@ -323,12 +326,14 @@ export class SettingsController {
       }
     } else if (tab === "core") {
       try {
-        const [st, hw] = await Promise.all([
+        const [st, hw, ts] = await Promise.all([
           api.getStemCacheStats().catch(() => null),
           api.detectAiReadiness().catch(() => null),
+          api.detectTailscaleStatus().catch(() => null),
         ]);
         this.stemStats = st;
         this.aiReadiness = hw;
+        this.tailscaleStatus = ts;
         if (this.dialog.open && this.activeTab === "core") this.renderBody();
       } catch {
         /* ignore */
@@ -687,6 +692,11 @@ export class SettingsController {
           : "CPU Mode"
       : "Detecting…";
 
+    const tsIpResolved = cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? null;
+    const mobileUrl = this.tailscaleStatus?.mobile_url ?? (tsIpResolved ? `http://${tsIpResolved}:7700/mobile` : null);
+    const step1Done = Boolean(tsIpResolved);
+    const step2Done = Boolean(cfg?.core_tailscale_enabled && cfg?.core_bearer_token && tsIpResolved);
+
     body.innerHTML = `
       <div class="settings-section">
         <h3>Library &amp; AI Mode</h3>
@@ -699,8 +709,64 @@ export class SettingsController {
           <div class="settings-kv-row"><span class="muted">AI Engine Status</span><span>${esc(statusText)}</span></div>
           <div class="settings-kv-row"><span class="muted">Hardware Acceleration</span><span>${esc(hwLabel)}</span></div>
           <div class="settings-kv-row"><span class="muted">uv Python Manager</span><span>${hw ? (hw.uv_available ? "Detected on PATH" : "Not installed") : "Checking…"}</span></div>
-          <div class="settings-kv-row"><span class="muted">Ableton Live</span><span>${hw ? (hw.ableton_detected ? hw.ableton_path : "Not detected") : "Checking…"}</span></div>
+          <div class="settings-kv-row"><span class="muted">Ableton Live</span><span>${hw ? (hw.ableton_detected ? esc(hw.ableton_path) : "Not detected") : "Checking…"}</span></div>
+          <div class="settings-kv-row"><span class="muted">M4L Bridge Device</span><span>${hw ? (hw.m4l_bridge_installed ? "Installed (Music Core Bridge.amxd)" : "Not installed") : "Checking…"}</span></div>
           <div class="settings-kv-row"><span class="muted">Tracks Indexed</span><span>${store.tracks.length.toLocaleString()}</span></div>
+        </div>
+
+        <h3>Tailscale &amp; Mobile Stream</h3>
+        <div class="settings-info-card">
+          <div class="settings-kv-row">
+            <span class="muted">Tailscale IPv4</span>
+            <span>${this.tailscaleStatus ? (this.tailscaleStatus.ipv4 ? esc(this.tailscaleStatus.ipv4) : this.tailscaleStatus.installed ? "Installed (not connected)" : "Not detected") : "Detecting…"}</span>
+          </div>
+          <label class="settings-field" style="margin-top:8px">
+            <div class="settings-row-inline" style="justify-content:space-between">
+              <span class="settings-label">Bind Tailscale &amp; Enable /mobile PWA</span>
+              <input type="checkbox" id="set-ts-enabled"${cfg?.core_tailscale_enabled ? " checked" : ""} />
+            </div>
+          </label>
+          <label class="settings-field" style="margin-top:8px">
+            <span class="settings-label">Tailscale Bind IP</span>
+            <input type="text" id="set-ts-ip" class="settings-input" value="${esc(cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? "")}" placeholder="e.g. 100.x.y.z" />
+          </label>
+          <label class="settings-field" style="margin-top:8px">
+            <span class="settings-label">Capability Bearer Token (required for non-loopback bind)</span>
+            <div class="settings-row-inline">
+              <input type="${this.showCoreToken ? "text" : "password"}" id="set-core-token" class="settings-input" value="${esc(cfg?.core_bearer_token ?? "")}" placeholder="64-char hex secret token" autocomplete="off" />
+              <button type="button" id="set-toggle-token" class="settings-btn">${this.showCoreToken ? "Hide" : "Reveal"}</button>
+              <button type="button" id="set-gen-token" class="settings-btn">Generate</button>
+              <button type="button" id="set-copy-token" class="settings-btn">Copy</button>
+            </div>
+          </label>
+          <div class="settings-row-inline" style="margin-top:10px">
+            <button type="button" id="set-save-ts" class="settings-btn">Save &amp; Restart Engine</button>
+            <button type="button" id="set-copy-mobile-url" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy /mobile URL</button>
+            <button type="button" id="set-copy-phone-setup" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy Phone Setup</button>
+          </div>
+          <div class="settings-hint">Mobile URL: ${esc(mobileUrl ?? "Detect Tailscale IP to enable")}</div>
+
+          <div class="settings-steps">
+            <div class="settings-steps-title">iPhone &amp; Android Quick-Start</div>
+            <ol class="settings-steps-list">
+              <li class="${step1Done ? "is-done" : ""}">
+                <span class="settings-step-badge">${step1Done ? "✓" : "1"}</span>
+                <span><strong>Install Tailscale</strong> on this PC and your phone, and sign into the same Tailscale account${tsIpResolved ? ` (detected <code>${esc(tsIpResolved)}</code>)` : ""}.</span>
+              </li>
+              <li class="${step2Done ? "is-done" : ""}">
+                <span class="settings-step-badge">${step2Done ? "✓" : "2"}</span>
+                <span><strong>Enable &amp; Save here:</strong> check <em>Bind Tailscale &amp; Enable /mobile PWA</em> above (auto-generates a secure Bearer Token) and click <em>Save &amp; Restart Engine</em>.</span>
+              </li>
+              <li>
+                <span class="settings-step-badge">3</span>
+                <span><strong>Open on your phone:</strong> visit <code>${esc(mobileUrl ?? "http://<tailscale-ip>:7700/mobile")}</code> in Safari (iPhone) or Chrome (Android) and paste your Bearer Token once to sign in.</span>
+              </li>
+              <li>
+                <span class="settings-step-badge">4</span>
+                <span><strong>Add to Home Screen:</strong> in Safari tap <em>Share → Add to Home Screen</em> for full-screen playback, lock-screen controls, and automatic AAC 160k / Opus / FLAC streaming.</span>
+              </li>
+            </ol>
+          </div>
         </div>
 
         <div class="settings-info-card">
@@ -796,6 +862,96 @@ export class SettingsController {
       toast("Syncing library…");
       const ok = await reconnectDaemon();
       if (ok) toast("Library sync complete");
+    });
+
+    body.querySelector("#set-toggle-token")?.addEventListener("click", () => {
+      this.showCoreToken = !this.showCoreToken;
+      const inp = body.querySelector<HTMLInputElement>("#set-core-token");
+      const btn = body.querySelector<HTMLButtonElement>("#set-toggle-token");
+      if (inp) inp.type = this.showCoreToken ? "text" : "password";
+      if (btn) btn.textContent = this.showCoreToken ? "Hide" : "Reveal";
+    });
+
+    body.querySelector("#set-gen-token")?.addEventListener("click", async () => {
+      try {
+        const tok = await api.generateCoreToken();
+        const inp = body.querySelector<HTMLInputElement>("#set-core-token");
+        if (inp) inp.value = tok;
+        toast("Generated 64-char bearer token (click Save & Restart Engine to apply)");
+      } catch (e) {
+        toast(`Could not generate token: ${e}`, "error");
+      }
+    });
+
+    body.querySelector("#set-copy-token")?.addEventListener("click", async () => {
+      const tok = body.querySelector<HTMLInputElement>("#set-core-token")?.value.trim() ?? "";
+      if (!tok) {
+        toast("No bearer token to copy", "error");
+        return;
+      }
+      await navigator.clipboard.writeText(tok).catch(() => {});
+      toast("Bearer token copied");
+    });
+
+    body.querySelector("#set-ts-enabled")?.addEventListener("change", async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      if (checked) {
+        const tokInp = body.querySelector<HTMLInputElement>("#set-core-token");
+        if (tokInp && !tokInp.value.trim()) {
+          const tok = await api.generateCoreToken().catch(() => "");
+          if (tok) tokInp.value = tok;
+        }
+        const ipInp = body.querySelector<HTMLInputElement>("#set-ts-ip");
+        if (ipInp && !ipInp.value.trim() && this.tailscaleStatus?.ipv4) {
+          ipInp.value = this.tailscaleStatus.ipv4;
+        }
+      }
+    });
+
+    body.querySelector("#set-save-ts")?.addEventListener("click", async () => {
+      const enabled = Boolean(body.querySelector<HTMLInputElement>("#set-ts-enabled")?.checked);
+      let token = body.querySelector<HTMLInputElement>("#set-core-token")?.value.trim() || null;
+      const tsIp = body.querySelector<HTMLInputElement>("#set-ts-ip")?.value.trim() || this.tailscaleStatus?.ipv4 || null;
+      if (enabled && !token) {
+        token = await api.generateCoreToken().catch(() => null);
+      }
+      const ok = await this.saveConfigPatch({
+        core_tailscale_enabled: enabled,
+        core_tailscale_ip: tsIp,
+        core_bearer_token: token,
+      });
+      if (ok) {
+        toast(enabled ? "Tailscale & Bearer auth saved — restarting music-core" : "Auth settings saved — restarting music-core");
+      }
+    });
+
+    body.querySelector("#set-copy-mobile-url")?.addEventListener("click", async () => {
+      const ip = body.querySelector<HTMLInputElement>("#set-ts-ip")?.value.trim() || this.tailscaleStatus?.ipv4;
+      const url = this.tailscaleStatus?.mobile_url ?? (ip ? `http://${ip}:7700/mobile` : null);
+      if (!url) {
+        toast("Tailscale IP not detected", "error");
+        return;
+      }
+      await navigator.clipboard.writeText(url).catch(() => {});
+      toast(`Copied ${url}`);
+    });
+
+    body.querySelector("#set-copy-phone-setup")?.addEventListener("click", async () => {
+      const ip = body.querySelector<HTMLInputElement>("#set-ts-ip")?.value.trim() || this.tailscaleStatus?.ipv4;
+      const url = this.tailscaleStatus?.mobile_url ?? (ip ? `http://${ip}:7700/mobile` : null);
+      const tok = body.querySelector<HTMLInputElement>("#set-core-token")?.value.trim() || "";
+      if (!url) {
+        toast("Tailscale IP not detected", "error");
+        return;
+      }
+      const text = [
+        "Music Deck Mobile Setup",
+        `URL: ${url}`,
+        tok ? `Token: ${tok}` : "Token: (generate & save in Settings -> AI Engine & Studio first)",
+        "iPhone: Open URL in Safari -> paste Token -> Share -> Add to Home Screen",
+      ].join("\n");
+      await navigator.clipboard.writeText(text).catch(() => {});
+      toast("Copied mobile URL & setup instructions");
     });
   }
 

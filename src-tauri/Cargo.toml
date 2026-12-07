@@ -1,6 +1,6 @@
 [package]
 name = "music-deck"
-version = "0.2.0"
+version = "0.3.0"
 description = "music-deck — flagship bit-perfect desktop player (Stage 2)"
 edition = "2021"
 default-run = "music-deck"

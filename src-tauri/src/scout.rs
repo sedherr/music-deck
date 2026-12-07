@@ -729,6 +729,23 @@ fn sample_weighted<T: Clone>(items: &[T], count: usize, chaos: f64, keep_anchors
     picked
 }
 
+fn bandcamp_slices_for_chaos(chaos: f64) -> &'static [&'static str] {
+    if chaos >= 0.4 {
+        &["new", "top"]
+    } else {
+        // Bandcamp's `rec` slice returns empty for niche underground tags; use `top` with `new` fallback.
+        &["top", "new"]
+    }
+}
+
+fn bandcamp_tag_limits(chaos: f64) -> (usize, usize) {
+    if chaos >= 0.75 {
+        (5, 6)
+    } else {
+        (4, 6)
+    }
+}
+
 pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput) -> Result<ScoutRefreshResult, String> {
     let client = http_client()?;
     let fetched_at = now_iso();
@@ -917,43 +934,52 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
             }
         }
     }
-    let bc_tags = sample_weighted(&bc_tags, if chaos >= 0.75 { 5 } else { 3 }, 1.0, false, &mut rng);
+    let (max_bc_tags, per_tag_quota) = bandcamp_tag_limits(chaos);
+    let bc_tags = sample_weighted(&bc_tags, max_bc_tags, 1.0, false, &mut rng);
+    let bc_slices = bandcamp_slices_for_chaos(chaos);
     for tag in &bc_tags {
         done += 1;
         emit("tangents", done, format!("Digging underground #{tag} on Bandcamp…"), collected.len());
-        let slice = if chaos >= 0.4 { "new" } else { "rec" };
-        if let Ok(bc_resp) = client
-            .post("https://bandcamp.com/api/discover/1/discover_web")
-            .json(&serde_json::json!({
-                "category_id": 0,
-                "tag_norm_names": [tag],
-                "geoname_id": 0,
-                "slice": slice,
-                "time_facet_id": null,
-                "cursor": "*",
-                "size": 20,
-                "include_result_types": ["a"]
-            }))
-            .send()
-            .await
-        {
-            if bc_resp.status().is_success() {
-                if let Ok(bc_v) = bc_resp.json::<Value>().await {
-                    let parsed = parse_bandcamp_discover_web(&bc_v, tag, 9.0, &fetched_at);
-                    let unowned: Vec<_> = parsed
-                        .into_iter()
-                        .filter(|it| {
-                            !input.owned_artists.contains(&norm_entity(&it.artist))
+        let mut unowned: Vec<ScoutItem> = Vec::new();
+        let mut seen_tag_ids: HashSet<String> = HashSet::new();
+        for slice in bc_slices {
+            if unowned.len() >= per_tag_quota {
+                break;
+            }
+            if let Ok(bc_resp) = client
+                .post("https://bandcamp.com/api/discover/1/discover_web")
+                .json(&serde_json::json!({
+                    "category_id": 0,
+                    "tag_norm_names": [tag],
+                    "geoname_id": 0,
+                    "slice": slice,
+                    "time_facet_id": null,
+                    "cursor": "*",
+                    "size": 20,
+                    "include_result_types": ["a"]
+                }))
+                .send()
+                .await
+            {
+                if bc_resp.status().is_success() {
+                    if let Ok(bc_v) = bc_resp.json::<Value>().await {
+                        let parsed = parse_bandcamp_discover_web(&bc_v, tag, 9.0, &fetched_at);
+                        for it in parsed {
+                            if !input.owned_artists.contains(&norm_entity(&it.artist))
                                 && !input.prev_item_ids.contains(&it.item_id)
-                        })
-                        .collect();
-                    for mut it in sample_weighted(&unowned, 4, 1.0, false, &mut rng) {
-                        let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.5;
-                        it.score = ((8.5 + jitter) * 100.0).round() / 100.0;
-                        push_item(&mut collected, &input, it);
+                                && seen_tag_ids.insert(it.item_id.clone())
+                            {
+                                unowned.push(it);
+                            }
+                        }
                     }
                 }
             }
+        }
+        for mut it in sample_weighted(&unowned, per_tag_quota, 1.0, false, &mut rng) {
+            let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.5;
+            it.score = ((8.5 + jitter) * 100.0).round() / 100.0;
+            push_item(&mut collected, &input, it);
         }
     }
 
@@ -1261,7 +1287,7 @@ pub async fn run_rabbit_hole(app: Option<&AppHandle>, input: RabbitHoleInput) ->
                             20usize.saturating_sub(collected.len())
                         };
                         for mut it in sample_weighted(&fresh, need, 1.0, false, &mut rng) {
-                            it.seed_reason = format!("Rabbit hole · #{tag}");
+                            it.seed_reason = format!("#{tag}");
                             let jitter = ((pseudo_rand_u64(&mut rng) % 1000) as f64 / 1000.0) * 3.0;
                             it.score = ((8.8 + jitter) * 100.0).round() / 100.0;
                             push(&mut collected, it);
@@ -1678,5 +1704,14 @@ mod tests {
         assert!(!f1.exists());
         assert!(f2.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focused_mode_avoids_empty_rec_slice_and_targets_full_yield() {
+        let focused = bandcamp_slices_for_chaos(0.0);
+        assert!(!focused.contains(&"rec"), "Focused mode must not rely on empty Bandcamp rec slice");
+        assert_eq!(focused, &["top", "new"]);
+        let (tags, per_tag) = bandcamp_tag_limits(0.0);
+        assert!(tags * per_tag >= 20, "Focused mode should target >=20 Bandcamp candidates");
     }
 }

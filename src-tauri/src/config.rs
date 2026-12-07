@@ -50,6 +50,9 @@ pub struct AppConfig {
     pub external_index_root: Option<String>,
     pub core_url: Option<String>,
     pub core_dir: Option<String>,
+    pub core_bearer_token: Option<String>,
+    pub core_tailscale_enabled: bool,
+    pub core_tailscale_ip: Option<String>,
     pub stems_root: Option<String>,
     pub packs_root: Option<String>,
     pub ableton_path: Option<String>,
@@ -67,6 +70,9 @@ impl Default for AppConfig {
             external_index_root: None,
             core_url: None,
             core_dir: None,
+            core_bearer_token: None,
+            core_tailscale_enabled: false,
+            core_tailscale_ip: None,
             stems_root: None,
             packs_root: None,
             ableton_path: None,
@@ -204,5 +210,27 @@ pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
 pub fn replace_in_memory_for_test(cfg: AppConfig) {
     if let Ok(mut g) = lock().write() {
         *g = cfg;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_backward_compatible_deserialization() {
+        let legacy_json = r#"{
+            "version": 1,
+            "mode": "external_core",
+            "library_folders": ["D:\\Music"],
+            "external_index_root": "D:\\Music_Index",
+            "core_url": "http://127.0.0.1:7700",
+            "onboarding_completed": true
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).expect("legacy AppConfig must parse");
+        assert_eq!(parsed.mode, CatalogMode::ExternalCore);
+        assert_eq!(parsed.core_bearer_token, None);
+        assert!(!parsed.core_tailscale_enabled);
+        assert_eq!(parsed.core_tailscale_ip, None);
     }
 }
