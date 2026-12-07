@@ -210,6 +210,30 @@ impl CoreClient {
         Ok(parse_path(&v))
     }
 
+    pub async fn track_neighbors(&self, track_id: &str, k: usize, exclude: &[String]) -> Result<Vec<SearchHit>, String> {
+        let url = format!("{}/tracks/{}/neighbors", core_base(), track_id);
+        let mut params: Vec<(String, String)> = vec![("k".into(), k.to_string())];
+        if !exclude.is_empty() {
+            params.push(("exclude".into(), exclude.join(",")));
+        }
+        let res = self
+            .http
+            .get(&url)
+            .query(&params)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|e| format!("music-core unreachable ({url}): {e}"))?;
+        self.note(|s| s.reachable = true);
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("music-core /tracks/{track_id}/neighbors -> {status}"));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Ok(parse_hits(&v))
+    }
+
     pub async fn radio_crates(&self) -> Result<Value, String> {
         let url = format!("{}/radio/crates", core_base());
         let res = self.http.get(&url).send().await.map_err(|e| format!("music-core unreachable ({url}): {e}"))?;

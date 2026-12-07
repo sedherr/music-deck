@@ -1,10 +1,10 @@
 // Library tab: playlist rail + cover canvas | 3-column cascade | 120 FPS virtualized table.
 
-import { api, type Playlist, type Track } from "../api";
+import { api, type Playlist, type RecentPlayItem, type Track } from "../api";
 import { drawCover } from "../covers";
-import { bindPointerScrub, escapeStack, ScrollMemory, uiPrefs } from "../dom";
+import { bindPointerScrub, escapeStack, persistJson, ScrollMemory, uiPrefs } from "../dom";
 import { icons } from "../icons";
-import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, startRadioFromTrack, store, toast } from "../store";
+import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, startRadioFromTrack, store, toast, toastAction } from "../store";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
 
 const CASCADE_ROW_H = 22;
@@ -176,6 +176,27 @@ type FacetMode = "genre" | "scene" | "label";
 type ArtistMode = "moniker" | "creator";
 type AlbumMode = "all" | "gems";
 
+const RECENT_PLAYLIST_ID = "__recent__";
+const SMART_CRATES_KEY = "music-deck.smart-crates.v1";
+
+interface SmartCrate {
+  id: string;
+  name: string;
+  playlistId: string | null;
+  facetMode: FacetMode;
+  facetSel: string | null;
+  artistMode: ArtistMode;
+  artistSel: string | null;
+  albumMode: AlbumMode;
+  albumSel: string | null;
+  bpmMin: number | null;
+  bpmMax: number | null;
+  camelotKey: string | null;
+  unplayedOnly: boolean;
+}
+
+const smartCratesStore = persistJson<{ items: SmartCrate[] }>(SMART_CRATES_KEY, { items: [] });
+
 interface CascadeItem {
   key: string | null;
   label: string;
@@ -191,6 +212,9 @@ export class LibraryView {
   readonly el = h("section", "library", { "aria-label": "Library" });
 
   private playlists: Playlist[] = [];
+  private recentPlays: RecentPlayItem[] = [];
+  private smartCrates: SmartCrate[] = smartCratesStore.load().items;
+  private activeCrateId: string | null = null;
   private playlistSel: string | null = null;
   private facetMode: FacetMode = uiPrefs.load().facetMode;
   private artistMode: ArtistMode = uiPrefs.load().artistMode;
@@ -198,6 +222,10 @@ export class LibraryView {
   private facetSel: string | null = null;
   private artistSel: string | null = null;
   private albumSel: string | null = null;
+  private bpmMin: number | null = null;
+  private bpmMax: number | null = null;
+  private camelotKey: string | null = null;
+  private unplayedOnly = false;
   private sortKey: ColKey | null = (uiPrefs.load().sortKey as ColKey | null) ?? null;
   private sortDir: 1 | -1 = uiPrefs.load().sortDir === -1 ? -1 : 1;
   private selectedId: string | null = null;
@@ -206,7 +234,7 @@ export class LibraryView {
   private scrollMemory = new ScrollMemory();
   private lastFilterSig = "";
 
-  private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Playlists" });
+  private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Library, Smart Crates, and Playlists" });
   private coverCanvas = h("canvas", "rail-cover-canvas", { width: "232", height: "232", "aria-hidden": "true" });
   private coverMeta = h("div", "rail-cover-meta");
   private head = h("table", "lib-head");
@@ -214,6 +242,10 @@ export class LibraryView {
   private viewport = h("div", "lib-viewport", { tabindex: "0", role: "grid", "aria-label": "Tracks" });
   private status = h("div", "lib-status");
   private statusCount = h("span", "lib-status-count");
+  private statusChips = h("div", "lib-status-chips");
+  private saveCrateBtn = h("button", "status-save-crate", { type: "button", title: "Save active filter as a pinned Smart Crate" });
+  private cratePopover = h("div", "crate-popover", { role: "dialog", "aria-label": "Save Smart Crate", hidden: "" });
+  private cratePopoverTrigger: HTMLElement | null = null;
   private menu = h("div", "ctxmenu", { role: "menu", hidden: "" });
   private table: VirtualList<Track>;
   private facetList!: VirtualList<CascadeItem>;
@@ -234,9 +266,9 @@ export class LibraryView {
     this.el.style.setProperty("--drawer-w", `${initDrawerW}px`);
 
     // Rail (fixed default width)
-    const rail = h("aside", "rail", { "aria-label": "Playlists and cover" });
+    const rail = h("aside", "rail", { "aria-label": "Library, Smart Crates, and cover" });
     const railHead = h("div", "rail-head");
-    railHead.textContent = "Playlists";
+    railHead.textContent = "Browse";
     const cover = h("div", "rail-cover");
     cover.append(this.coverCanvas, this.coverMeta);
     rail.append(railHead, this.railList, cover);
@@ -244,18 +276,24 @@ export class LibraryView {
     // Cascade
     const cascade = h("div", "cascade");
     this.facetList = this.makeCascadeCol(cascade, "facet", (k) => {
+      this.activeCrateId = null;
       this.facetSel = k;
       this.artistSel = null;
       this.albumSel = null;
+      this.renderRail();
       this.recompute();
     });
     this.artistList = this.makeCascadeCol(cascade, "artist", (k) => {
+      this.activeCrateId = null;
       this.artistSel = k;
       this.albumSel = null;
+      this.renderRail();
       this.recompute();
     });
     this.albumList = this.makeCascadeCol(cascade, "album", (k) => {
+      this.activeCrateId = null;
       this.albumSel = k;
+      this.renderRail();
       this.recompute();
     });
 
@@ -264,7 +302,11 @@ export class LibraryView {
     const thead = h("thead");
     thead.append(this.headRow);
     this.head.append(thead);
-    this.status.append(this.statusCount);
+    const statusLeft = h("div", "lib-status-left");
+    statusLeft.append(this.statusCount, this.statusChips);
+    this.saveCrateBtn.textContent = "+ Save Crate";
+    this.saveCrateBtn.addEventListener("click", () => this.openCratePopover(this.saveCrateBtn));
+    this.status.append(statusLeft, this.saveCrateBtn);
     tableWrap.append(this.head, this.viewport, this.status);
     this.table = new VirtualList<Track>(this.viewport, store.rowHeight, () => this.createRow(), (el, t, i) => this.renderRow(el, t, i));
     this.viewport.addEventListener(
@@ -317,7 +359,7 @@ export class LibraryView {
     });
 
     this.el.append(rail, main, this.drawerSplitter, this.drawer.el);
-    document.body.append(this.menu);
+    document.body.append(this.menu, this.cratePopover);
 
     this.renderHeader();
     this.renderCascadeHeads();
@@ -329,11 +371,13 @@ export class LibraryView {
       this.recompute();
     });
     store.sub("tracks-meta", () => {
-      if (this.albumMode === "gems") this.recompute(true);
+      void this.loadRecentPlays();
+      if (this.albumMode === "gems" || this.unplayedOnly) this.recompute(true);
       else this.table.invalidate();
     });
     store.sub("nowplaying", () => {
       const pid = store.nowPlayingId ?? null;
+      if (pid) void this.loadRecentPlays();
       if (store.followPlaying && pid && pid !== this.lastFollowedId) {
         this.lastFollowedId = pid;
         this.snapToTrackInView(pid, false);
@@ -368,6 +412,7 @@ export class LibraryView {
       this.table.rebuild();
     });
     this.loadPlaylists();
+    void this.loadRecentPlays();
   }
 
   mount(host: HTMLElement) {
@@ -642,9 +687,78 @@ export class LibraryView {
       this.facetSel ?? "",
       this.artistSel ?? "",
       this.albumSel ?? "",
+      this.bpmMin ?? "",
+      this.bpmMax ?? "",
+      this.camelotKey ?? "",
+      this.unplayedOnly ? "1" : "0",
       this.sortKey ?? "",
       this.sortDir,
     ].join("|");
+  }
+
+  private matchesExtraRules(
+    t: Track,
+    rules: { bpmMin: number | null; bpmMax: number | null; camelotKey: string | null; unplayedOnly: boolean },
+  ): boolean {
+    if (rules.bpmMin != null && (t.bpm == null || t.bpm < rules.bpmMin)) return false;
+    if (rules.bpmMax != null && (t.bpm == null || t.bpm > rules.bpmMax)) return false;
+    if (rules.camelotKey) {
+      const want = rules.camelotKey.trim().toUpperCase();
+      if ((t.musical_key ?? "").trim().toUpperCase() !== want) return false;
+    }
+    if (rules.unplayedOnly && t.play_count > 0) return false;
+    return true;
+  }
+
+  private facetsForMode(t: Track, mode: FacetMode): string[] {
+    const v = mode === "genre" ? t.genre : mode === "scene" ? t.scene : t.label;
+    const raw = v?.trim();
+    if (!raw) return ["—"];
+    if (mode === "label") return [raw];
+    const toks = Array.from(new Set(raw.split(";").map((s) => s.trim()).filter(Boolean)));
+    return toks.length ? toks : ["—"];
+  }
+
+  private artistsForMode(t: Track, mode: ArtistMode): string[] {
+    if (mode === "creator") {
+      const raw = (t.creator ?? t.moniker ?? t.artist)?.trim();
+      if (!raw) return ["—"];
+      const toks = Array.from(new Set(raw.split(" · ").map((s) => s.trim()).filter(Boolean)));
+      return toks.length ? toks : ["—"];
+    }
+    return [(t.moniker ?? t.artist)?.trim() || "—"];
+  }
+
+  private countCrateMatches(crate: SmartCrate): number {
+    let base = store.tracks;
+    if (crate.playlistId === RECENT_PLAYLIST_ID) {
+      base = this.recentPlays.map((r) => store.byId.get(r.track_id)).filter((t): t is Track => !!t);
+    } else if (crate.playlistId) {
+      const pl = this.playlists.find((p) => p.id === crate.playlistId);
+      base = pl ? pl.track_ids.map((id) => store.byId.get(id)).filter((t): t is Track => !!t) : store.tracks;
+    }
+    let count = 0;
+    const unplayedAlbumKeys =
+      crate.albumMode === "gems"
+        ? (() => {
+            const byAlb = new Map<string, boolean>();
+            for (const t of base) {
+              const k = albumKey(t);
+              if (t.play_count > 0) byAlb.set(k, false);
+              else if (!byAlb.has(k)) byAlb.set(k, true);
+            }
+            return byAlb;
+          })()
+        : null;
+    for (const t of base) {
+      if (crate.facetSel != null && !this.facetsForMode(t, crate.facetMode).includes(crate.facetSel)) continue;
+      if (crate.artistSel != null && !this.artistsForMode(t, crate.artistMode).includes(crate.artistSel)) continue;
+      if (crate.albumSel != null && albumKey(t) !== crate.albumSel) continue;
+      if (unplayedAlbumKeys && !unplayedAlbumKeys.get(albumKey(t))) continue;
+      if (!this.matchesExtraRules(t, crate)) continue;
+      count++;
+    }
+    return count;
   }
 
   private recompute(keepScroll = false) {
@@ -653,7 +767,9 @@ export class LibraryView {
     }
     const all = store.tracks;
     let base = all;
-    if (this.playlistSel) {
+    if (this.playlistSel === RECENT_PLAYLIST_ID) {
+      base = this.recentPlays.map((r) => store.byId.get(r.track_id)).filter((t): t is Track => !!t);
+    } else if (this.playlistSel) {
       const pl = this.playlists.find((p) => p.id === this.playlistSel);
       base = pl ? pl.track_ids.map((id) => store.byId.get(id)).filter((t): t is Track => !!t) : all;
     }
@@ -704,11 +820,23 @@ export class LibraryView {
     else if (this.albumMode === "gems") f3 = albumEntries.flatMap(([, a]) => a.tracks);
     else f3 = f2;
 
+    if (this.bpmMin != null || this.bpmMax != null || this.camelotKey || this.unplayedOnly) {
+      const rules = {
+        bpmMin: this.bpmMin,
+        bpmMax: this.bpmMax,
+        camelotKey: this.camelotKey,
+        unplayedOnly: this.unplayedOnly,
+      };
+      f3 = f3.filter((t) => this.matchesExtraRules(t, rules));
+    }
+
     this.rows = this.sort(f3);
     store.visibleIds = this.rows.map((t) => t.id);
 
     const filterParts: string[] = [];
-    if (this.playlistSel) {
+    if (this.playlistSel === RECENT_PLAYLIST_ID) {
+      filterParts.push("Recently Played");
+    } else if (this.playlistSel) {
       const pl = this.playlists.find((p) => p.id === this.playlistSel);
       if (pl) filterParts.push(pl.name);
     }
@@ -716,6 +844,11 @@ export class LibraryView {
     if (this.artistSel) filterParts.push(this.artistSel);
     if (this.albumSel) filterParts.push(albums.get(this.albumSel)?.label ?? this.albumSel);
     else if (this.albumMode === "gems") filterParts.push("Unheard Gems");
+    if (this.bpmMin != null || this.bpmMax != null) {
+      filterParts.push(`${this.bpmMin ?? "…"}–${this.bpmMax ?? "…"} BPM`);
+    }
+    if (this.camelotKey) filterParts.push(this.camelotKey.toUpperCase());
+    if (this.unplayedOnly) filterParts.push("Unplayed");
     const nextFilterLabel = filterParts.length ? filterParts.join(" · ") : null;
     if (store.filterLabel !== nextFilterLabel) {
       store.filterLabel = nextFilterLabel;
@@ -739,7 +872,45 @@ export class LibraryView {
       this.table.setItems(this.rows, keepScroll);
     }
     this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${all.length.toLocaleString()} tracks`;
+    this.renderStatusChips();
     this.paintCover();
+  }
+
+  private renderStatusChips() {
+    this.statusChips.textContent = "";
+    const addChip = (label: string, onClear: () => void) => {
+      const b = h("button", "status-rule-chip", { type: "button", title: `Remove ${label}` });
+      b.textContent = `${label} ×`;
+      b.addEventListener("click", () => {
+        this.activeCrateId = null;
+        onClear();
+        this.renderRail();
+        this.recompute();
+      });
+      this.statusChips.append(b);
+    };
+    if (this.bpmMin != null || this.bpmMax != null) {
+      const bpmLabel =
+        this.bpmMin != null && this.bpmMax != null
+          ? `${this.bpmMin}–${this.bpmMax} BPM`
+          : this.bpmMin != null
+            ? `≥${this.bpmMin} BPM`
+            : `≤${this.bpmMax} BPM`;
+      addChip(bpmLabel, () => {
+        this.bpmMin = null;
+        this.bpmMax = null;
+      });
+    }
+    if (this.camelotKey) {
+      addChip(`Key ${this.camelotKey.toUpperCase()}`, () => {
+        this.camelotKey = null;
+      });
+    }
+    if (this.unplayedOnly) {
+      addChip("Unplayed", () => {
+        this.unplayedOnly = false;
+      });
+    }
   }
 
   private sort(src: Track[]): Track[] {
@@ -750,6 +921,7 @@ export class LibraryView {
       collator.compare(a.title, b.title);
     const col = COLS.find((c) => c.key === this.sortKey);
     if (!col?.sort) {
+      if (this.playlistSel === RECENT_PLAYLIST_ID) return src.slice(); // keep reverse-chronological play order
       if (this.albumMode === "gems" && this.albumSel == null) return src.slice(); // keep gem ranking
       return src.slice().sort(natural);
     }
@@ -795,9 +967,14 @@ export class LibraryView {
   }
 
   applyFilterPill(kind: FilterPillKind, value: string) {
+    this.activeCrateId = null;
     this.playlistSel = null;
     this.albumSel = null;
     this.albumMode = "all";
+    this.bpmMin = null;
+    this.bpmMax = null;
+    this.camelotKey = null;
+    this.unplayedOnly = false;
     if (kind === "creator") {
       this.facetSel = null;
       this.artistMode = "creator";
@@ -816,9 +993,14 @@ export class LibraryView {
 
   /** Clears filters and scrolls `id` into view (used by Ctrl+K "reveal" & Locate playing). */
   revealTrack(id: string) {
+    this.activeCrateId = null;
     this.playlistSel = null;
     this.facetSel = this.artistSel = this.albumSel = null;
     this.albumMode = "all";
+    this.bpmMin = null;
+    this.bpmMax = null;
+    this.camelotKey = null;
+    this.unplayedOnly = false;
     this.renderCascadeHeads();
     this.renderRail();
     this.recompute();
@@ -842,24 +1024,236 @@ export class LibraryView {
     this.renderRail();
   }
 
+  private async loadRecentPlays() {
+    try {
+      this.recentPlays = await api.listRecentlyPlayed(250);
+    } catch {
+      this.recentPlays = [];
+    }
+    this.renderRail();
+    if (this.playlistSel === RECENT_PLAYLIST_ID) {
+      this.recompute(true);
+    }
+  }
+
+  private saveSmartCrates() {
+    smartCratesStore.save({ items: this.smartCrates });
+  }
+
+  private applySmartCrate(crate: SmartCrate) {
+    this.activeCrateId = crate.id;
+    this.playlistSel = crate.playlistId;
+    this.facetMode = crate.facetMode;
+    this.facetSel = crate.facetSel;
+    this.artistMode = crate.artistMode;
+    this.artistSel = crate.artistSel;
+    this.albumMode = crate.albumMode;
+    this.albumSel = crate.albumSel;
+    this.bpmMin = crate.bpmMin;
+    this.bpmMax = crate.bpmMax;
+    this.camelotKey = crate.camelotKey;
+    this.unplayedOnly = crate.unplayedOnly;
+    uiPrefs.save({ facetMode: crate.facetMode, artistMode: crate.artistMode, albumMode: crate.albumMode });
+    this.renderCascadeHeads();
+    this.renderRail();
+    this.recompute();
+  }
+
+  private deleteSmartCrate(crateId: string) {
+    const idx = this.smartCrates.findIndex((c) => c.id === crateId);
+    if (idx < 0) return;
+    const [removed] = this.smartCrates.splice(idx, 1);
+    const wasActive = this.activeCrateId === crateId;
+    if (wasActive) this.activeCrateId = null;
+    this.saveSmartCrates();
+    this.renderRail();
+    toastAction({
+      message: `Removed Smart Crate "${removed.name}"`,
+      durationMs: 5000,
+      onUndo: () => {
+        const at = Math.min(idx, this.smartCrates.length);
+        this.smartCrates.splice(at, 0, removed);
+        if (wasActive) this.activeCrateId = removed.id;
+        this.saveSmartCrates();
+        this.renderRail();
+      },
+    });
+  }
+
+  private closeCratePopover() {
+    if (this.cratePopover.hidden) return;
+    this.cratePopover.hidden = true;
+    escapeStack.remove("smart-crate-popover");
+    this.cratePopoverTrigger?.focus({ preventScroll: true });
+    this.cratePopoverTrigger = null;
+  }
+
+  private openCratePopover(trigger: HTMLElement) {
+    if (!this.cratePopover.hidden) {
+      this.closeCratePopover();
+      return;
+    }
+    this.cratePopoverTrigger = trigger;
+    const suggestedName = store.filterLabel || "Smart Crate";
+    const escAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    this.cratePopover.innerHTML = `
+      <form class="crate-form" id="crate-form">
+        <div class="crate-form-title">Pin Smart Crate</div>
+        <label class="crate-field">
+          <span>Name</span>
+          <input type="text" id="crate-name" class="crate-input" value="${escAttr(suggestedName)}" maxlength="64" required />
+        </label>
+        <div class="crate-rule-grid">
+          <label class="crate-field">
+            <span>BPM min</span>
+            <input type="number" id="crate-bpm-min" class="crate-input" min="40" max="240" placeholder="Any" value="${this.bpmMin ?? ""}" />
+          </label>
+          <label class="crate-field">
+            <span>BPM max</span>
+            <input type="number" id="crate-bpm-max" class="crate-input" min="40" max="240" placeholder="Any" value="${this.bpmMax ?? ""}" />
+          </label>
+          <label class="crate-field">
+            <span>Key</span>
+            <input type="text" id="crate-key" class="crate-input" maxlength="6" placeholder="e.g. 8A" value="${escAttr(this.camelotKey ?? "")}" />
+          </label>
+        </div>
+        <label class="crate-check">
+          <input type="checkbox" id="crate-unplayed"${this.unplayedOnly ? " checked" : ""} />
+          <span>Unplayed only (0 plays)</span>
+        </label>
+        <div class="crate-form-foot">
+          <button type="button" class="crate-btn" id="crate-cancel">Cancel</button>
+          <button type="submit" class="crate-btn crate-btn-primary">Pin Crate</button>
+        </div>
+      </form>
+    `;
+
+    this.cratePopover.hidden = false;
+    const rect = trigger.getBoundingClientRect();
+    const popW = 284;
+    const popH = 236;
+    const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left - popW + rect.width));
+    const top = rect.top > popH + 16 ? rect.top - popH - 8 : Math.min(window.innerHeight - popH - 10, rect.bottom + 8);
+    this.cratePopover.style.left = `${Math.round(left)}px`;
+    this.cratePopover.style.top = `${Math.round(top)}px`;
+
+    const nameInput = this.cratePopover.querySelector<HTMLInputElement>("#crate-name")!;
+    nameInput.focus();
+    nameInput.select();
+
+    this.cratePopover.querySelector("#crate-cancel")?.addEventListener("click", () => this.closeCratePopover());
+    this.cratePopover.querySelector<HTMLFormElement>("#crate-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const name = nameInput.value.trim() || "Smart Crate";
+      const minRaw = this.cratePopover.querySelector<HTMLInputElement>("#crate-bpm-min")!.value.trim();
+      const maxRaw = this.cratePopover.querySelector<HTMLInputElement>("#crate-bpm-max")!.value.trim();
+      const keyRaw = this.cratePopover.querySelector<HTMLInputElement>("#crate-key")!.value.trim().toUpperCase();
+      const unplayed = this.cratePopover.querySelector<HTMLInputElement>("#crate-unplayed")!.checked;
+      const bpmMin = minRaw && Number.isFinite(Number(minRaw)) ? Number(minRaw) : null;
+      const bpmMax = maxRaw && Number.isFinite(Number(maxRaw)) ? Number(maxRaw) : null;
+      const crate: SmartCrate = {
+        id: `crate_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        playlistId: this.playlistSel,
+        facetMode: this.facetMode,
+        facetSel: this.facetSel,
+        artistMode: this.artistMode,
+        artistSel: this.artistSel,
+        albumMode: this.albumMode,
+        albumSel: this.albumSel,
+        bpmMin,
+        bpmMax,
+        camelotKey: keyRaw || null,
+        unplayedOnly: unplayed,
+      };
+      this.smartCrates.unshift(crate);
+      this.saveSmartCrates();
+      this.closeCratePopover();
+      this.applySmartCrate(crate);
+      toast(`Pinned Smart Crate "${crate.name}"`);
+    });
+
+    escapeStack.push("smart-crate-popover", () => this.closeCratePopover(), trigger);
+  }
+
   private renderRail() {
     this.railList.textContent = "";
+    const addSection = (label: string, action?: { text: string; title: string; onClick: (btn: HTMLButtonElement) => void }) => {
+      const li = h("li", "rail-section", { role: "presentation" });
+      const sp = h("span");
+      sp.textContent = label;
+      li.append(sp);
+      if (action) {
+        const b = h("button", "rail-sec-btn", { type: "button", title: action.title });
+        b.textContent = action.text;
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          action.onClick(b);
+        });
+        li.append(b);
+      }
+      this.railList.append(li);
+    };
     const add = (id: string | null, name: string, count: number) => {
-      const li = h("li", "rail-item", { role: "option", "aria-selected": String(this.playlistSel === id), tabindex: "-1" });
-      li.innerHTML = `<span class="rail-name"></span><span class="rail-count"></span>`;
+      const selected = this.activeCrateId == null && this.playlistSel === id;
+      const li = h("li", "rail-item", { role: "option", "aria-selected": String(selected), tabindex: "-1" });
+      li.innerHTML = `<span class="rail-name"></span><span class="rail-count num-tabular"></span>`;
       (li.children[0] as HTMLElement).textContent = name;
       (li.children[1] as HTMLElement).textContent = count.toLocaleString();
       li.addEventListener("click", () => {
+        this.activeCrateId = null;
         this.playlistSel = id;
         this.facetSel = this.artistSel = this.albumSel = null;
+        this.bpmMin = this.bpmMax = null;
+        this.camelotKey = null;
+        this.unplayedOnly = false;
         this.renderRail();
         this.recompute();
       });
       li.addEventListener("dblclick", () => void playFrom(this.rows.map((t) => t.id), 0));
       this.railList.append(li);
     };
+
     add(null, "Library", store.tracks.length);
-    for (const p of this.playlists) add(p.id, p.name, p.track_ids.length);
+    const recentCount = this.recentPlays.reduce((n, r) => n + (store.byId.has(r.track_id) ? 1 : 0), 0);
+    add(RECENT_PLAYLIST_ID, "Recently Played", recentCount);
+
+    addSection("Smart Crates", {
+      text: "+ Save",
+      title: "Save current filter as a Smart Crate",
+      onClick: (btn) => this.openCratePopover(btn),
+    });
+    if (!this.smartCrates.length) {
+      const empty = h("li", "rail-empty", { role: "presentation" });
+      empty.textContent = "Pin any filter or BPM/key rule";
+      this.railList.append(empty);
+    } else {
+      for (const crate of this.smartCrates) {
+        const selected = this.activeCrateId === crate.id;
+        const li = h("li", "rail-item rail-crate", { role: "option", "aria-selected": String(selected), tabindex: "-1" });
+        const nameEl = h("span", "rail-name");
+        nameEl.textContent = crate.name;
+        const right = h("span", "rail-right");
+        const cntEl = h("span", "rail-count num-tabular");
+        cntEl.textContent = this.countCrateMatches(crate).toLocaleString();
+        const delBtn = h("button", "rail-del", { type: "button", title: `Remove "${crate.name}"`, "aria-label": `Remove Smart Crate ${crate.name}` });
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deleteSmartCrate(crate.id);
+        });
+        right.append(cntEl, delBtn);
+        li.append(nameEl, right);
+        li.addEventListener("click", () => this.applySmartCrate(crate));
+        li.addEventListener("dblclick", () => void playFrom(this.rows.map((t) => t.id), 0));
+        this.railList.append(li);
+      }
+    }
+
+    if (this.playlists.length) {
+      addSection("Playlists");
+      for (const p of this.playlists) add(p.id, p.name, p.track_ids.length);
+    }
   }
 
   private paintCover() {

@@ -743,6 +743,22 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
             (bar_idx, bar_idx + bars as i64)
         }
 
+        pub fn bar_window_for_range(&self, track_id: &str, start_ms: u64, end_ms: Option<u64>, default_bars: u32) -> (i64, i64) {
+            let (sb, default_eb) = self.bar_window_for_position(track_id, start_ms, default_bars);
+            let Some(end) = end_ms.filter(|&e| e > start_ms) else {
+                return (sb, default_eb);
+            };
+            let bpm: Option<f64> = self
+                .conn
+                .query_row("SELECT bpm FROM tracks WHERE track_id = ?1", params![track_id], |r| r.get(0))
+                .ok()
+                .flatten();
+            let bar_s = 240.0 / bpm.unwrap_or(120.0).max(40.0);
+            let span_s = (end - start_ms) as f64 / 1000.0;
+            let span_bars = (span_s / bar_s).round().clamp(1.0, 32.0) as i64;
+            (sb, sb + span_bars)
+        }
+
         pub fn banned_and_anchor_seeds(&self) -> Result<(HashSet<String>, HashSet<String>), String> {
             let mut banned = HashSet::new();
             let mut anchors = HashSet::new();

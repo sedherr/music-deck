@@ -104,6 +104,12 @@ export class LibraryDrawer {
     this.qViewport.append(this.qSpacer, this.qLayer);
 
     this.bindEvents();
+    store.addEventListener("daemon", () => {
+      if (store.daemon.status === "online") {
+        this.neighborCache.clear();
+        if (this.open && this.tab === "inspector") this.refreshInspector(true);
+      }
+    });
     this.syncVisibility();
     this.syncTabs();
     this.refreshQueue();

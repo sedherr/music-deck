@@ -64,6 +64,7 @@ fn main() {
             commands::list_tracks,
             commands::list_scenes,
             commands::list_playlists,
+            commands::list_recently_played,
             commands::load_cover_atlas,
             commands::load_umap_points,
             commands::load_waveform_peaks,

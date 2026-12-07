@@ -160,3 +160,41 @@ fn surprise_me_bans_negative_poles_normalizes_prior_and_logs_release_id() {
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn telemetry_recently_played_and_clipped_roulette_window() {
+    let dir = std::env::temp_dir().join(format!("music_deck_track_a_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db_path = dir.join("telemetry.sqlite");
+    let t = Telemetry::open_at(&db_path.to_string_lossy()).expect("open temp telemetry");
+
+    // Record plays across library, omakase, and radio_stream modes with explicit ordering.
+    t.begin_play_with_ratio("tr_a", "library", 1.0, None).expect("play a1");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.begin_play_with_ratio("tr_b", "omakase", 1.0, None).expect("play b");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.begin_play_with_ratio("tr_c", "radio", 1.02, None).expect("play c");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.begin_play_with_ratio("tr_a", "library", 1.0, None).expect("play a2");
+
+    let recent = t.recently_played(10).expect("recently_played");
+    let ids: Vec<&str> = recent.iter().map(|r| r.track_id.as_str()).collect();
+    assert_eq!(ids, vec!["tr_a", "tr_c", "tr_b"]);
+    assert_eq!(recent[1].listen_mode, "radio");
+    assert_eq!(recent[2].listen_mode, "omakase");
+
+    // Stage a clipped 4-bar waveform loop and verify exact ms & bar window round-trip.
+    let item_id = t
+        .stage_roulette("tr_clip", "loop", Some(16), Some(20), Some(32_000), Some(40_000))
+        .expect("stage_roulette");
+    let staged = t.list_staged_roulette().expect("list_staged_roulette");
+    let item = staged.iter().find(|x| x.item_id == item_id).expect("staged item present");
+    assert_eq!(item.track_id, "tr_clip");
+    assert_eq!(item.start_bar, 16);
+    assert_eq!(item.end_bar, 20);
+    assert_eq!(item.start_ms, Some(32_000));
+    assert_eq!(item.end_ms, Some(40_000));
+
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}

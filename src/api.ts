@@ -121,8 +121,18 @@ export interface StagedRouletteItem {
   track_id: string;
   start_bar: number;
   end_bar: number;
+  start_ms?: number | null;
+  end_ms?: number | null;
   lane_hint: string;
   created_at: string;
+}
+
+export interface RecentPlayItem {
+  track_id: string;
+  started_at: string;
+  listen_mode: string;
+  listened_ms: number;
+  completion_ratio: number;
 }
 
 export interface RoulettePackLane {
@@ -390,6 +400,7 @@ export const api = {
   listTracks: () => backend.call<Track[]>("list_tracks"),
   listScenes: () => backend.call<Record<string, unknown>[]>("list_scenes"),
   listPlaylists: () => backend.call<Playlist[]>("list_playlists"),
+  listRecentlyPlayed: (limit = 250) => backend.call<RecentPlayItem[]>("list_recently_played", { limit }),
   loadCoverAtlas: (atlasId: number, mip?: 0 | 1 | 2) =>
     backend.call<ArrayBuffer>("load_cover_atlas", { atlasId, mip: mip ?? null }),
   loadUmapPoints: () => backend.call<UmapPoint[]>("load_umap_points"),
@@ -529,6 +540,7 @@ function createPreviewBackend(): Backend {
     }
   }
   const byId = new Map(tracks.map((t) => [t.id, t]));
+  const previewStaged: StagedRouletteItem[] = [];
   const playlists: Playlist[] = ["Late Night Screw", "Sample Diggin'", "Rainy Bristol", "Gym Phonk", "Ableton Jar"].map((name, i) => ({
     id: `preview-${i}`,
     name,
@@ -934,6 +946,14 @@ function createPreviewBackend(): Backend {
     list_tracks: () => tracks.map((t) => ({ ...t })),
     list_scenes: () => scenes.map((name, i) => ({ id: i + 1, name })),
     list_playlists: () => playlists,
+    list_recently_played: () =>
+      tracks.slice(0, 12).map((t, idx) => ({
+        track_id: t.id,
+        started_at: new Date(Date.now() - idx * 240_000).toISOString(),
+        listen_mode: idx % 3 === 0 ? "library" : idx % 3 === 1 ? "omakase" : "radio",
+        listened_ms: Math.min(t.duration_ms ?? 95_000, 95_000),
+        completion_ratio: 0.65,
+      })),
     load_cover_atlas: ({ atlasId }) => {
       if (!atlasCache.has(atlasId)) atlasCache.set(atlasId, makeAtlas(atlasId));
       return atlasCache.get(atlasId);
@@ -1064,9 +1084,33 @@ function createPreviewBackend(): Backend {
       const t = status.track_id != null ? byId.get(status.track_id) : null;
       if (t) t.rating = stars;
     },
-    stage_roulette: () => crypto.randomUUID(),
-    list_staged_roulette: () => [],
-    remove_staged_roulette: () => {},
+    stage_roulette: ({ trackId, kind, startMs, endMs }) => {
+      const id = crypto.randomUUID();
+      const t = byId.get(trackId);
+      const bpm = t?.bpm || 120;
+      const barMs = 240_000 / Math.max(45, bpm);
+      const sb = startMs != null ? Math.max(0, Math.floor(startMs / barMs)) : 0;
+      const eb =
+        startMs != null && endMs != null && endMs > startMs
+          ? sb + Math.max(1, Math.round((endMs - startMs) / barMs))
+          : sb + 8;
+      previewStaged.unshift({
+        item_id: id,
+        track_id: trackId,
+        start_bar: sb,
+        end_bar: eb,
+        start_ms: startMs ?? null,
+        end_ms: endMs ?? null,
+        lane_hint: kind || "track",
+        created_at: new Date().toISOString(),
+      });
+      return id;
+    },
+    list_staged_roulette: () => previewStaged.slice(),
+    remove_staged_roulette: ({ itemId }) => {
+      const idx = previewStaged.findIndex((x) => x.item_id === itemId);
+      if (idx >= 0) previewStaged.splice(idx, 1);
+    },
     update_staged_lane: () => {},
     list_roulette_packs: () => [],
     play_local_pack_audio: () => {},

@@ -21,6 +21,7 @@ import {
   store,
   surpriseMe,
   toast,
+  toastAction,
   togglePlay,
   triggerLastUndo,
 } from "./store";
@@ -72,10 +73,18 @@ app.innerHTML = `
 </main>
 
 <footer class="player" aria-label="Player">
-  <div class="scrubber" id="scrubber" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00">
+  <div class="scrubber" id="scrubber" role="slider" tabindex="0" aria-label="Seek (Shift+drag to clip loop)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00">
     <canvas class="scrub-wave" id="scrub-wave" aria-hidden="true"></canvas>
     <div class="scrub-track"><div class="scrub-hover"></div><div class="scrub-fill"></div><div class="scrub-knob"></div></div>
     <div class="scrub-tip" hidden>0:00</div>
+    <div class="scrub-clip-bar" id="scrub-clip-bar" hidden>
+      <span class="scrub-clip-readout num-tabular" id="scrub-clip-readout">0:00–0:00 · 8b</span>
+      <button type="button" class="scrub-clip-snap" id="clip-4b" data-bars="4" aria-pressed="false" title="Snap loop length to 4 bars">4b</button>
+      <button type="button" class="scrub-clip-snap" id="clip-8b" data-bars="8" aria-pressed="true" title="Snap loop length to 8 bars">8b</button>
+      <button type="button" class="scrub-clip-btn" id="clip-audition" title="Play from loop start">Play</button>
+      <button type="button" class="scrub-clip-btn scrub-clip-send" id="clip-send" title="Send clipped loop to Sample Jar">Send to Sample Jar</button>
+      <button type="button" class="scrub-clip-clear" id="clip-clear" aria-label="Clear loop selection" title="Clear (Esc)">×</button>
+    </div>
   </div>
 
   <div class="pb-left">
@@ -97,6 +106,7 @@ app.innerHTML = `
     <div class="pb-actions">
       <button type="button" class="ibtn" id="btn-up" aria-label="Like" title="Like" aria-pressed="false">${icons.thumbUp}</button>
       <button type="button" class="ibtn" id="btn-down" aria-label="Dislike" title="Dislike" aria-pressed="false">${icons.thumbDown}</button>
+      <button type="button" class="ibtn" id="btn-clip-mode" aria-label="Loop Clip mode" title="Loop Clip mode (or Shift+drag waveform to clip 4/8 bars to Sample Jar)" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5V3h2M13 5V3h-2M3 11v2h2M13 11v2h-2M5.5 8h5"/></svg></button>
       <button type="button" class="ibtn" id="btn-more" aria-label="More actions" aria-haspopup="menu">${icons.more}</button>
     </div>
   </div>
@@ -453,6 +463,14 @@ const scrubFill = $(".scrub-fill", scrubber);
 const scrubKnob = $(".scrub-knob", scrubber);
 const scrubHover = $(".scrub-hover", scrubber);
 const scrubTip = $(".scrub-tip", scrubber);
+const scrubClipBar = $("#scrub-clip-bar");
+const scrubClipReadout = $("#scrub-clip-readout");
+const btnClipMode = $<HTMLButtonElement>("#btn-clip-mode");
+const clip4bBtn = $<HTMLButtonElement>("#clip-4b");
+const clip8bBtn = $<HTMLButtonElement>("#clip-8b");
+const clipAuditionBtn = $<HTMLButtonElement>("#clip-audition");
+const clipSendBtn = $<HTMLButtonElement>("#clip-send");
+const clipClearBtn = $<HTMLButtonElement>("#clip-clear");
 const pitch = $<HTMLInputElement>("#pitch");
 const pitchOut = $<HTMLOutputElement>("#pitch-out");
 const dacSwitch = $<HTMLButtonElement>("#dac-switch");
@@ -529,6 +547,18 @@ function drawWaveform() {
       ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
     }
     ctx.fillRect(x, top, drawW, barH);
+  }
+
+  // Highlight active or in-progress waveform loop-clip region.
+  const activeRegion = clipDragging ? clipDraft : clipSelection;
+  if (activeRegion && activeRegion.trackId === store.nowPlayingId && dur > 0) {
+    const x0 = Math.max(0, Math.min(w, (activeRegion.startMs / dur) * w));
+    const x1 = Math.max(x0 + 2 * dpr, Math.min(w, (activeRegion.endMs / dur) * w));
+    ctx.fillStyle = "rgba(255, 42, 109, 0.24)";
+    ctx.fillRect(x0, 0, x1 - x0, h);
+    ctx.fillStyle = "#ff2a6d";
+    ctx.fillRect(Math.round(x0), 0, Math.max(1, Math.round(1.5 * dpr)), h);
+    ctx.fillRect(Math.round(x1 - 1.5 * dpr), 0, Math.max(1, Math.round(1.5 * dpr)), h);
   }
 }
 
@@ -699,6 +729,9 @@ store.sub("status", () => {
 });
 store.sub("position", renderPosition);
 store.sub("nowplaying", () => {
+  if (clipSelection && clipSelection.trackId !== store.nowPlayingId) {
+    clearClipSelection();
+  }
   renderNowPlaying();
   renderFormat();
   renderPosition();
@@ -717,7 +750,128 @@ store.sub("radio", () => {
   renderNowPlaying();
 });
 
-// Scrubber: hover timestamp, complete pointer-capture drag to seek, arrow keys ±5 s.
+// Scrubber: hover timestamp, complete pointer-capture drag to seek, Shift+drag / Loop Clip mode to clip 4/8 bars, arrow keys ±5 s.
+interface ClipRegion {
+  trackId: string;
+  startMs: number;
+  endMs: number;
+  bars: number;
+}
+let clipMode = false;
+let clipDefaultBars: 4 | 8 = 8;
+let clipDragging = false;
+let clipAnchorMs = 0;
+let clipDraft: ClipRegion | null = null;
+let clipSelection: ClipRegion | null = null;
+let clipPrevBeforeDrag: ClipRegion | null = null;
+
+function trackBarMs(): number {
+  const bpm = store.nowPlaying?.bpm;
+  return 240_000 / Math.max(45, bpm && isFinite(bpm) ? bpm : 120);
+}
+
+function snapClipWindow(anchorMs: number, curMs: number, durMs: number, preferBars: 4 | 8, wasClick: boolean): ClipRegion | null {
+  const trackId = store.nowPlayingId;
+  if (!trackId || durMs <= 0) return null;
+  const barMs = trackBarMs();
+  if (wasClick) {
+    const span = Math.min(durMs, preferBars * barMs);
+    const startMs = Math.max(0, Math.min(durMs - span, anchorMs));
+    return { trackId, startMs: Math.round(startMs), endMs: Math.round(startMs + span), bars: preferBars };
+  }
+  const rawStart = Math.min(anchorMs, curMs);
+  const rawSpan = Math.abs(curMs - anchorMs);
+  // Snap dragged span cleanly to 4 or 8 bars when close, else nearest integer bar count (1..16).
+  const rawBars = rawSpan / barMs;
+  let bars = Math.max(1, Math.min(16, Math.round(rawBars)));
+  if (Math.abs(rawBars - 4) <= 1.2) bars = 4;
+  else if (Math.abs(rawBars - 8) <= 1.5) bars = 8;
+  const snappedSpan = Math.min(durMs, bars * barMs);
+  const startMs = Math.max(0, Math.min(durMs - snappedSpan, rawStart));
+  return { trackId, startMs: Math.round(startMs), endMs: Math.round(startMs + snappedSpan), bars };
+}
+
+function renderClipBar() {
+  const reg = clipSelection;
+  const show = !!reg && reg.trackId === store.nowPlayingId && (store.durationMs ?? 0) > 0;
+  scrubClipBar.hidden = !show;
+  if (!show || !reg) return;
+  scrubClipReadout.textContent = `${fmtTime(reg.startMs)}–${fmtTime(reg.endMs)} · ${reg.bars}b`;
+  clip4bBtn.setAttribute("aria-pressed", String(reg.bars === 4));
+  clip8bBtn.setAttribute("aria-pressed", String(reg.bars === 8));
+}
+
+function clearClipSelection() {
+  clipSelection = null;
+  clipDraft = null;
+  clipDragging = false;
+  escapeStack.remove("waveform-clip");
+  renderClipBar();
+  scheduleWaveformDraw();
+}
+
+function setClipMode(on: boolean) {
+  clipMode = on;
+  btnClipMode.setAttribute("aria-pressed", String(clipMode));
+  btnClipMode.classList.toggle("active", clipMode);
+  scrubber.classList.toggle("clip-mode", clipMode);
+}
+
+btnClipMode.addEventListener("click", () => {
+  setClipMode(!clipMode);
+});
+
+const resizeClipToBars = (bars: 4 | 8) => {
+  clipDefaultBars = bars;
+  const dur = store.durationMs ?? 0;
+  if (!clipSelection || dur <= 0) return;
+  const span = Math.min(dur, bars * trackBarMs());
+  const startMs = Math.max(0, Math.min(dur - span, clipSelection.startMs));
+  clipSelection = { ...clipSelection, startMs: Math.round(startMs), endMs: Math.round(startMs + span), bars };
+  renderClipBar();
+  scheduleWaveformDraw();
+};
+clip4bBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  resizeClipToBars(4);
+});
+clip8bBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  resizeClipToBars(8);
+});
+clipAuditionBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (!clipSelection) return;
+  store.positionMs = clipSelection.startMs;
+  void api.seek(clipSelection.startMs).then(() => {
+    if (!store.status?.playing) return api.transport("play");
+  }).catch((err) => toast(String(err), "error"));
+  renderPosition();
+});
+clipClearBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  clearClipSelection();
+});
+clipSendBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const reg = clipSelection;
+  if (!reg) return;
+  const label = `${reg.bars}b (${fmtTime(reg.startMs)}–${fmtTime(reg.endMs)})`;
+  void api
+    .stageRoulette(reg.trackId, "loop", reg.startMs, reg.endMs)
+    .then((itemId) => {
+      clearClipSelection();
+      setClipMode(false);
+      toastAction({
+        message: `Clipped ${label} to Sample Jar`,
+        durationMs: 5000,
+        onUndo: () => api.removeStagedRoulette(itemId).then(() => toast("Removed clipped loop from Sample Jar")),
+      });
+    })
+    .catch((err) => toast(`Failed to clip loop: ${err}`, "error"));
+});
+scrubClipBar.addEventListener("pointerdown", (e) => e.stopPropagation());
+
 const msAt = (clientX: number) => {
   const r = scrubber.getBoundingClientRect();
   const f = Math.min(1, Math.max(0, (clientX - r.left) / Math.max(1, r.width)));
@@ -728,42 +882,88 @@ scrubber.addEventListener("pointermove", (e) => {
   hoverFrac = f;
   scrubHover.style.transform = `scaleX(${f})`;
   scrubTip.hidden = !(store.durationMs && store.durationMs > 0);
-  scrubTip.textContent = fmtTime(ms);
+  if (clipDragging && clipDraft) {
+    scrubTip.textContent = `${fmtTime(clipDraft.startMs)}–${fmtTime(clipDraft.endMs)} · ${clipDraft.bars}b`;
+  } else {
+    scrubTip.textContent = e.shiftKey || clipMode ? `Clip ${fmtTime(ms)}` : fmtTime(ms);
+  }
   const w = scrubber.clientWidth;
-  scrubTip.style.left = `${Math.min(w - 28, Math.max(28, f * w))}px`;
-  if (!dragging) scheduleWaveformDraw();
+  scrubTip.style.left = `${Math.min(w - 48, Math.max(48, f * w))}px`;
+  if (!dragging && !clipDragging) scheduleWaveformDraw();
 });
 scrubber.addEventListener("pointerleave", () => {
   hoverFrac = -1;
-  if (!dragging) {
+  if (!dragging && !clipDragging) {
     scrubTip.hidden = true;
     scrubHover.style.transform = "scaleX(0)";
   }
   scheduleWaveformDraw();
 });
 bindPointerScrub(scrubber, {
-  canStart: () => Boolean(store.durationMs && store.durationMs > 0),
-  onStart: (clientX) => {
+  canStart: (e) => {
+    if ((e.target as HTMLElement | null)?.closest("#scrub-clip-bar")) return false;
+    return Boolean(store.durationMs && store.durationMs > 0);
+  },
+  onStart: (clientX, _clientY, e) => {
+    const startMs = msAt(clientX).ms;
+    if (e.shiftKey || clipMode) {
+      clipDragging = true;
+      clipAnchorMs = startMs;
+      clipPrevBeforeDrag = clipSelection;
+      clipDraft = snapClipWindow(startMs, startMs, store.durationMs ?? 0, clipDefaultBars, true);
+      scrubber.classList.add("dragging");
+      scheduleWaveformDraw();
+      return;
+    }
     dragging = true;
     scrubber.classList.add("dragging");
-    dragMs = msAt(clientX).ms;
+    dragMs = startMs;
     renderPosition();
   },
-  onMove: (clientX) => {
-    dragMs = msAt(clientX).ms;
+  onMove: (clientX, _clientY, isDragging) => {
+    const curMs = msAt(clientX).ms;
+    if (clipDragging) {
+      clipDraft = snapClipWindow(clipAnchorMs, curMs, store.durationMs ?? 0, clipDefaultBars, !isDragging);
+      scheduleWaveformDraw();
+      return;
+    }
+    dragMs = curMs;
     renderPosition();
   },
-  onCommit: (clientX) => {
-    dragging = false;
+  onCommit: (clientX, _clientY, wasClick) => {
     scrubber.classList.remove("dragging");
-    dragMs = msAt(clientX).ms;
+    const curMs = msAt(clientX).ms;
+    if (clipDragging) {
+      const committed = snapClipWindow(clipAnchorMs, curMs, store.durationMs ?? 0, clipDefaultBars, wasClick);
+      clipDragging = false;
+      clipDraft = null;
+      clipPrevBeforeDrag = null;
+      if (committed) {
+        clipSelection = committed;
+        escapeStack.push("waveform-clip", () => clearClipSelection(), scrubber);
+        renderClipBar();
+      }
+      scheduleWaveformDraw();
+      return;
+    }
+    dragging = false;
+    dragMs = curMs;
     store.positionMs = dragMs;
     void api.seek(dragMs).catch((e) => toast(String(e), "error"));
     renderPosition();
   },
   onCancel: () => {
-    dragging = false;
     scrubber.classList.remove("dragging");
+    if (clipDragging) {
+      clipDragging = false;
+      clipDraft = null;
+      clipSelection = clipPrevBeforeDrag;
+      clipPrevBeforeDrag = null;
+      renderClipBar();
+      scheduleWaveformDraw();
+      return;
+    }
+    dragging = false;
     renderPosition();
   },
 });

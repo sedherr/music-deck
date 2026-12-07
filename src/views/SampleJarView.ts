@@ -12,7 +12,7 @@ import {
 } from "../api";
 import { icons } from "../icons";
 import { createLatestRunner } from "../dom";
-import { store, toast } from "../store";
+import { fmtTime, store, toast } from "../store";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -296,12 +296,19 @@ export class SampleJarView {
           const title = t?.title || item.track_id;
           const artist = t?.artist || "Unknown Artist";
           const meta = [t?.bpm ? `${Math.round(t.bpm)} BPM` : null, t?.musical_key || null].filter(Boolean).join(" · ");
+          const spanBars = Math.max(1, item.end_bar - item.start_bar);
+          const clipLabel =
+            item.start_ms != null && item.end_ms != null && item.end_ms > item.start_ms
+              ? `${fmtTime(item.start_ms)}–${fmtTime(item.end_ms)} · ${spanBars}b`
+              : item.start_bar > 0
+                ? `Bars ${item.start_bar}–${item.end_bar}`
+                : "";
           const activeLane = item.lane_hint.toLowerCase();
-          return `<li class="jar-item" data-item="${esc(item.item_id)}" data-tid="${esc(item.track_id)}">
+          return `<li class="jar-item" data-item="${esc(item.item_id)}" data-tid="${esc(item.track_id)}"${item.start_ms != null ? ` data-start-ms="${item.start_ms}"` : ""}>
             <div class="jar-item-top">
-              <button type="button" class="jar-play-mini" data-act="play" title="Play track">${icons.play}</button>
+              <button type="button" class="jar-play-mini" data-act="play" title="${clipLabel ? `Play clipped loop (${clipLabel})` : "Play track"}">${icons.play}</button>
               <div class="jar-item-meta">
-                <div class="jar-item-title" title="${esc(title)}">${esc(title)}</div>
+                <div class="jar-item-title" title="${esc(title)}">${esc(title)}${clipLabel ? ` <span class="jar-clip-badge num-tabular">${esc(clipLabel)}</span>` : ""}</div>
                 <div class="jar-item-sub">${esc(artist)}${meta ? ` · ${esc(meta)}` : ""}</div>
               </div>
               <button type="button" class="jar-rm-btn" data-act="rm" title="Remove from Sample Jar">✕</button>
@@ -321,7 +328,16 @@ export class SampleJarView {
         const itemId = li.dataset.item!;
         const tid = li.dataset.tid!;
         li.querySelector<HTMLButtonElement>("[data-act=play]")?.addEventListener("click", () => {
-          void api.playTrack(tid).catch((e) => toast(String(e), "error"));
+          const startMsRaw = li.dataset.startMs;
+          const startMs = startMsRaw != null ? Number(startMsRaw) : null;
+          void api
+            .playTrack(tid)
+            .then(() => {
+              if (startMs != null && Number.isFinite(startMs) && startMs > 0) {
+                return api.seek(startMs);
+              }
+            })
+            .catch((e) => toast(String(e), "error"));
         });
         li.querySelector<HTMLButtonElement>("[data-act=rm]")?.addEventListener("click", () => {
           void api

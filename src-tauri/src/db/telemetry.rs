@@ -26,8 +26,19 @@ pub struct StagedRouletteItem {
     pub track_id: String,
     pub start_bar: i64,
     pub end_bar: i64,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
     pub lane_hint: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentPlayItem {
+    pub track_id: String,
+    pub started_at: String,
+    pub listen_mode: String,
+    pub listened_ms: i64,
+    pub completion_ratio: f64,
 }
 
 const MIGRATIONS: &str = r#"
@@ -43,6 +54,7 @@ CREATE TABLE IF NOT EXISTS play_events (
     varispeed_ratio REAL NOT NULL DEFAULT 1.0
 );
 CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
+CREATE INDEX IF NOT EXISTS idx_play_events_started ON play_events(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS omakase_sessions (
     session_id         TEXT PRIMARY KEY,
@@ -57,6 +69,8 @@ CREATE TABLE IF NOT EXISTS staged_roulette_items (
     track_id   TEXT NOT NULL,
     start_bar  INTEGER NOT NULL DEFAULT 0,
     end_bar    INTEGER NOT NULL DEFAULT 8,
+    start_ms   INTEGER,
+    end_ms     INTEGER,
     lane_hint  TEXT NOT NULL DEFAULT 'any',
     created_at TEXT NOT NULL,
     consumed_at TEXT
@@ -93,6 +107,24 @@ impl Telemetry {
         conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
             .map_err(|e| e.to_string())?;
         conn.execute_batch(MIGRATIONS).map_err(|e| format!("telemetry migrate: {e}"))?;
+        // Safe idempotent migration for existing telemetry.sqlite files missing start_ms/end_ms.
+        let mut st = conn
+            .prepare("PRAGMA table_info(staged_roulette_items)")
+            .map_err(|e| e.to_string())?;
+        let cols: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(st);
+        if !cols.iter().any(|c| c == "start_ms") {
+            conn.execute("ALTER TABLE staged_roulette_items ADD COLUMN start_ms INTEGER", [])
+                .map_err(|e| format!("telemetry migrate start_ms: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "end_ms") {
+            conn.execute("ALTER TABLE staged_roulette_items ADD COLUMN end_ms INTEGER", [])
+                .map_err(|e| format!("telemetry migrate end_ms: {e}"))?;
+        }
         Ok(Self { conn, journal_mode })
     }
 
@@ -145,6 +177,38 @@ impl Telemetry {
         rows.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())
     }
 
+    pub fn recently_played(&self, limit: usize) -> Result<Vec<RecentPlayItem>, String> {
+        let cap = limit.clamp(1, 500) as i64;
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT p.track_id, p.started_at, COALESCE(p.listen_mode, 'library'),
+                        COALESCE(p.listened_ms, 0), COALESCE(p.completion_ratio, 0.0)
+                 FROM play_events p
+                 JOIN (
+                     SELECT track_id, MAX(started_at) AS max_started
+                     FROM play_events
+                     GROUP BY track_id
+                 ) latest ON latest.track_id = p.track_id AND latest.max_started = p.started_at
+                 GROUP BY p.track_id
+                 ORDER BY p.started_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![cap], |r| {
+                Ok(RecentPlayItem {
+                    track_id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    listen_mode: r.get(2)?,
+                    listened_ms: r.get(3)?,
+                    completion_ratio: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn ratings(&self) -> Result<HashMap<String, f64>, String> {
         let mut st = self.conn.prepare("SELECT track_id, stars FROM track_ratings").map_err(|e| e.to_string())?;
         let rows = st
@@ -172,12 +236,14 @@ impl Telemetry {
         lane_hint: &str,
         start_bar: Option<i64>,
         end_bar: Option<i64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
     ) -> Result<String, String> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn
             .execute(
-                "INSERT INTO staged_roulette_items (item_id, track_id, start_bar, end_bar, lane_hint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, track_id, start_bar.unwrap_or(0), end_bar.unwrap_or(8), lane_hint, now()],
+                "INSERT INTO staged_roulette_items (item_id, track_id, start_bar, end_bar, start_ms, end_ms, lane_hint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, track_id, start_bar.unwrap_or(0), end_bar.unwrap_or(8), start_ms, end_ms, lane_hint, now()],
             )
             .map_err(|e| e.to_string())?;
         Ok(id)
@@ -187,7 +253,7 @@ impl Telemetry {
         let mut st = self
             .conn
             .prepare(
-                "SELECT item_id, track_id, COALESCE(start_bar, 0), COALESCE(end_bar, 8), COALESCE(lane_hint, 'any'), COALESCE(created_at, '')
+                "SELECT item_id, track_id, COALESCE(start_bar, 0), COALESCE(end_bar, 8), start_ms, end_ms, COALESCE(lane_hint, 'any'), COALESCE(created_at, '')
                  FROM staged_roulette_items
                  WHERE consumed_at IS NULL
                  ORDER BY created_at DESC
@@ -201,8 +267,10 @@ impl Telemetry {
                     track_id: r.get(1)?,
                     start_bar: r.get(2)?,
                     end_bar: r.get(3)?,
-                    lane_hint: r.get(4)?,
-                    created_at: r.get(5)?,
+                    start_ms: r.get(4)?,
+                    end_ms: r.get(5)?,
+                    lane_hint: r.get(6)?,
+                    created_at: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;

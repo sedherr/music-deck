@@ -124,6 +124,11 @@ pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<Playlist>> {
 }
 
 #[tauri::command]
+pub fn list_recently_played(state: State<'_, AppState>, limit: Option<usize>) -> R<Vec<crate::db::telemetry::RecentPlayItem>> {
+    state.with_telemetry(|t| t.recently_played(limit.unwrap_or(250)))
+}
+
+#[tauri::command]
 pub fn load_cover_atlas(state: State<'_, AppState>, atlas_id: i64, mip: Option<u8>) -> R<Response> {
     Ok(Response::new(state.with_catalog(|c| c.load_cover_atlas(atlas_id, mip))?))
 }
@@ -350,17 +355,26 @@ pub fn stage_roulette(
     end_ms: Option<i64>,
 ) -> R<String> {
     let kind = kind.unwrap_or_else(|| "track".into());
-    let (start_bar, end_bar) = if kind.starts_with("radio") || start_ms.is_some() {
-        let pos = start_ms.unwrap_or(0).max(0) as u64;
+    let (norm_start, norm_end) = match (start_ms, end_ms) {
+        (Some(s), Some(e)) => {
+            let a = s.max(0);
+            let b = e.max(0);
+            if b >= a { (Some(a), Some(b)) } else { (Some(b), Some(a)) }
+        }
+        (Some(s), None) => (Some(s.max(0)), None),
+        _ => (None, None),
+    };
+    let (start_bar, end_bar) = if kind.starts_with("radio") || norm_start.is_some() {
+        let pos = norm_start.unwrap_or(0) as u64;
+        let end = norm_end.map(|e| e as u64);
         let (sb, eb) = state
-            .with_catalog(|c| Ok(c.bar_window_for_position(&track_id, pos, 8)))
+            .with_catalog(|c| Ok(c.bar_window_for_range(&track_id, pos, end, 8)))
             .unwrap_or((0, 8));
         (Some(sb), Some(eb))
     } else {
         (None, None)
     };
-    let _ = end_ms;
-    state.with_telemetry(|t| t.stage_roulette(&track_id, &kind, start_bar, end_bar))
+    state.with_telemetry(|t| t.stage_roulette(&track_id, &kind, start_bar, end_bar, norm_start, norm_end))
 }
 
 #[tauri::command]
@@ -551,15 +565,45 @@ pub async fn get_stem_job(state: State<'_, AppState>, job_id: String) -> R<Value
 // ------------------------------------------------------------------ music-core
 
 #[tauri::command]
-pub fn track_neighbors(state: State<'_, AppState>, track_id: String, k: Option<usize>) -> R<Vec<SearchHit>> {
+pub async fn track_neighbors(state: State<'_, AppState>, track_id: String, k: Option<usize>) -> R<Vec<SearchHit>> {
     use std::collections::{HashMap, HashSet};
 
     let limit = k.unwrap_or(8).clamp(1, 30);
-    let (tracks, umap_pts, ratings) = {
+    let ratings = state.with_telemetry(|t| t.ratings()).unwrap_or_default();
+
+    // Try true 512-D CLAP CSLS neighbors from music-core first when online.
+    if state.core.snapshot().reachable {
+        let disliked: Vec<String> = ratings
+            .iter()
+            .filter_map(|(id, &r)| (r <= 1.0).then(|| id.clone()))
+            .collect();
+        let core = state.core.clone();
+        if let Ok(hits) = core.track_neighbors(&track_id, limit, &disliked).await {
+            if !hits.is_empty() {
+                let live_ids: HashSet<String> = state
+                    .with_catalog(|c| Ok(c.tracks()?.into_iter().map(|t| t.id).collect()))
+                    .unwrap_or_default();
+                let filtered: Vec<SearchHit> = hits
+                    .into_iter()
+                    .filter(|h| {
+                        h.track_id != track_id
+                            && (live_ids.is_empty() || live_ids.contains(&h.track_id))
+                            && !ratings.get(&h.track_id).copied().is_some_and(|r| r <= 1.0)
+                    })
+                    .take(limit)
+                    .collect();
+                if !filtered.is_empty() {
+                    return Ok(filtered);
+                }
+            }
+        }
+    }
+
+    // Seamless offline fallback: local 3D UMAP neighborhood scorer.
+    let (tracks, umap_pts) = {
         let tracks = state.with_catalog(|c| c.tracks())?;
         let umap_pts = state.with_catalog(|c| c.load_umap_points()).unwrap_or_default();
-        let ratings = state.with_telemetry(|t| t.ratings()).unwrap_or_default();
-        (tracks, umap_pts, ratings)
+        (tracks, umap_pts)
     };
     let by_id: HashMap<&str, &Track> = tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let pt_by_id: HashMap<&str, (f32, f32, f32)> = umap_pts.iter().map(|p| (p.id.as_str(), (p.x, p.y, p.z))).collect();
