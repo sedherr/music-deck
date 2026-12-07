@@ -1,7 +1,7 @@
 // App-wide state: library, play queue, engine status and Blind Omakase session.
 
 import { api, on, type CoreStatus, type EngineStatus, type RadioStatePayload, type Track } from "./api";
-import { createLatestRunner, uiPrefs } from "./dom";
+import { createLatestRunner, uiPrefs, type RowDensity } from "./dom";
 
 export type DaemonState =
   | { status: "disconnected"; retryInMs: number; lastError: string | null }
@@ -12,9 +12,24 @@ export interface OmakaseState {
   sessionId: string;
   trackId: string;
   revealed: boolean;
+  priorScore: number;
+  scope: "library" | "filter";
 }
 
-export type StoreEvent = "tracks" | "tracks-meta" | "status" | "position" | "nowplaying" | "optional-cols" | "radio" | "radio-seed" | "daemon";
+export type StoreEvent =
+  | "tracks"
+  | "tracks-meta"
+  | "status"
+  | "position"
+  | "nowplaying"
+  | "omakase-jump"
+  | "optional-cols"
+  | "density"
+  | "prefs"
+  | "queue"
+  | "radio"
+  | "radio-seed"
+  | "daemon";
 
 class Store extends EventTarget {
   tracks: Track[] = [];
@@ -30,10 +45,15 @@ class Store extends EventTarget {
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
   optionalCols = uiPrefs.load().optionalCols;
+  rowHeight: RowDensity = ([26, 30, 34] as const).includes(uiPrefs.load().rowHeight) ? uiPrefs.load().rowHeight : 26;
+  followPlaying = uiPrefs.load().followPlaying;
+  surpriseScope: "library" | "filter" = uiPrefs.load().surpriseScope === "filter" ? "filter" : "library";
   radio: RadioStatePayload | null = null;
   daemon: DaemonState = { status: "connecting", attempt: 1 };
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
+  /** Human-readable description of the active Library filter (null when showing All Tracks). */
+  filterLabel: string | null = null;
 
   emit(type: StoreEvent) {
     this.dispatchEvent(new Event(type));
@@ -70,11 +90,41 @@ function syncQueueNext() {
 
 const playbackRunner = createLatestRunner();
 let daemonAttempt = 0;
+const COLD_START_GRACE_MS = 4500;
+let coldStartUntil = 0;
+let coldStartTimer = 0;
+let lastCoreStatus: CoreStatus | null = null;
+
+export function setRowHeight(px: RowDensity): void {
+  if (store.rowHeight === px) return;
+  store.rowHeight = px;
+  uiPrefs.save({ rowHeight: px });
+  document.documentElement.style.setProperty("--row-h", `${px}px`);
+  store.emit("density");
+}
+
+export function setFollowPlaying(enabled: boolean): void {
+  store.followPlaying = enabled;
+  uiPrefs.save({ followPlaying: enabled });
+  store.emit("prefs");
+}
+
+export function setSurpriseScope(scope: "library" | "filter"): void {
+  store.surpriseScope = scope;
+  uiPrefs.save({ surpriseScope: scope });
+  store.emit("prefs");
+}
 
 export function applyCoreStatus(s: CoreStatus): void {
+  lastCoreStatus = s;
   if (s.reachable) {
+    clearTimeout(coldStartTimer);
+    coldStartUntil = 0;
     daemonAttempt = 0;
     store.daemon = { status: "online", wsConnected: s.ws_connected, lastSyncAt: s.last_sync_at };
+  } else if (performance.now() < coldStartUntil && !s.last_error) {
+    // Hold connecting state during the cold-start boot grace window to prevent offline flash.
+    store.daemon = { status: "connecting", attempt: Math.max(1, daemonAttempt) };
   } else {
     const retryInMs = Math.min(30_000, 2000 * 2 ** Math.min(daemonAttempt, 4));
     store.daemon = { status: "disconnected", retryInMs, lastError: s.last_error };
@@ -105,6 +155,7 @@ export async function playFrom(ids: string[], index: number): Promise<void> {
   store.queue = ids.slice();
   store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
   store.omakase = null;
+  store.emit("queue");
   await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
     if (run.isCurrent()) toast(String(e));
   });
@@ -120,6 +171,79 @@ export function enqueueAfterCurrent(ids: string[]) {
   }
   store.queue.splice(store.queueIndex + 1, 0, ...ids);
   syncQueueNext();
+  store.emit("queue");
+}
+
+export async function jumpToQueueIndex(index: number): Promise<void> {
+  if (index < 0 || index >= store.queue.length) return;
+  const run = playbackRunner.next();
+  store.queueIndex = index;
+  store.omakase = null;
+  store.emit("queue");
+  await api.playTrack(store.queue[index]).catch((e) => {
+    if (run.isCurrent()) toast(String(e), "error");
+  });
+  if (!run.isCurrent()) return;
+  syncQueueNext();
+}
+
+export function moveQueueItem(fromIndex: number, toIndex: number): void {
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= store.queue.length ||
+    toIndex >= store.queue.length ||
+    fromIndex === toIndex
+  ) {
+    return;
+  }
+  const [item] = store.queue.splice(fromIndex, 1);
+  store.queue.splice(toIndex, 0, item);
+  if (store.queueIndex === fromIndex) store.queueIndex = toIndex;
+  else if (fromIndex < store.queueIndex && toIndex >= store.queueIndex) store.queueIndex -= 1;
+  else if (fromIndex > store.queueIndex && toIndex <= store.queueIndex) store.queueIndex += 1;
+  syncQueueNext();
+  store.emit("queue");
+}
+
+export function removeQueueItem(index: number): void {
+  if (index < 0 || index >= store.queue.length || index === store.queueIndex) return;
+  const prevQueue = store.queue.slice();
+  const prevIdx = store.queueIndex;
+  const removedId = store.queue[index];
+  store.queue.splice(index, 1);
+  if (index < store.queueIndex) store.queueIndex -= 1;
+  syncQueueNext();
+  store.emit("queue");
+  const title = store.byId.get(removedId)?.title ?? "track";
+  toastAction({
+    message: `Removed "${title}" from queue`,
+    onUndo: () => {
+      store.queue = prevQueue;
+      store.queueIndex = prevIdx;
+      syncQueueNext();
+      store.emit("queue");
+    },
+  });
+}
+
+export function clearUpcomingQueue(): void {
+  if (store.queueIndex < 0 || store.queueIndex + 1 >= store.queue.length) return;
+  const prevQueue = store.queue.slice();
+  const prevIdx = store.queueIndex;
+  const removedCount = store.queue.length - (store.queueIndex + 1);
+  store.queue.splice(store.queueIndex + 1);
+  syncQueueNext();
+  store.emit("queue");
+  toastAction({
+    message: `Cleared ${removedCount.toLocaleString()} upcoming ${removedCount === 1 ? "track" : "tracks"}`,
+    onUndo: () => {
+      store.queue = prevQueue;
+      store.queueIndex = prevIdx;
+      syncQueueNext();
+      store.emit("queue");
+    },
+  });
 }
 
 export async function next(): Promise<void> {
@@ -133,6 +257,7 @@ export async function next(): Promise<void> {
   if (store.queueIndex + 1 < store.queue.length) {
     const run = playbackRunner.next();
     store.queueIndex++;
+    store.emit("queue");
     await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
       if (run.isCurrent()) toast(String(e));
     });
@@ -145,13 +270,16 @@ export async function next(): Promise<void> {
 
 export async function prev(): Promise<void> {
   const run = playbackRunner.next();
-  if (store.positionMs > 3000 || store.queueIndex <= 0) {
+  if (store.queueIndex <= 0) {
+    store.positionMs = 0;
+    store.emit("position");
     await api.seek(0).catch((e) => {
       if (run.isCurrent()) toast(String(e), "error");
     });
     return;
   }
   store.queueIndex--;
+  store.emit("queue");
   await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
     if (run.isCurrent()) toast(String(e), "error");
   });
@@ -168,17 +296,61 @@ export async function togglePlay(): Promise<void> {
   await api.transport("toggle").catch((e) => toast(String(e), "error"));
 }
 
-export async function surpriseMe(): Promise<void> {
+export async function surpriseMe(opts: { auto?: boolean; scope?: "library" | "filter" } = {}): Promise<void> {
   const run = playbackRunner.next();
-  const pick = await api.surpriseMe(store.nowPlayingId).catch((e) => {
+  const scope = opts.scope ?? store.surpriseScope;
+  const candidateIds = scope === "filter" && store.visibleIds.length > 0 ? store.visibleIds : null;
+  const pick = await api.surpriseMe(store.nowPlayingId, candidateIds).catch((e) => {
     if (run.isCurrent()) toast(String(e));
     return null;
   });
-  if (!run.isCurrent() || !pick) return;
-  store.omakase = { sessionId: pick.session_id, trackId: pick.track_id, revealed: true };
+  if (!run.isCurrent()) return;
+  if (!pick) {
+    toast(scope === "filter" ? "No eligible tracks in the current filter" : "No eligible tracks found");
+    return;
+  }
+  store.nowPlayingId = pick.track_id;
+  store.omakase = {
+    sessionId: pick.session_id,
+    trackId: pick.track_id,
+    revealed: true,
+    priorScore: pick.prior_score,
+    scope: candidateIds ? "filter" : "library",
+  };
   store.queue = [pick.track_id];
   store.queueIndex = 0;
+  store.emit("queue");
   store.emit("nowplaying");
+  if (!opts.auto) store.emit("omakase-jump");
+}
+
+export async function dislikeAndSkip(): Promise<void> {
+  const t = store.nowPlaying;
+  if (!t) return;
+  const prevRating = t.rating;
+  const wasOmakase = Boolean(store.omakase && store.omakase.trackId === t.id);
+  try {
+    if (wasOmakase && store.omakase) {
+      await api.rateOmakase(store.omakase.sessionId, 0.5);
+    } else {
+      await api.rateTrack(t.id, 0.5);
+    }
+    t.rating = 0.5;
+    store.emit("tracks-meta");
+    toastAction({
+      message: `Disliked "${t.title}" — skipped`,
+      onUndo: async () => {
+        await api.rateTrack(t.id, prevRating);
+        t.rating = prevRating;
+        store.emit("tracks-meta");
+        store.emit("nowplaying");
+      },
+    });
+    if (wasOmakase) await surpriseMe();
+    else await next();
+  } catch (e) {
+    toast(String(e), "error");
+  }
 }
 
 export async function revealOmakase(): Promise<void> {
@@ -193,7 +365,7 @@ export async function rate(kind: "up" | "down"): Promise<void> {
   try {
     if (kind === "down" && store.radio?.active) {
       await api.radioDeckControl({ action: "dislike_cut", track_id: store.nowPlayingId });
-      toast("Marked 0.5★ — cutting to next deck");
+      toast("Disliked — cutting to next deck");
       return;
     }
     const t = store.nowPlaying;
@@ -296,12 +468,20 @@ export function initStoreEvents(): void {
     }
     if (e.omakaseSession) {
       if (!store.omakase || store.omakase.sessionId !== e.omakaseSession) {
-        store.omakase = { sessionId: e.omakaseSession, trackId: e.trackId, revealed: true };
+        const prior = store.byId.get(e.trackId)?.taste_prior ?? 0.5;
+        store.omakase = {
+          sessionId: e.omakaseSession,
+          trackId: e.trackId,
+          revealed: true,
+          priorScore: prior,
+          scope: store.surpriseScope,
+        };
       }
     } else if (store.omakase && store.omakase.trackId !== e.trackId) {
       store.omakase = null;
     }
     syncQueueNext();
+    store.emit("queue");
     store.emit("nowplaying");
   });
   on("audio://track-ended", (e) => {
@@ -317,7 +497,7 @@ export function initStoreEvents(): void {
         if (store.queueIndex + 1 < store.queue.length) {
           void next();
         } else if (store.omakase?.trackId === endedId) {
-          void surpriseMe();
+          void surpriseMe({ auto: true });
         }
       }, 150);
     }
@@ -337,20 +517,51 @@ export function initStoreEvents(): void {
     store.daemon = { status: "disconnected", retryInMs, lastError: err };
     store.emit("daemon");
   });
+  coldStartUntil = performance.now() + COLD_START_GRACE_MS;
+  clearTimeout(coldStartTimer);
+  coldStartTimer = window.setTimeout(() => {
+    coldStartUntil = 0;
+    if (store.daemon.status === "connecting" && lastCoreStatus && !lastCoreStatus.reachable) {
+      applyCoreStatus(lastCoreStatus);
+    }
+  }, COLD_START_GRACE_MS + 50);
+
   void api
     .coreStatus()
     .then(applyCoreStatus)
     .catch((e) => {
-      store.daemon = { status: "disconnected", retryInMs: 4000, lastError: String(e) };
-      store.emit("daemon");
+      if (performance.now() >= coldStartUntil) {
+        store.daemon = { status: "disconnected", retryInMs: 4000, lastError: String(e) };
+        store.emit("daemon");
+      }
     });
 }
 
 // ---------------------------------------------------------------------------- toast
 
-let toastHost: HTMLElement | null = null;
+export interface ActionToastOptions {
+  message: string;
+  kind?: "info" | "error";
+  undoLabel?: string;
+  onUndo?: () => void | Promise<void>;
+  durationMs?: number;
+}
 
-export function toast(message: string, kind: "info" | "error" = "info"): void {
+let toastHost: HTMLElement | null = null;
+let activeUndo: { run: () => void; expiresAt: number } | null = null;
+
+export function triggerLastUndo(): boolean {
+  if (!activeUndo || performance.now() > activeUndo.expiresAt) {
+    activeUndo = null;
+    return false;
+  }
+  const fn = activeUndo.run;
+  activeUndo = null;
+  fn();
+  return true;
+}
+
+export function toastAction(opts: ActionToastOptions): void {
   if (!toastHost) {
     toastHost = document.createElement("div");
     toastHost.className = "toasts";
@@ -358,12 +569,43 @@ export function toast(message: string, kind: "info" | "error" = "info"): void {
     toastHost.setAttribute("aria-live", "polite");
     document.body.append(toastHost);
   }
+  const kind = opts.kind ?? "info";
+  const dwell = opts.durationMs ?? (opts.onUndo ? 5000 : 3600);
   const el = document.createElement("div");
-  el.className = `toast toast-${kind}`;
-  el.textContent = message;
+  el.className = `toast toast-${kind}${opts.onUndo ? " toast-actionable" : ""}`;
+  const msg = document.createElement("span");
+  msg.textContent = opts.message;
+  el.append(msg);
+
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    el.classList.add("out");
+    setTimeout(() => el.remove(), 350);
+  };
+
+  if (opts.onUndo) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo";
+    btn.textContent = opts.undoLabel ?? "Undo";
+    const runUndo = () => {
+      if (dismissed) return;
+      dismiss();
+      void Promise.resolve(opts.onUndo?.()).catch((e) => toast(String(e), "error"));
+    };
+    btn.addEventListener("click", runUndo);
+    el.append(btn);
+    activeUndo = { run: runUndo, expiresAt: performance.now() + dwell };
+  }
+
   toastHost.append(el);
-  setTimeout(() => el.classList.add("out"), 3600);
-  setTimeout(() => el.remove(), 4000);
+  setTimeout(dismiss, dwell);
+}
+
+export function toast(message: string, kind: "info" | "error" = "info"): void {
+  toastAction({ message, kind });
 }
 
 // ---------------------------------------------------------------------------- formatting

@@ -340,7 +340,11 @@ export class SampleJarView {
             void api.updateStagedLane(itemId, lane).catch((e) => toast(`Failed to save lane hint: ${e}`, "error"));
             const found = this.staged.find((x) => x.item_id === itemId);
             if (found) found.lane_hint = lane;
-            toast(`Pinned to ${lane.toUpperCase()} lane`);
+            toast(
+              this.activePack
+                ? `Pinned to ${lane.toUpperCase()} — click Rebuild Pack to update the mix & stems`
+                : `Pinned to ${lane.toUpperCase()} lane`,
+            );
             this.renderAll();
           });
         });
@@ -425,7 +429,11 @@ export class SampleJarView {
             const lane = btn.dataset.lane as RouletteLaneName;
             this.assigned[lane] = tid;
             this.locked[lane] = tid;
-            toast(`Pinned to ${lane.toUpperCase()} lane`);
+            toast(
+              this.activePack
+                ? `Pinned to ${lane.toUpperCase()} — click Rebuild Pack to update the mix & stems`
+                : `Pinned to ${lane.toUpperCase()} lane`,
+            );
             this.renderAll();
           });
         });
@@ -467,6 +475,41 @@ export class SampleJarView {
     return lanes.find((l) => l.lane === lane) ?? null;
   }
 
+  /** Returns lane names where the user pinned a different track than what's rendered in `activePack`. */
+  private pendingSwappedLanes(): RouletteLaneName[] {
+    if (!this.activePack) return [];
+    const out: RouletteLaneName[] = [];
+    for (const ln of LANES) {
+      const pinnedId = this.locked[ln.key] || this.assigned[ln.key] || null;
+      const packLane = this.packLaneFor(ln.key);
+      if (pinnedId && packLane?.track_id !== pinnedId) out.push(ln.key);
+    }
+    return out;
+  }
+
+  /** Rebuilds the active pack keeping unchanged lanes locked and swapping in newly pinned tracks. */
+  private async rebuildPackWithSwaps() {
+    const swapped = this.pendingSwappedLanes();
+    const locks: Record<string, string> = {};
+    for (const ln of LANES) {
+      const packLane = this.packLaneFor(ln.key);
+      const tid = this.locked[ln.key] || this.assigned[ln.key] || packLane?.track_id || null;
+      if (tid) {
+        locks[ln.key] = tid;
+        this.locked[ln.key] = tid;
+        this.assigned[ln.key] = tid;
+      }
+    }
+    const label = swapped.map((l) => l.toUpperCase()).join(", ");
+    await this.spinPack(
+      locks,
+      [],
+      label
+        ? `Rebuilding pack with new ${label} stem (keeping other lanes cached)…`
+        : "Rebuilding pack with pinned lanes…",
+    );
+  }
+
   private renderLanes() {
     const host = this.el.querySelector<HTMLElement>("#jar-lanes")!;
     host.innerHTML = LANES.map((meta) => {
@@ -481,13 +524,14 @@ export class SampleJarView {
       const srcBpm = pinnedTrack?.bpm ?? packLane?.source_bpm ?? null;
       const srcKey = pinnedTrack?.musical_key ?? packLane?.source_key ?? null;
       const matchesPack = Boolean(packLane && (!pinnedId || packLane.track_id === pinnedId));
+      const needsRebuild = Boolean(this.activePack && pinnedId && packLane?.track_id !== pinnedId);
       const tuneTxt = matchesPack && packLane
         ? `${packLane.transpose_semitones >= 0 ? "+" : ""}${packLane.transpose_semitones} st · ${packLane.detune_cents >= 0 ? "+" : ""}${Math.round(packLane.detune_cents)}¢`
         : null;
       const canSolo = matchesPack && Boolean(this.activePack && packLane?.relative_sample_path);
       const trackIdForLock = pinnedId || packLane?.track_id || null;
 
-      return `<article class="jar-lane-card${isLocked ? " is-locked" : ""}${matchesPack ? " has-stem" : ""}" data-lane="${meta.key}">
+      return `<article class="jar-lane-card${isLocked ? " is-locked" : ""}${matchesPack ? " has-stem" : ""}${needsRebuild ? " is-pending" : ""}" data-lane="${meta.key}">
         <header class="jar-lane-head">
           <div>
             <span class="jar-lane-tag">${meta.label}</span>
@@ -501,6 +545,7 @@ export class SampleJarView {
           <div class="jar-lane-title" title="${esc(title)}">${esc(title)}</div>
           <div class="jar-lane-artist">${esc(artist)}${year ? ` (${year})` : ""}</div>
           <div class="jar-lane-chips">
+            ${needsRebuild ? `<span class="jar-chip jar-chip-warn" title="Audio mix still uses previous stem — click Rebuild Pack to separate & remix">Pending rebuild</span>` : ""}
             ${srcBpm ? `<span class="jar-chip">${Math.round(srcBpm)} BPM</span>` : ""}
             ${srcKey ? `<span class="jar-chip">${esc(srcKey)}</span>` : ""}
             ${tuneTxt ? `<span class="jar-chip jar-chip-accent" title="Auto pitch & micro-tuning applied to lock all 4 stems to A=440 Hz">${esc(tuneTxt)}</span>` : ""}
@@ -508,6 +553,11 @@ export class SampleJarView {
           </div>
         </div>
         <footer class="jar-lane-foot">
+          ${
+            needsRebuild
+              ? `<button type="button" class="jar-mini-btn jar-mini-accent" data-act="rebuild" ${this.spinning ? "disabled" : ""} title="Separate this stem and rebuild the pack keeping the other 3 lanes">Rebuild Pack</button>`
+              : ""
+          }
           <button type="button" class="jar-mini-btn" data-act="solo" ${canSolo || trackIdForLock ? "" : "disabled"} title="${canSolo ? "Solo isolated stem FLAC via Rust WASAPI" : "Play raw source track"}">
             ${canSolo ? "Solo Stem" : "Preview"}
           </button>
@@ -556,6 +606,9 @@ export class SampleJarView {
       card.querySelector<HTMLButtonElement>("[data-act=reroll]")?.addEventListener("click", () => {
         void this.rerollSingleLane(lane);
       });
+      card.querySelector<HTMLButtonElement>("[data-act=rebuild]")?.addEventListener("click", () => {
+        void this.rebuildPackWithSwaps();
+      });
     });
   }
 
@@ -568,17 +621,30 @@ export class SampleJarView {
     }
     const bpm = p.provenance?.target_bpm ? `${Math.round(p.provenance.target_bpm)} BPM` : "";
     const bars = p.provenance?.bars ? `${p.provenance.bars} bars` : "";
+    const swapped = this.pendingSwappedLanes();
+    const swappedSub = swapped.length
+      ? `${swapped.map((l) => l.toUpperCase()).join(", ")} changed — rebuild pack to update mix & stems`
+      : [bpm, bars, p.adg_path ? "16-pad .adg ready" : null].filter(Boolean).join(" · ");
     host.innerHTML = `
       <div class="jar-handoff-meta">
         <div class="jar-handoff-name">${esc(p.pack_name)}</div>
-        <div class="jar-handoff-sub">${[bpm, bars, p.adg_path ? "16-pad .adg ready" : null].filter(Boolean).join(" · ")}</div>
+        <div class="jar-handoff-sub${swapped.length ? " jar-handoff-warn" : ""}">${esc(swappedSub)}</div>
       </div>
       <div class="jar-handoff-actions">
+        ${
+          swapped.length
+            ? `<button type="button" class="jar-btn-accent" id="jar-rebuild-pack" ${this.spinning ? "disabled" : ""}>${icons.sparkle}<span>Rebuild Pack</span></button>`
+            : ""
+        }
         <button type="button" class="jar-btn-primary" id="jar-play-mix" ${p.preview_path ? "" : "disabled"}>${icons.play}<span>Play Full Mix</span></button>
         <button type="button" class="jar-btn-accent" id="jar-open-als" ${p.als_path ? "" : "disabled"}>Open in Live 12</button>
         <button type="button" class="jar-mini-btn" id="jar-open-dir">Open Pack Folder</button>
       </div>
     `;
+
+    host.querySelector<HTMLButtonElement>("#jar-rebuild-pack")?.addEventListener("click", () => {
+      void this.rebuildPackWithSwaps();
+    });
 
     host.querySelector<HTMLButtonElement>("#jar-play-mix")?.addEventListener("click", () => {
       if (!p.preview_path) return;

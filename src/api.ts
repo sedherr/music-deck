@@ -272,6 +272,7 @@ export interface EngineStatus {
   channels: number | null;
   container: string | null;
   device: string | null;
+  preferred_device?: string | null;
   dac_locked: boolean;
   volume: number;
   pitch: number;
@@ -279,6 +280,19 @@ export interface EngineStatus {
   duration_ms: number | null;
   note: string | null;
   omakase_session: string | null;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+  is_virtual: boolean;
+}
+
+export interface StemCacheStats {
+  path: string;
+  bytes: number;
+  cap_bytes: number;
+  file_count: number;
 }
 
 export interface Playlist {
@@ -394,9 +408,13 @@ export const api = {
     backend.call<void>("preview_track", { trackId, startRatio }),
   stopPreview: () => backend.call<void>("stop_preview"),
   engineStatus: () => backend.call<EngineStatus>("engine_status"),
+  listAudioDevices: () => backend.call<AudioDeviceInfo[]>("list_audio_devices"),
+  setAudioDevice: (device: string | null) => backend.call<void>("set_audio_device", { device }),
+  getStemCacheStats: () => backend.call<StemCacheStats>("get_stem_cache_stats"),
 
   rateTrack: (trackId: string, stars: Stars | null) => backend.call<void>("rate_track", { trackId, stars }),
-  surpriseMe: (exclude: string | null) => backend.call<OmakasePick | null>("surprise_me", { exclude }),
+  surpriseMe: (exclude: string | null, candidateIds?: string[] | null) =>
+    backend.call<OmakasePick | null>("surprise_me", { exclude, candidateIds: candidateIds ?? null }),
   revealOmakase: (sessionId: string) => backend.call<string | null>("reveal_omakase", { sessionId }),
   rateOmakase: (sessionId: string, stars: Stars) => backend.call<void>("rate_omakase", { sessionId, stars }),
   stageRoulette: (trackId: string, kind: "track" | "loop" | `radio_${string}` = "track", startMs: number | null = null, endMs: number | null = null) =>
@@ -413,6 +431,7 @@ export const api = {
   requestStems: (body: Record<string, unknown>) => backend.call<StemJobResponse>("request_stems", { body }),
   getStemJob: (jobId: string) => backend.call<StemJobResponse>("get_stem_job", { jobId }),
 
+  trackNeighbors: (trackId: string, k = 8) => backend.call<SearchHit[]>("track_neighbors", { trackId, k }),
   semanticSearch: (query: string, k = 40) => backend.call<SearchHit[]>("semantic_search", { query, k }),
   geodesic: (from: string, to: string, hops = 8, avoidNegativePoles = true) =>
     backend.call<string[]>("geodesic", { from, to, hops, avoidNegativePoles }),
@@ -1005,12 +1024,32 @@ function createPreviewBackend(): Backend {
     },
     stop_preview: () => {},
     engine_status: () => ({ ...status, mode: mode() }),
+    list_audio_devices: () => [
+      { name: "Preview (no audio output)", is_default: true, is_virtual: false },
+      { name: "USB DAC (Preview)", is_default: false, is_virtual: false },
+      { name: "VB-Audio Virtual Cable (Preview)", is_default: false, is_virtual: true },
+    ],
+    set_audio_device: ({ device }) => {
+      status.preferred_device = device ?? null;
+      status.device = device || "Preview (no audio output)";
+      publish();
+    },
+    get_stem_cache_stats: () => ({
+      path: "D:\\Music_Stems",
+      bytes: 14_200_000_000,
+      cap_bytes: 40 * 1024 * 1024 * 1024,
+      file_count: 142,
+    }),
     rate_track: ({ trackId, stars }) => {
       const t = byId.get(trackId);
       if (t) t.rating = stars;
     },
-    surprise_me: ({ exclude }) => {
-      const pool = tracks.filter((t) => t.id !== exclude && !(t.rating != null && t.rating <= 0.5));
+    surprise_me: ({ exclude, candidateIds }) => {
+      const allow = Array.isArray(candidateIds) && candidateIds.length ? new Set<string>(candidateIds) : null;
+      const pool = tracks.filter(
+        (t) => t.id !== exclude && !(t.rating != null && t.rating <= 0.5) && (!allow || allow.has(t.id)),
+      );
+      if (!pool.length) return null;
       let best = pool[0];
       for (let i = 0; i < 40; i++) {
         const c = pick(pool);
@@ -1035,6 +1074,19 @@ function createPreviewBackend(): Backend {
     search_loops: () => ({ status: "ok", count: 0, loops: [] }),
     request_stems: () => ({ job_id: crypto.randomUUID(), status: "failed", mode: "staged", track_id: null, stem: "drums", result: null, error: "preview mode" }),
     get_stem_job: () => ({ job_id: "", status: "failed", mode: "staged", track_id: null, stem: "drums", result: null, error: "preview mode" }),
+    track_neighbors: ({ trackId, k }) => {
+      const idx = tracks.findIndex((t) => t.id === String(trackId));
+      const base = idx >= 0 ? idx : 0;
+      const n = Math.min(k ?? 8, 12);
+      const out: SearchHit[] = [];
+      for (let i = 1; i <= n && out.length < n; i++) {
+        const t = tracks[(base + i * 17) % tracks.length];
+        if (t && t.id !== String(trackId)) {
+          out.push({ track_id: t.id, score: Math.round((0.93 - i * 0.03) * 1000) / 1000 });
+        }
+      }
+      return out;
+    },
     semantic_search: ({ query, k }) => {
       let h = 0;
       for (const ch of String(query)) h = (h * 31 + ch.charCodeAt(0)) | 0;

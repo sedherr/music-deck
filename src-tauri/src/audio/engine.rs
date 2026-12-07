@@ -66,6 +66,7 @@ pub enum EngineCmd {
     SetVolume(f32),
     SetPitch(f32),
     SetDacLock(bool),
+    SetDevice(Option<String>),
     SetPreviewClip { req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32 },
     StopPreview,
     RadioStart {
@@ -99,6 +100,7 @@ pub struct EngineStatus {
     /// Negotiated exclusive container, e.g. `"32/24"`.
     pub container: Option<String>,
     pub device: Option<String>,
+    pub preferred_device: Option<String>,
     pub dac_locked: bool,
     pub volume: f32,
     pub pitch: f32,
@@ -281,6 +283,8 @@ struct Engine {
     smtc: Option<Smtc>,
     endpoint: Option<Endpoint>,
     endpoint_hw_pref: bool,
+    preferred_device: Option<String>,
+    endpoint_device_pref: Option<String>,
     out: Option<AudioOutput>,
     cur: Option<Current>,
     next: Option<PlayableTrack>,
@@ -365,6 +369,8 @@ impl Engine {
             smtc,
             endpoint: None,
             endpoint_hw_pref: false,
+            preferred_device: None,
+            endpoint_device_pref: None,
             out: None,
             cur: None,
             next: None,
@@ -516,6 +522,15 @@ impl Engine {
                 if locked {
                     self.clear_preview_state();
                 }
+                self.reconfigure_output(true)
+            }
+            EngineCmd::SetDevice(dev) => {
+                let norm = dev.and_then(|s| {
+                    let t = s.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                });
+                self.preferred_device = norm;
+                self.endpoint = None;
                 self.reconfigure_output(true)
             }
             EngineCmd::SetPreviewClip { req_id, samples, sample_rate } => {
@@ -771,10 +786,17 @@ impl Engine {
     // ---------------------------------------------------------------- output config
 
     fn ensure_endpoint(&mut self) -> Result<(), String> {
-        if self.endpoint.is_none() || self.endpoint_hw_pref != self.dac_locked {
+        if self.endpoint.is_none()
+            || self.endpoint_hw_pref != self.dac_locked
+            || self.endpoint_device_pref != self.preferred_device
+        {
             self.out = None;
-            self.endpoint = Some(wasapi_out::select_endpoint(self.dac_locked)?);
+            self.endpoint = Some(wasapi_out::select_endpoint_named(
+                self.dac_locked,
+                self.preferred_device.as_deref(),
+            )?);
             self.endpoint_hw_pref = self.dac_locked;
+            self.endpoint_device_pref = self.preferred_device.clone();
         }
         Ok(())
     }
@@ -1866,6 +1888,7 @@ impl Engine {
             channels: radio_ch,
             container,
             device: self.out.as_ref().map(|o| o.device_name.clone()).or_else(|| self.endpoint.as_ref().map(|e| e.name.clone())),
+            preferred_device: self.preferred_device.clone(),
             dac_locked: self.dac_locked,
             volume: self.volume,
             pitch: radio_pitch,

@@ -177,6 +177,8 @@ export function createEscapeStack(): EscapeStack {
 /** App-wide LIFO Escape stack shared by context menu, search listbox, and Galaxy overlays. */
 export const escapeStack = createEscapeStack();
 
+export type RowDensity = 26 | 30 | 34;
+
 export interface UiPrefs {
   activeTab: number;
   facetMode: "genre" | "scene" | "label";
@@ -186,6 +188,13 @@ export interface UiPrefs {
   sortDir: 1 | -1;
   optionalCols: boolean;
   followPlaying: boolean;
+  rowHeight: RowDensity;
+  drawerOpen: boolean;
+  drawerTab: "queue" | "inspector";
+  drawerWidth: number;
+  railWidth: number;
+  surpriseScope: "library" | "filter";
+  preferredDevice: string | null;
   galaxyPalette: "starlight" | "harmonic" | "biolum" | "thermal";
   galaxyAudition: boolean;
   [key: string]: unknown;
@@ -199,7 +208,14 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   sortKey: null,
   sortDir: 1,
   optionalCols: false,
-  followPlaying: false,
+  followPlaying: true,
+  rowHeight: 26,
+  drawerOpen: false,
+  drawerTab: "queue",
+  drawerWidth: 312,
+  railWidth: 256,
+  surpriseScope: "library",
+  preferredDevice: null,
   galaxyPalette: "starlight",
   galaxyAudition: true,
 });

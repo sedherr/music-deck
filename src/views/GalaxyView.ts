@@ -154,7 +154,7 @@ export class GalaxyView {
         this.syncListeningTrail();
       }
       this.refreshVisibility();
-      this.panToPlayingIfNeeded(true);
+      this.panToPlayingIfNeeded(false);
     });
   }
 

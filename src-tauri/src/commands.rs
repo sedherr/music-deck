@@ -245,6 +245,52 @@ pub fn engine_status(state: State<'_, AppState>) -> EngineStatus {
     state.engine.status()
 }
 
+#[tauri::command]
+pub fn list_audio_devices() -> R<Vec<crate::audio::wasapi_out::AudioDeviceInfo>> {
+    crate::audio::wasapi_out::list_render_devices()
+}
+
+#[tauri::command]
+pub fn set_audio_device(state: State<'_, AppState>, device: Option<String>) -> R<()> {
+    state.engine.send(EngineCmd::SetDevice(device))
+}
+
+#[derive(Serialize)]
+pub struct StemCacheStats {
+    pub path: String,
+    pub bytes: u64,
+    pub cap_bytes: u64,
+    pub file_count: usize,
+}
+
+#[tauri::command]
+pub fn get_stem_cache_stats() -> R<StemCacheStats> {
+    const CAP_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+    let root = crate::paths::stems_root();
+    let unc = crate::paths::to_unc_path(&root);
+    let mut bytes = 0u64;
+    let mut file_count = 0usize;
+    if unc.is_dir() {
+        let mut stack = vec![unc];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if let Ok(md) = ent.metadata() {
+                        if md.is_dir() {
+                            stack.push(p);
+                        } else if md.is_file() {
+                            bytes = bytes.saturating_add(md.len());
+                            file_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(StemCacheStats { path: root, bytes, cap_bytes: CAP_BYTES, file_count })
+}
+
 // ------------------------------------------------------------------ taste
 
 #[tauri::command]
@@ -252,14 +298,23 @@ pub fn rate_track(state: State<'_, AppState>, track_id: String, stars: Option<f6
     state.with_telemetry(|t| t.rate_track(&track_id, stars, "manual"))
 }
 
-/// Surprise Me / Omakase: picks (prior-weighted, 0.5★ banned) and starts playback.
+/// Surprise Me: picks (prior-weighted, disliked banned) and starts playback.
+/// Optional `candidate_ids` scopes selection to the active Library filter.
 #[tauri::command]
-pub fn surprise_me(state: State<'_, AppState>, exclude: Option<String>) -> R<Option<OmakasePick>> {
+pub fn surprise_me(
+    state: State<'_, AppState>,
+    exclude: Option<String>,
+    candidate_ids: Option<Vec<String>>,
+) -> R<Option<OmakasePick>> {
+    let scope_set: Option<std::collections::HashSet<String>> = candidate_ids.and_then(|v| {
+        if v.is_empty() { None } else { Some(v.into_iter().collect()) }
+    });
     let (candidates, seeds) = state.with_catalog(|c| {
         let seeds = c.preference_seeds().unwrap_or_default();
         let cand: Vec<(String, Option<String>, Option<f64>)> = c
             .tracks()?
             .into_iter()
+            .filter(|t| scope_set.as_ref().map_or(true, |s| s.contains(&t.id)))
             .map(|t| (t.id, t.release_id, t.taste_prior))
             .collect();
         Ok((cand, seeds))
@@ -494,6 +549,124 @@ pub async fn get_stem_job(state: State<'_, AppState>, job_id: String) -> R<Value
 }
 
 // ------------------------------------------------------------------ music-core
+
+#[tauri::command]
+pub fn track_neighbors(state: State<'_, AppState>, track_id: String, k: Option<usize>) -> R<Vec<SearchHit>> {
+    use std::collections::{HashMap, HashSet};
+
+    let limit = k.unwrap_or(8).clamp(1, 30);
+    let (tracks, umap_pts, ratings) = {
+        let tracks = state.with_catalog(|c| c.tracks())?;
+        let umap_pts = state.with_catalog(|c| c.load_umap_points()).unwrap_or_default();
+        let ratings = state.with_telemetry(|t| t.ratings()).unwrap_or_default();
+        (tracks, umap_pts, ratings)
+    };
+    let by_id: HashMap<&str, &Track> = tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let pt_by_id: HashMap<&str, (f32, f32, f32)> = umap_pts.iter().map(|p| (p.id.as_str(), (p.x, p.y, p.z))).collect();
+
+    let src = by_id.get(track_id.as_str()).copied();
+    let src_release = src.and_then(|t| t.release_id.as_deref());
+    let src_album_key = src.map(|t| (t.artist.to_ascii_lowercase(), t.album.to_ascii_lowercase()));
+    let src_artist_key = src
+        .and_then(|t| t.creator.as_deref().or(t.moniker.as_deref()).or(Some(t.artist.as_str())))
+        .map(|s| s.to_ascii_lowercase());
+
+    // Snap to an indexed sibling if this track lacks a direct UMAP point.
+    let anchor_id: &str = if pt_by_id.contains_key(track_id.as_str()) {
+        track_id.as_str()
+    } else if let Some(s) = src {
+        tracks
+            .iter()
+            .find(|t| pt_by_id.contains_key(t.id.as_str()) && s.release_id.is_some() && t.release_id == s.release_id)
+            .or_else(|| tracks.iter().find(|t| pt_by_id.contains_key(t.id.as_str()) && s.moniker.is_some() && t.moniker == s.moniker))
+            .map(|t| t.id.as_str())
+            .unwrap_or(track_id.as_str())
+    } else {
+        track_id.as_str()
+    };
+
+    let Some(&(ax, ay, az)) = pt_by_id.get(anchor_id) else {
+        return Ok(Vec::new());
+    };
+
+    let mut scored: Vec<(f32, &str)> = Vec::with_capacity(umap_pts.len());
+    for p in &umap_pts {
+        if p.id == track_id || p.id == anchor_id {
+            continue;
+        }
+        let Some(&cand) = by_id.get(p.id.as_str()) else {
+            continue;
+        };
+        if ratings.get(&p.id).copied().is_some_and(|r| r <= 1.0) {
+            continue;
+        }
+        // Exclude tracks from the same release or same artist+album so neighbors are genuine discoveries.
+        if let (Some(sr), Some(cr)) = (src_release, cand.release_id.as_deref()) {
+            if sr == cr {
+                continue;
+            }
+        }
+        if let Some((ref sa, ref salb)) = src_album_key {
+            if !salb.is_empty() && cand.artist.to_ascii_lowercase() == *sa && cand.album.to_ascii_lowercase() == *salb {
+                continue;
+            }
+        }
+        let dx = p.x - ax;
+        let dy = p.y - ay;
+        let dz = p.z - az;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2.is_finite() {
+            scored.push((d2, p.id.as_str()));
+        }
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Diversify: at most 1 neighbor per artist/creator, and prefer different artists from the source track first.
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    if let Some(sa) = src_artist_key {
+        seen_artists.insert(sa);
+    }
+    let mut picked: Vec<(f32, &str)> = Vec::with_capacity(limit);
+    let mut fallback: Vec<(f32, &str)> = Vec::new();
+
+    for (d2, id) in scored {
+        if picked.len() >= limit {
+            break;
+        }
+        let Some(&cand) = by_id.get(id) else { continue };
+        let akey = cand
+            .creator
+            .as_deref()
+            .or(cand.moniker.as_deref())
+            .unwrap_or(cand.artist.as_str())
+            .to_ascii_lowercase();
+        if seen_artists.insert(akey) {
+            picked.push((d2, id));
+        } else if fallback.len() < limit {
+            fallback.push((d2, id));
+        }
+    }
+    for item in fallback {
+        if picked.len() >= limit {
+            break;
+        }
+        picked.push(item);
+    }
+
+    // Calibrate distance to a realistic 40%–95% similarity range relative to local neighborhood scale.
+    let out = picked
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (d2, id))| {
+            let dist = d2.sqrt() as f64;
+            let raw = (-dist * 0.45).exp();
+            // Gentle rank spread so close neighbors don't all collapse to the exact same integer %.
+            let sim = (raw * 0.94 - (rank as f64) * 0.012).clamp(0.42, 0.95);
+            SearchHit { track_id: id.to_string(), score: Some(sim) }
+        })
+        .collect();
+    Ok(out)
+}
 
 #[tauri::command]
 pub async fn semantic_search(state: State<'_, AppState>, query: String, k: Option<usize>) -> R<Vec<SearchHit>> {

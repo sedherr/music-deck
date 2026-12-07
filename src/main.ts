@@ -1,7 +1,7 @@
 // App shell: header (tabs · Ctrl+K unified search · diagnostics · mini spectrum),
 // view host, and the bottom player bar. All audio is owned by the Rust engine.
 
-import { api, IS_TAURI, on, type Diagnostics, type SearchHit, type Track } from "./api";
+import { api, on, type SearchHit, type Track } from "./api";
 import { drawCover } from "./covers";
 import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
 import { icons } from "./icons";
@@ -22,11 +22,13 @@ import {
   surpriseMe,
   toast,
   togglePlay,
+  triggerLastUndo,
 } from "./store";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
 import { RadioView } from "./views/RadioView";
 import { SampleJarView } from "./views/SampleJarView";
+import { SettingsController } from "./views/SettingsDialog";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -53,10 +55,11 @@ app.innerHTML = `
   </div>
   <div class="topbar-right">
     <span class="track-count" id="track-count">— tracks</span>
-    <button type="button" class="daemon-pill" id="daemon-pill" data-state="connecting" title="music-core daemon status">
+    <button type="button" class="daemon-pill" id="daemon-pill" data-state="connecting" title="music-core local engine status">
       <span class="daemon-dot" aria-hidden="true"></span><span id="daemon-label">Core…</span>
     </button>
-    <button type="button" class="diag-btn" id="diag-btn">Diagnostics (0)</button>
+    <button type="button" class="topbar-icon-btn" id="drawer-btn" aria-label="Toggle Queue and Inspector drawer" aria-pressed="false" title="Queue &amp; Inspector (Ctrl+])">${icons.drawer}</button>
+    <button type="button" class="topbar-icon-btn" id="settings-btn" aria-label="Settings" title="Settings &amp; Diagnostics (Ctrl+,)">${icons.settings}<span class="settings-dot" id="settings-dot" hidden></span></button>
     <div class="mini-spectrum" id="mini-spectrum" aria-hidden="true">${"<span></span>".repeat(12)}</div>
   </div>
 </header>
@@ -79,7 +82,7 @@ app.innerHTML = `
     <button type="button" class="tbtn" id="btn-prev" aria-label="Previous" title="Previous (F9 / Ctrl+←)">${icons.prev}</button>
     <button type="button" class="tbtn tbtn-play" id="btn-play" aria-label="Play" title="Play / Pause (F10 / Space)">${icons.play}</button>
     <button type="button" class="tbtn" id="btn-next" aria-label="Next" title="Next (F11 / Ctrl+→)">${icons.next}</button>
-    <button type="button" class="surprise" id="btn-surprise" aria-label="Surprise me" title="Surprise me — Blind Omakase">${icons.sparkle}</button>
+    <button type="button" class="surprise" id="btn-surprise" aria-label="Surprise Me" title="Surprise Me (O)">${icons.sparkle}</button>
     <span class="pb-time"><span id="t-elapsed">0:00</span><span class="pb-time-sep"> / </span><span id="t-total">0:00</span></span>
   </div>
 
@@ -92,8 +95,8 @@ app.innerHTML = `
       </span>
     </button>
     <div class="pb-actions">
-      <button type="button" class="ibtn" id="btn-up" aria-label="Like (5.0★)" aria-pressed="false">${icons.thumbUp}</button>
-      <button type="button" class="ibtn" id="btn-down" aria-label="Dislike (0.5★)" aria-pressed="false">${icons.thumbDown}</button>
+      <button type="button" class="ibtn" id="btn-up" aria-label="Like" title="Like" aria-pressed="false">${icons.thumbUp}</button>
+      <button type="button" class="ibtn" id="btn-down" aria-label="Dislike" title="Dislike" aria-pressed="false">${icons.thumbDown}</button>
       <button type="button" class="ibtn" id="btn-more" aria-label="More actions" aria-haspopup="menu">${icons.more}</button>
     </div>
   </div>
@@ -118,20 +121,23 @@ app.innerHTML = `
     </div>
   </div>
 </footer>
-
-<dialog id="diag-dialog" class="diag-dialog" closedby="any" aria-labelledby="diag-title">
-  <div class="diag-head">
-    <h2 id="diag-title">Diagnostics</h2>
-    <button type="button" class="ibtn" id="diag-close" aria-label="Close">✕</button>
-  </div>
-  <div class="diag-body" id="diag-body"></div>
-</dialog>
 `;
 
 // ---------------------------------------------------------------------------- views / tabs
 
-const library = new LibraryView();
+const drawerBtn = $<HTMLButtonElement>("#drawer-btn");
+const settingsBtn = $<HTMLButtonElement>("#settings-btn");
+const settingsDot = $("#settings-dot");
+
+const syncDrawerBtn = (open: boolean) => {
+  drawerBtn.setAttribute("aria-pressed", String(open));
+  drawerBtn.classList.toggle("is-active", open);
+};
+
+const library = new LibraryView({ onDrawerOpenChange: syncDrawerBtn });
 library.mount($("#view-library"));
+syncDrawerBtn(library.isDrawerOpen());
+
 const galaxy = new GalaxyView();
 galaxy.mount($("#view-galaxy"));
 const radio = new RadioView();
@@ -139,6 +145,14 @@ radio.mount($("#view-radio"));
 const sampleJar = new SampleJarView();
 sampleJar.mount($("#view-jar"));
 store.sub("radio-seed", () => selectTab(tabs[2]));
+
+const settings = new SettingsController((issueCount) => {
+  settingsDot.hidden = issueCount === 0;
+  settingsBtn.title = issueCount > 0 ? `Settings & Diagnostics (${issueCount} notices) · Ctrl+,` : "Settings & Diagnostics (Ctrl+,)";
+});
+
+drawerBtn.addEventListener("click", () => library.toggleDrawer());
+settingsBtn.addEventListener("click", () => void settings.open(undefined, settingsBtn));
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>(".tab")];
 function selectTab(tab: HTMLButtonElement, persist = true) {
@@ -148,6 +162,7 @@ function selectTab(tab: HTMLButtonElement, persist = true) {
     t.tabIndex = on ? 0 : -1;
     $(`#${t.getAttribute("aria-controls")}`).hidden = !on;
   }
+  drawerBtn.hidden = tab !== tabs[0];
   galaxy.setActive(tab === tabs[1]);
   if (tab === tabs[3]) sampleJar.onShow();
   if (persist) {
@@ -245,7 +260,7 @@ function renderResults() {
   };
   let html = `<div class="sr-section">Library matches <span class="sr-count">${localHits.length}</span></div>`;
   html += localHits.length ? localHits.map((t) => row(t, fmtTime(t.duration_ms))).join("") : `<div class="sr-empty">No exact matches</div>`;
-  html += `<div class="sr-section">Sounds like · CLAP semantic ${
+  html += `<div class="sr-section">Sounds Similar ${
     semanticState === "loading"
       ? '<span class="sr-count">searching…</span>'
       : semanticState === "retrying"
@@ -413,84 +428,6 @@ function renderDaemonPill() {
 
 daemonPill.addEventListener("click", () => void reconnectDaemon());
 store.sub("daemon", renderDaemonPill);
-
-// ---------------------------------------------------------------------------- diagnostics
-
-const diagDialog = $<HTMLDialogElement>("#diag-dialog");
-const diagBtn = $<HTMLButtonElement>("#diag-btn");
-let lastDiag: Diagnostics | null = null;
-
-async function refreshDiagnostics(): Promise<Diagnostics | null> {
-  try {
-    lastDiag = await api.diagnostics();
-  } catch (e) {
-    toast(`Diagnostics failed: ${e}`, "error");
-    return null;
-  }
-  const n = lastDiag.anomalies.length + lastDiag.log.length;
-  diagBtn.textContent = `Diagnostics (${n})`;
-  diagBtn.classList.toggle("has-issues", n > 0);
-  return lastDiag;
-}
-
-const kv = (obj: Record<string, unknown>) =>
-  `<dl class="kv">${Object.entries(obj)
-    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" && v !== null ? JSON.stringify(v) : v)}</dd>`)
-    .join("")}</dl>`;
-
-function renderDiagnostics(d: Diagnostics) {
-  const renderTable = (rows: Record<string, unknown>[], emptyMsg: string) => {
-    const cols = rows.length ? Object.keys(rows[0]) : [];
-    return rows.length
-      ? `<div class="diag-table-wrap"><table class="diag-table"><thead><tr>${cols.map((c) => `<th scope="col">${esc(c)}</th>`).join("")}</tr></thead><tbody>${rows
-          .map((a) => `<tr>${cols.map((c) => `<td>${esc(a[c])}</td>`).join("")}</tr>`)
-          .join("")}</tbody></table></div>`
-      : `<p class="muted">${emptyMsg}</p>`;
-  };
-  const anomalies = renderTable(d.anomalies, "No quarantine anomalies.");
-  const tasteGaps = renderTable(d.taste_gaps ?? [], "All matched 5.0★ favorites are lossless.");
-  const log = d.log.length
-    ? `<ul class="diag-log">${d.log
-        .slice()
-        .reverse()
-        .map((l) => `<li><time>${esc(l.at.slice(11, 19))}</time> <b>${esc(l.source)}</b> ${esc(l.message)}</li>`)
-        .join("")}</ul>`
-    : `<p class="muted">No runtime errors.</p>`;
-  const e = d.engine;
-  $("#diag-body").innerHTML = `
-    <section><h3>Audio engine</h3>${kv({
-      mode: e.mode,
-      device: e.device,
-      container: e.container,
-      source: e.sample_rate ? `${codecLabel(e.codec)} ${e.bit_depth}-bit / ${fmtRate(e.sample_rate)}` : "—",
-      dac_locked: e.dac_locked,
-      note: e.note ?? "—",
-    })}</section>
-    <section><h3>music-core</h3>${kv({
-      reachable: d.core.reachable,
-      events_ws: d.core.ws_connected,
-      last_sync_at: d.core.last_sync_at ?? "—",
-      last_error: d.core.last_error ?? "—",
-    })}</section>
-    <section><h3>Catalog</h3>${kv(d.catalog)}</section>
-    <section><h3>Telemetry</h3>${kv(d.telemetry)}</section>
-    <section><h3>5.0★ Taste Gaps / Lossy Upgrades <span class="muted">(${(d.taste_gaps ?? []).length})</span></h3>${tasteGaps}</section>
-    <section><h3>Quarantine anomalies <span class="muted">(${d.anomalies.length})</span></h3>${anomalies}</section>
-    <section><h3>Runtime log <span class="muted">(${d.log.length})</span></h3>${log}</section>
-    ${IS_TAURI ? "" : `<p class="muted">Browser preview — data is synthetic and transport is simulated.</p>`}`;
-}
-
-diagBtn.addEventListener("click", async () => {
-  if (lastDiag) renderDiagnostics(lastDiag);
-  diagDialog.showModal();
-  const d = await refreshDiagnostics();
-  if (d) renderDiagnostics(d);
-});
-$("#diag-close").addEventListener("click", () => diagDialog.close());
-// Fallback light-dismiss for engines without `closedby` support.
-diagDialog.addEventListener("click", (e) => {
-  if (e.target === diagDialog) diagDialog.close();
-});
 
 // ---------------------------------------------------------------------------- mini spectrum
 
@@ -944,12 +881,53 @@ document.addEventListener("keydown", (e) => {
     focusSearch(target);
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+    e.preventDefault();
+    void settings.open(undefined, target);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    if (store.nowPlayingId && store.byId.has(store.nowPlayingId)) {
+      selectTab(tabs[0]);
+      library.revealTrack(store.nowPlayingId);
+    } else {
+      toast("Nothing playing in library");
+    }
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === "]") {
+    e.preventDefault();
+    if (tabs[0].getAttribute("aria-selected") !== "true") {
+      selectTab(tabs[0]);
+      library.openDrawer();
+    } else {
+      library.toggleDrawer();
+    }
+    return;
+  }
   if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")) {
     e.preventDefault();
     selectTab(tabs[Number(e.key) - 1]);
     return;
   }
   if (typing) return;
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+    if (triggerLastUndo()) {
+      e.preventDefault();
+      return;
+    }
+  }
+  if (e.key === "?" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    settings.openHotkeys(target);
+    return;
+  }
+  if (e.key.toLowerCase() === "o" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+    e.preventDefault();
+    void surpriseMe();
+    return;
+  }
   if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     focusSearch(target);
@@ -988,6 +966,7 @@ store.sub("tracks", () => {
 });
 
 async function boot() {
+  document.documentElement.style.setProperty("--row-h", `${store.rowHeight}px`);
   initStoreEvents();
   on("core://sync", () => scheduleLibraryReload("music-core sync"));
   on("core://error", (e) => console.warn("music-core:", e));
@@ -996,7 +975,8 @@ async function boot() {
     if (/catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) scheduleLibraryReload(kind);
   });
 
-  const savedTab = uiPrefs.load().activeTab;
+  const savedPrefs = uiPrefs.load();
+  const savedTab = savedPrefs.activeTab;
   if (Number.isInteger(savedTab) && savedTab >= 0 && savedTab < tabs.length && savedTab !== 0) {
     selectTab(tabs[savedTab], false);
   }
@@ -1005,6 +985,9 @@ async function boot() {
   renderNowPlaying();
   renderFormat();
   renderPosition();
+  if (savedPrefs.preferredDevice) {
+    void api.setAudioDevice(savedPrefs.preferredDevice).catch(() => {});
+  }
   try {
     await loadLibrary();
   } catch (e) {
@@ -1016,8 +999,8 @@ async function boot() {
   } catch {
     /* engine status arrives via events */
   }
-  void refreshDiagnostics();
-  setInterval(() => void refreshDiagnostics(), 30_000);
+  void settings.refreshDiagnostics();
+  setInterval(() => void settings.refreshDiagnostics(), 30_000);
 }
 
 void boot();

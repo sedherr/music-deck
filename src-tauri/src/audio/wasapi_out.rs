@@ -41,12 +41,68 @@ pub fn is_virtual_name(name: &str) -> bool {
     VIRTUAL_MARKERS.iter().any(|m| n.contains(m))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub is_virtual: bool,
+}
+
+/// Enumerates active Windows WASAPI render devices on a dedicated MTA thread.
+pub fn list_render_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    let h = std::thread::spawn(|| -> Result<Vec<AudioDeviceInfo>, String> {
+        let _ = wasapi::initialize_mta();
+        let def_name = get_default_device(&Direction::Render)
+            .ok()
+            .and_then(|d| d.get_friendlyname().ok());
+        let coll = DeviceCollection::new(&Direction::Render).map_err(e)?;
+        let n = coll.get_nbr_devices().map_err(e)?;
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let Ok(d) = coll.get_device_at_index(i) else { continue };
+            let name = d.get_friendlyname().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let is_default = def_name.as_deref() == Some(name.as_str());
+            let is_virtual = is_virtual_name(&name);
+            out.push(AudioDeviceInfo { name, is_default, is_virtual });
+        }
+        out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.is_virtual.cmp(&b.is_virtual)).then(a.name.cmp(&b.name)));
+        Ok(out)
+    });
+    h.join().map_err(|_| "device enumeration thread panicked".to_string())?
+}
+
 pub struct Endpoint {
     pub device: Device,
     pub name: String,
     pub is_virtual: bool,
     /// Set when the default endpoint was virtual and a hardware DAC was chosen instead.
     pub fallback_note: Option<String>,
+}
+
+/// Picks the render endpoint. If `preferred_name` is set, looks up that device first;
+/// otherwise falls back to the Windows default (or best hardware DAC when `prefer_hardware`).
+pub fn select_endpoint_named(prefer_hardware: bool, preferred_name: Option<&str>) -> Result<Endpoint, String> {
+    if let Some(target) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(coll) = DeviceCollection::new(&Direction::Render) {
+            if let Ok(n) = coll.get_nbr_devices() {
+                for i in 0..n {
+                    let Ok(d) = coll.get_device_at_index(i) else { continue };
+                    let name = d.get_friendlyname().unwrap_or_default();
+                    if name == target {
+                        let is_virtual = is_virtual_name(&name);
+                        return Ok(Endpoint { device: d, name, is_virtual, fallback_note: None });
+                    }
+                }
+            }
+        }
+        let mut ep = select_endpoint(prefer_hardware)?;
+        ep.fallback_note = Some(format!("selected device \"{target}\" unavailable; using \"{}\"", ep.name));
+        return Ok(ep);
+    }
+    select_endpoint(prefer_hardware)
 }
 
 /// Picks the render endpoint. When `prefer_hardware` is set (DAC lock) and the Windows

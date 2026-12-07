@@ -1,0 +1,561 @@
+// Library-only Right Utility Drawer: Flat Virtualized Queue + Track Inspector (with Surprise Me provenance).
+
+import { api, type SearchHit, type Track } from "../api";
+import { drawCover } from "../covers";
+import { createLatestRunner, uiPrefs } from "../dom";
+import {
+  clearUpcomingQueue,
+  codecLabel,
+  dislikeAndSkip,
+  enqueueAfterCurrent,
+  fmtRate,
+  fmtTime,
+  jumpToQueueIndex,
+  moveQueueItem,
+  playFrom,
+  removeQueueItem,
+  setSurpriseScope,
+  store,
+  surpriseMe,
+  toast,
+} from "../store";
+
+export type DrawerTab = "queue" | "inspector";
+export type FilterPillKind = "creator" | "label" | "scene";
+
+const QUEUE_ROW_H = 34;
+const OVERSCAN = 6;
+const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+
+function matchPct(score: number | null | undefined): string {
+  if (score == null || !isFinite(score)) return "—";
+  // Map either [-1, 1] or [0, 1] cleanly into a 1–99% match figure.
+  const norm = score < 0 ? (score + 1) / 2 : score;
+  return `${Math.round(Math.max(0.05, Math.min(0.99, norm)) * 100)}%`;
+}
+
+export class LibraryDrawer {
+  readonly el: HTMLElement;
+  private tab: DrawerTab = uiPrefs.load().drawerTab === "inspector" ? "inspector" : "queue";
+  private open = uiPrefs.load().drawerOpen;
+  private inspectedId: string | null = null;
+  private onFilterPill: (kind: FilterPillKind, value: string) => void;
+  private onOpenChange: (open: boolean) => void;
+
+  // Queue virtualizer
+  private qViewport!: HTMLElement;
+  private qSpacer!: HTMLElement;
+  private qLayer!: HTMLElement;
+  private qPool: { el: HTMLElement; index: number }[] = [];
+  private qRaf = 0;
+  private qViewH = 0;
+  private qCountEl!: HTMLElement;
+  private qClearBtn!: HTMLButtonElement;
+
+  // Inspector
+  private inspBody!: HTMLElement;
+  private neighborRunner = createLatestRunner();
+  private neighborCache = new Map<string, SearchHit[]>();
+  private lastInspectedRenderKey = "";
+
+  constructor(opts: {
+    onFilterPill: (kind: FilterPillKind, value: string) => void;
+    onOpenChange: (open: boolean) => void;
+  }) {
+    this.onFilterPill = opts.onFilterPill;
+    this.onOpenChange = opts.onOpenChange;
+
+    this.el = document.createElement("aside");
+    this.el.className = "lib-drawer";
+    this.el.setAttribute("aria-label", "Queue and Track Inspector");
+    this.el.innerHTML = `
+      <div class="drawer-head">
+        <div class="drawer-tabs" role="tablist" aria-label="Drawer panels">
+          <button type="button" role="tab" class="dtab" data-dtab="queue" aria-selected="true">Queue <span class="dtab-count" id="dq-count"></span></button>
+          <button type="button" role="tab" class="dtab" data-dtab="inspector" aria-selected="false">Inspector</button>
+        </div>
+        <button type="button" class="ibtn drawer-close" id="drawer-close" aria-label="Close drawer" title="Close drawer (Ctrl+])">✕</button>
+      </div>
+      <div class="drawer-panel" id="drawer-panel-queue">
+        <div class="dq-bar">
+          <span class="dq-summary" id="dq-summary">No active queue</span>
+          <div class="dq-bar-actions">
+            <button type="button" class="dq-link" id="dq-locate" title="Scroll to playing track in queue">Locate</button>
+            <button type="button" class="dq-link" id="dq-clear" title="Clear all tracks after the current track">Clear upcoming</button>
+          </div>
+        </div>
+        <div class="dq-viewport vlist" id="dq-viewport" tabindex="0" role="listbox" aria-label="Play queue"></div>
+      </div>
+      <div class="drawer-panel" id="drawer-panel-inspector" hidden>
+        <div class="insp-body" id="insp-body"></div>
+      </div>
+    `;
+
+    this.qCountEl = this.el.querySelector("#dq-count")!;
+    this.qClearBtn = this.el.querySelector("#dq-clear")!;
+    this.qViewport = this.el.querySelector("#dq-viewport")!;
+    this.inspBody = this.el.querySelector("#insp-body")!;
+
+    this.qSpacer = document.createElement("div");
+    this.qSpacer.className = "vlist-spacer";
+    this.qLayer = document.createElement("div");
+    this.qLayer.className = "vlist-layer";
+    this.qViewport.append(this.qSpacer, this.qLayer);
+
+    this.bindEvents();
+    this.syncVisibility();
+    this.syncTabs();
+    this.refreshQueue();
+  }
+
+  private bindEvents() {
+    this.el.querySelectorAll<HTMLButtonElement>(".dtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const t = btn.dataset.dtab as DrawerTab;
+        if (t) this.setTab(t);
+      });
+    });
+    this.el.querySelector("#drawer-close")?.addEventListener("click", () => this.setOpen(false));
+    this.el.querySelector("#dq-locate")?.addEventListener("click", () => this.scrollQueueToPlaying());
+    this.qClearBtn.addEventListener("click", () => clearUpcomingQueue());
+
+    this.qViewport.addEventListener("scroll", () => this.scheduleQueuePaint(), { passive: true });
+    new ResizeObserver(() => {
+      this.qViewH = this.qViewport.clientHeight;
+      this.scheduleQueuePaint();
+    }).observe(this.qViewport);
+
+    this.qViewport.addEventListener("click", (e) => {
+      const target = e.target as HTMLElement;
+      const row = target.closest<HTMLElement>(".dq-row");
+      if (!row) return;
+      const idx = Number(row.dataset.index);
+      if (!Number.isInteger(idx)) return;
+      const actionBtn = target.closest<HTMLButtonElement>("[data-qact]");
+      if (actionBtn) {
+        e.stopPropagation();
+        const act = actionBtn.dataset.qact;
+        if (act === "up") moveQueueItem(idx, idx - 1);
+        else if (act === "down") moveQueueItem(idx, idx + 1);
+        else if (act === "remove") removeQueueItem(idx);
+        return;
+      }
+    });
+
+    this.qViewport.addEventListener("dblclick", (e) => {
+      const row = (e.target as HTMLElement).closest<HTMLElement>(".dq-row");
+      if (!row) return;
+      const idx = Number(row.dataset.index);
+      if (Number.isInteger(idx)) void jumpToQueueIndex(idx);
+    });
+
+    store.sub("queue", () => this.refreshQueue());
+    store.sub("tracks", () => {
+      this.refreshQueue();
+      this.refreshInspector(true);
+    });
+    store.sub("tracks-meta", () => this.refreshInspector(true));
+    store.sub("prefs", () => this.refreshInspector(true));
+    store.sub("nowplaying", () => {
+      this.refreshQueue();
+      this.refreshInspector(true);
+    });
+    store.sub("omakase-jump", () => {
+      if (this.open) this.setTab("inspector");
+      this.refreshInspector(true);
+    });
+  }
+
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  setOpen(open: boolean) {
+    if (this.open === open) return;
+    this.open = open;
+    uiPrefs.save({ drawerOpen: open });
+    this.syncVisibility();
+    this.onOpenChange(open);
+    if (open) {
+      this.refreshQueue();
+      this.refreshInspector(true);
+    }
+  }
+
+  toggle() {
+    this.setOpen(!this.open);
+  }
+
+  setTab(tab: DrawerTab) {
+    this.tab = tab;
+    uiPrefs.save({ drawerTab: tab });
+    this.syncTabs();
+    if (tab === "queue") this.refreshQueue();
+    else this.refreshInspector(true);
+  }
+
+  setInspectedTrack(trackId: string | null) {
+    if (this.inspectedId === trackId) return;
+    this.inspectedId = trackId;
+    if (this.open && this.tab === "inspector") {
+      this.refreshInspector(false);
+    }
+  }
+
+  private syncVisibility() {
+    this.el.hidden = !this.open;
+  }
+
+  private syncTabs() {
+    this.el.querySelectorAll<HTMLButtonElement>(".dtab").forEach((btn) => {
+      const on = btn.dataset.dtab === this.tab;
+      btn.setAttribute("aria-selected", String(on));
+    });
+    const qPanel = this.el.querySelector<HTMLElement>("#drawer-panel-queue");
+    const iPanel = this.el.querySelector<HTMLElement>("#drawer-panel-inspector");
+    if (qPanel) qPanel.hidden = this.tab !== "queue";
+    if (iPanel) iPanel.hidden = this.tab !== "inspector";
+  }
+
+  // ------------------------------------------------------------------ Queue
+
+  private refreshQueue() {
+    const len = store.queue.length;
+    this.qCountEl.textContent = len ? `(${len.toLocaleString()})` : "";
+    const summary = this.el.querySelector<HTMLElement>("#dq-summary");
+    if (summary) {
+      if (!len) summary.textContent = "Queue is empty";
+      else if (store.queueIndex >= 0) {
+        const rem = Math.max(0, len - store.queueIndex - 1);
+        summary.textContent = `#${(store.queueIndex + 1).toLocaleString()} of ${len.toLocaleString()} · ${rem.toLocaleString()} up next`;
+      } else {
+        summary.textContent = `${len.toLocaleString()} tracks queued`;
+      }
+    }
+    this.qClearBtn.disabled = store.queueIndex < 0 || store.queueIndex + 1 >= len;
+    this.qSpacer.style.height = `${len * QUEUE_ROW_H}px`;
+    for (const p of this.qPool) p.index = -1;
+    this.scheduleQueuePaint();
+  }
+
+  private scrollQueueToPlaying() {
+    if (store.queueIndex < 0) return;
+    const top = store.queueIndex * QUEUE_ROW_H;
+    const vh = this.qViewport.clientHeight;
+    this.qViewport.scrollTop = Math.max(0, top - vh / 2 + QUEUE_ROW_H / 2);
+    this.scheduleQueuePaint();
+  }
+
+  private scheduleQueuePaint() {
+    if (!this.open || this.tab !== "queue") return;
+    if (!this.qRaf) {
+      this.qRaf = requestAnimationFrame(() => {
+        this.qRaf = 0;
+        this.paintQueue();
+      });
+    }
+  }
+
+  private createQueueRow(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "dq-row";
+    row.setAttribute("role", "option");
+    row.innerHTML = `
+      <span class="dq-idx"></span>
+      <span class="dq-meta">
+        <span class="dq-title"></span>
+        <span class="dq-sub"></span>
+      </span>
+      <span class="dq-actions">
+        <button type="button" class="dq-act" data-qact="up" aria-label="Move up" title="Move up">↑</button>
+        <button type="button" class="dq-act" data-qact="down" aria-label="Move down" title="Move down">↓</button>
+        <button type="button" class="dq-act dq-rm" data-qact="remove" aria-label="Remove from queue" title="Remove">✕</button>
+      </span>
+    `;
+    return row;
+  }
+
+  private paintQueue() {
+    const total = store.queue.length;
+    const h = this.qViewH || this.qViewport.clientHeight || 300;
+    const first = Math.max(0, Math.floor(this.qViewport.scrollTop / QUEUE_ROW_H) - OVERSCAN);
+    const need = Math.ceil(h / QUEUE_ROW_H) + OVERSCAN * 2;
+    const last = Math.min(total, first + need);
+
+    while (this.qPool.length < need) {
+      const el = this.createQueueRow();
+      el.style.display = "none";
+      this.qLayer.append(el);
+      this.qPool.push({ el, index: -1 });
+    }
+
+    const used = new Set<number>();
+    for (let i = first; i < last; i++) {
+      const slot = i % this.qPool.length;
+      used.add(slot);
+      const entry = this.qPool[slot];
+      if (entry.index !== i) {
+        entry.index = i;
+        this.renderQueueRow(entry.el, store.queue[i], i, total);
+        entry.el.style.transform = `translateY(${i * QUEUE_ROW_H}px)`;
+        entry.el.style.display = "";
+      }
+    }
+    for (let s = 0; s < this.qPool.length; s++) {
+      if (!used.has(s) && this.qPool[s].index !== -1) {
+        this.qPool[s].index = -1;
+        this.qPool[s].el.style.display = "none";
+      }
+    }
+  }
+
+  private renderQueueRow(el: HTMLElement, id: string, index: number, total: number) {
+    const t = store.byId.get(id);
+    const isPlaying = index === store.queueIndex;
+    el.dataset.index = String(index);
+    el.className = `dq-row${isPlaying ? " is-playing" : ""}${index < store.queueIndex ? " is-past" : ""}`;
+    el.setAttribute("aria-selected", String(isPlaying));
+
+    const idxEl = el.querySelector<HTMLElement>(".dq-idx")!;
+    const titleEl = el.querySelector<HTMLElement>(".dq-title")!;
+    const subEl = el.querySelector<HTMLElement>(".dq-sub")!;
+    idxEl.textContent = isPlaying ? "▶" : String(index + 1);
+    titleEl.textContent = t?.title ?? id;
+    subEl.textContent = t ? `${t.artist || "—"} · ${fmtTime(t.duration_ms)}` : "—";
+
+    const upBtn = el.querySelector<HTMLButtonElement>('[data-qact="up"]')!;
+    const downBtn = el.querySelector<HTMLButtonElement>('[data-qact="down"]')!;
+    const rmBtn = el.querySelector<HTMLButtonElement>('[data-qact="remove"]')!;
+    upBtn.disabled = index <= 0;
+    downBtn.disabled = index >= total - 1;
+    rmBtn.disabled = isPlaying;
+  }
+
+  // ------------------------------------------------------------------ Inspector
+
+  private activeTrack(): Track | null {
+    if (this.inspectedId) {
+      const t = store.byId.get(this.inspectedId);
+      if (t) return t;
+    }
+    return store.nowPlaying;
+  }
+
+  private refreshInspector(force: boolean) {
+    if (!this.open || this.tab !== "inspector") return;
+    const t = this.activeTrack();
+    const om = store.omakase;
+    const key = `${t?.id ?? "none"}|${store.nowPlayingId ?? "none"}|${om?.sessionId ?? ""}|${store.surpriseScope}|${t?.rating ?? ""}`;
+    if (!force && key === this.lastInspectedRenderKey) return;
+    this.lastInspectedRenderKey = key;
+
+    if (!t) {
+      this.inspBody.innerHTML = `<p class="insp-empty muted">Select or play a track to inspect credits, similar tracks, and disc slices.</p>`;
+      return;
+    }
+
+    const isNowPlaying = t.id === store.nowPlayingId;
+    const showSurprise = Boolean(om && (om.trackId === t.id || om.trackId === store.nowPlayingId));
+    const omTrack = om ? store.byId.get(om.trackId) ?? t : t;
+    const hasFilter = Boolean(store.filterLabel);
+    const scopeLabel =
+      store.surpriseScope === "filter" && store.filterLabel
+        ? `Filter: ${store.filterLabel}`
+        : "Whole Library";
+    const scopeTip = hasFilter
+      ? `Click to switch Surprise Me between Whole Library and your active Library filter (${store.filterLabel})`
+      : "No Library filter active — pick a Playlist, Genre/Scene/Label, Artist, or Album in Library to narrow Surprise Me";
+
+    const surpriseHtml = showSurprise && om
+      ? `<section class="insp-surprise">
+          <div class="insp-surprise-head">
+            <span class="insp-surprise-title">✨ Surprise Me</span>
+            <span class="insp-match-pill" title="Taste match score from your likes and listening history">${matchPct(om.priorScore)} Match</span>
+          </div>
+          <div class="insp-chips">
+            <span class="insp-chip">${omTrack.play_count === 0 ? "Unplayed" : `Played ${omTrack.play_count}×`}</span>
+            ${omTrack.scene ? `<span class="insp-chip">${esc(omTrack.scene)}</span>` : ""}
+            ${omTrack.label ? `<span class="insp-chip">${esc(omTrack.label)}</span>` : ""}
+            ${om.scope === "filter" && store.filterLabel ? `<span class="insp-chip">${esc(store.filterLabel)}</span>` : ""}
+          </div>
+          <div class="insp-surprise-actions">
+            <button type="button" class="insp-btn" id="insp-reroll">Reroll</button>
+            <button type="button" class="insp-btn" id="insp-scope" title="${esc(scopeTip)}">${esc(scopeLabel)}</button>
+            <button type="button" class="insp-btn insp-btn-danger" id="insp-dislike" title="Dislike track (0.5★) and skip immediately">Dislike &amp; Skip</button>
+          </div>
+        </section>`
+      : "";
+
+    const fmtBits = [
+      codecLabel(t.codec, t.path),
+      t.bit_depth && t.sample_rate ? `${t.bit_depth}/${fmtRate(t.sample_rate).replace(" kHz", "")}` : "",
+      t.bpm ? `${Math.round(t.bpm)} BPM` : "",
+      t.musical_key ?? "",
+    ].filter(Boolean);
+
+    const pills: { kind: FilterPillKind; label: string; value: string }[] = [];
+    if (t.creator) pills.push({ kind: "creator", label: `Creator: ${t.creator}`, value: t.creator });
+    else if (t.moniker) pills.push({ kind: "creator", label: `Artist: ${t.moniker}`, value: t.moniker });
+    if (t.label) pills.push({ kind: "label", label: `Label: ${t.label}`, value: t.label });
+    if (t.scene) pills.push({ kind: "scene", label: `Scene: ${t.scene}`, value: t.scene });
+
+    const cueSiblings =
+      t.cue_start_sample != null
+        ? store.tracks
+            .filter((x) => x.path === t.path && x.cue_start_sample != null)
+            .sort((a, b) => (a.cue_start_sample ?? 0) - (b.cue_start_sample ?? 0))
+        : [];
+
+    const cachedNeighbors = this.neighborCache.get(t.id);
+
+    this.inspBody.innerHTML = `
+      ${surpriseHtml}
+      ${
+        !isNowPlaying && store.nowPlaying
+          ? `<div class="insp-context-bar"><span>Inspecting selection</span><button type="button" class="dq-link" id="insp-jump-np">Show playing</button></div>`
+          : ""
+      }
+      <section class="insp-hero">
+        <canvas class="insp-cover" id="insp-cover" width="56" height="56" aria-hidden="true"></canvas>
+        <div class="insp-hero-meta">
+          <div class="insp-title" title="${esc(t.title)}">${esc(t.title)}</div>
+          <div class="insp-sub" title="${esc(`${t.artist} · ${t.album}`)}">${esc(t.artist)}${t.album ? ` · ${esc(t.album)}` : ""}${t.year ? ` (${t.year})` : ""}</div>
+          <div class="insp-tech">${esc(fmtBits.join(" · "))}</div>
+        </div>
+      </section>
+      ${
+        pills.length
+          ? `<section class="insp-section">
+              <div class="insp-sec-head">Credits &amp; Links</div>
+              <div class="insp-pills">${pills
+                .map(
+                  (p) =>
+                    `<button type="button" class="insp-pill" data-fkind="${p.kind}" data-fval="${esc(p.value)}">${esc(p.label)}</button>`,
+                )
+                .join("")}</div>
+            </section>`
+          : ""
+      }
+      <section class="insp-section">
+        <div class="insp-sec-head" title="Audio similarity (512-D CLAP / UMAP)">Sounds Similar</div>
+        <div class="insp-neighbors" id="insp-neighbors">${
+          cachedNeighbors ? this.renderNeighborItems(cachedNeighbors) : `<div class="muted">Finding similar tracks…</div>`
+        }</div>
+      </section>
+      ${
+        cueSiblings.length > 1
+          ? `<section class="insp-section">
+              <div class="insp-sec-head">Tracks on Disc <span class="muted">(${cueSiblings.length})</span></div>
+              <div class="insp-cues">${cueSiblings
+                .map(
+                  (c, idx) =>
+                    `<button type="button" class="insp-cue-row${c.id === t.id ? " is-active" : ""}" data-play-id="${esc(c.id)}">
+                      <span class="insp-cue-no">${String(c.track_no ?? idx + 1).padStart(2, "0")}</span>
+                      <span class="insp-cue-title">${esc(c.title)}</span>
+                      <span class="insp-cue-dur">${fmtTime(c.duration_ms)}</span>
+                    </button>`,
+                )
+                .join("")}</div>
+            </section>`
+          : ""
+      }
+    `;
+
+    const coverCanvas = this.inspBody.querySelector<HTMLCanvasElement>("#insp-cover");
+    if (coverCanvas) drawCover(coverCanvas, t);
+
+    this.inspBody.querySelector("#insp-jump-np")?.addEventListener("click", () => {
+      this.inspectedId = null;
+      this.refreshInspector(true);
+    });
+    this.inspBody.querySelector("#insp-reroll")?.addEventListener("click", () => void surpriseMe());
+    this.inspBody.querySelector("#insp-scope")?.addEventListener("click", () => {
+      if (!store.filterLabel && store.surpriseScope !== "filter") {
+        toast("Pick a playlist, genre, artist, or album in Library first to scope Surprise Me");
+        return;
+      }
+      const nextScope = store.surpriseScope === "filter" ? "library" : "filter";
+      setSurpriseScope(nextScope);
+      toast(
+        nextScope === "filter" && store.filterLabel
+          ? `Surprise Me scoped to ${store.filterLabel}`
+          : "Surprise Me scoped to Whole Library",
+      );
+    });
+    this.inspBody.querySelector("#insp-dislike")?.addEventListener("click", () => void dislikeAndSkip());
+
+    this.inspBody.querySelectorAll<HTMLButtonElement>("[data-fkind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = btn.dataset.fkind as FilterPillKind;
+        const val = btn.dataset.fval ?? "";
+        if (kind && val) this.onFilterPill(kind, val);
+      });
+    });
+
+    this.bindInspectorTrackClicks();
+
+    if (!cachedNeighbors) {
+      void this.loadNeighbors(t.id);
+    }
+  }
+
+  private renderNeighborItems(hits: SearchHit[]): string {
+    if (!hits.length) return `<div class="muted">No audio similarity data for this track.</div>`;
+    return hits
+      .map((h) => {
+        const tr = store.byId.get(h.track_id);
+        if (!tr) return "";
+        return `<div class="insp-sim-row" data-play-id="${esc(tr.id)}">
+          <button type="button" class="insp-sim-main" data-play-id="${esc(tr.id)}">
+            <span class="insp-sim-title">${esc(tr.title)}</span>
+            <span class="insp-sim-artist">${esc(tr.artist)}</span>
+          </button>
+          <span class="insp-sim-score">${matchPct(h.score)}</span>
+          <button type="button" class="dq-act" data-queue-id="${esc(tr.id)}" title="Play next" aria-label="Play next">+</button>
+        </div>`;
+      })
+      .join("");
+  }
+
+  private bindInspectorTrackClicks() {
+    this.inspBody.querySelectorAll<HTMLElement>("[data-play-id]").forEach((el) => {
+      if (el.tagName !== "BUTTON") return;
+      el.addEventListener("click", () => {
+        const id = el.dataset.playId;
+        if (!id) return;
+        const idx = store.visibleIds.indexOf(id);
+        if (idx >= 0) void playFrom(store.visibleIds, idx);
+        else void playFrom([id], 0);
+      });
+    });
+    this.inspBody.querySelectorAll<HTMLButtonElement>("[data-queue-id]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.queueId;
+        if (!id) return;
+        enqueueAfterCurrent([id]);
+        const tr = store.byId.get(id);
+        toast(`Queued "${tr?.title ?? "track"}" next`);
+      });
+    });
+  }
+
+  private async loadNeighbors(trackId: string) {
+    const run = this.neighborRunner.next();
+    try {
+      const hits = await api.trackNeighbors(trackId, 8);
+      if (!run.isCurrent()) return;
+      this.neighborCache.set(trackId, hits);
+      const box = this.inspBody.querySelector<HTMLElement>("#insp-neighbors");
+      if (box && this.activeTrack()?.id === trackId) {
+        box.innerHTML = this.renderNeighborItems(hits);
+        this.bindInspectorTrackClicks();
+      }
+    } catch {
+      if (!run.isCurrent()) return;
+      const box = this.inspBody.querySelector<HTMLElement>("#insp-neighbors");
+      if (box) box.innerHTML = `<div class="muted">Similar tracks unavailable.</div>`;
+    }
+  }
+}
