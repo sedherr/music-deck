@@ -25,6 +25,16 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    // Isolate dev builds' WebView2 user-data directory so `npm run tauri dev` never collides
+    // (HRESULT 0x800700AA) with a running release `music-deck.exe`.
+    #[cfg(all(windows, debug_assertions))]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let Some(local) = dirs::data_local_dir() {
+            let dev_dir = local.join("com.sdh.musicdeck").join("EBWebView-dev");
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dev_dir);
+        }
+    }
+
     if std::env::args().any(|a| a == "--verify-stage2") {
         attach_parent_console();
         let code = verify::run();
