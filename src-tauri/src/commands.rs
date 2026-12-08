@@ -1419,17 +1419,63 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: Option<String>,
     pub update_available: bool,
+    pub can_auto_install: bool,
     pub release_url: Option<String>,
+    pub release_notes: Option<String>,
     pub note: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct UpdateProgressEvent {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
 #[tauri::command]
-pub async fn check_for_updates() -> R<UpdateInfo> {
+pub async fn check_for_updates(app: AppHandle) -> R<UpdateInfo> {
+    use tauri_plugin_updater::UpdaterExt;
+
     let current = env!("CARGO_PKG_VERSION").to_string();
     let repo = std::env::var("MUSIC_DECK_RELEASE_REPO")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "sedherr/music-deck".into());
+    let releases_url = format!("https://github.com/{repo}/releases");
+
+    // 1. Prefer signed Tauri updater manifest (latest.json) for 1-click in-app installs.
+    if let Ok(updater) = app.updater() {
+        match updater.check().await {
+            Ok(Some(update)) => {
+                let ver = update.version.clone();
+                return Ok(UpdateInfo {
+                    current_version: current,
+                    latest_version: Some(ver.clone()),
+                    update_available: true,
+                    can_auto_install: true,
+                    release_url: Some(format!("https://github.com/{repo}/releases/tag/v{ver}")),
+                    release_notes: update.body.clone(),
+                    note: None,
+                });
+            }
+            Ok(None) => {
+                return Ok(UpdateInfo {
+                    current_version: current.clone(),
+                    latest_version: Some(current),
+                    update_available: false,
+                    can_auto_install: false,
+                    release_url: Some(releases_url),
+                    release_notes: None,
+                    note: None,
+                });
+            }
+            Err(_) => {
+                // Fall back to GitHub Releases API when latest.json isn't published yet.
+            }
+        }
+    }
+
+    // 2. Fallback: GitHub Releases API (read-only version check).
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -1444,30 +1490,86 @@ pub async fn check_for_updates() -> R<UpdateInfo> {
                 .and_then(|s| s.as_str())
                 .map(|s| s.trim_start_matches('v').to_string());
             let html_url = v.get("html_url").and_then(|s| s.as_str()).map(|s| s.to_string());
+            let body = v.get("body").and_then(|s| s.as_str()).map(|s| s.to_string());
             let update_available = tag.as_deref().is_some_and(|lat| lat != current.as_str());
             Ok(UpdateInfo {
                 current_version: current,
                 latest_version: tag,
                 update_available,
+                can_auto_install: false,
                 release_url: html_url,
-                note: None,
+                release_notes: body,
+                note: if update_available {
+                    Some("Manual download required (unsigned release)".into())
+                } else {
+                    None
+                },
             })
         }
         Ok(resp) => Ok(UpdateInfo {
             current_version: current,
             latest_version: None,
             update_available: false,
-            release_url: Some(format!("https://github.com/{repo}/releases")),
+            can_auto_install: false,
+            release_url: Some(releases_url),
+            release_notes: None,
             note: Some(format!("No public release feed yet (HTTP {})", resp.status().as_u16())),
         }),
         Err(e) => Ok(UpdateInfo {
             current_version: current,
             latest_version: None,
             update_available: false,
-            release_url: Some(format!("https://github.com/{repo}/releases")),
+            can_auto_install: false,
+            release_url: Some(releases_url),
+            release_notes: None,
             note: Some(format!("Update check offline: {e}")),
         }),
     }
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> R<()> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app.updater().map_err(|e| format!("Updater unavailable: {e}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {e}"))?
+        .ok_or_else(|| "No signed update package available to install".to_string())?;
+
+    let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+    let mut downloaded: u64 = 0;
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                downloaded += chunk_len as u64;
+                let _ = app_for_progress.emit(
+                    "update-progress",
+                    UpdateProgressEvent {
+                        stage: "downloading".into(),
+                        downloaded,
+                        total: content_len,
+                    },
+                );
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "update-progress",
+                    UpdateProgressEvent {
+                        stage: "installing".into(),
+                        downloaded: 0,
+                        total: None,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("Update install failed: {e}"))?;
+
+    app.restart();
 }
 
 // =============================================================================

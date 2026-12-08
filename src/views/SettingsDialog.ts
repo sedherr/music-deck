@@ -23,6 +23,7 @@ import {
 import {
   codecLabel,
   fmtRate,
+  installAvailableUpdate,
   loadLibrary,
   reconnectDaemon,
   setFollowPlaying,
@@ -981,19 +982,52 @@ export class SettingsController {
           .join("")}</ul>`
       : `<p class="muted">No runtime errors.</p>`;
     const e = d.engine;
+    const updPct =
+      store.updateProgress?.total && store.updateProgress.total > 0
+        ? Math.min(100, Math.round((store.updateProgress.downloaded / store.updateProgress.total) * 100))
+        : null;
+    const updStageLabel = store.updateInstalling
+      ? store.updateProgress?.stage === "installing"
+        ? "Installing & relaunching…"
+        : updPct != null
+          ? `Downloading update (${updPct}%)…`
+          : "Downloading update…"
+      : null;
+
     body.innerHTML = `
       <div class="diag-body">
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.1.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.4.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
-              upd?.update_available
-                ? `Update available: v${esc(upd.latest_version)}`
-                : upd?.note ?? (upd?.latest_version ? `Up to date (v${esc(upd.latest_version)})` : "Not checked yet")
+              updStageLabel
+                ? esc(updStageLabel)
+                : upd?.update_available
+                  ? `Update available: v${esc(upd.latest_version)}${upd.can_auto_install ? " (signed)" : ""}`
+                  : upd?.note ?? (upd?.latest_version ? `Up to date (v${esc(upd.latest_version)})` : "Not checked yet")
             }</span></div>
+            ${
+              store.updateInstalling
+                ? `<div class="settings-bar"><div class="settings-bar-fill" style="width:${updPct ?? 100}%"></div></div>`
+                : ""
+            }
+            ${
+              upd?.update_available && upd.release_notes
+                ? `<div class="settings-hint" style="margin-top:6px;white-space:pre-line">${esc(upd.release_notes.slice(0, 280))}</div>`
+                : ""
+            }
             <div class="settings-row-inline" style="margin-top:8px">
-              <button type="button" id="set-check-updates" class="settings-btn">Check for Updates</button>
+              ${
+                upd?.update_available && upd.can_auto_install
+                  ? `<button type="button" id="set-install-update" class="settings-btn settings-btn-primary"${store.updateInstalling ? " disabled" : ""}>${
+                      store.updateInstalling ? esc(updStageLabel ?? "Updating…") : `Update &amp; Relaunch (v${esc(upd.latest_version)})`
+                    }</button>`
+                  : upd?.update_available && upd.release_url
+                    ? `<button type="button" id="set-open-release" class="settings-btn">Open Release Page</button>`
+                    : ""
+              }
+              <button type="button" id="set-check-updates" class="settings-btn"${store.updateInstalling ? " disabled" : ""}>Check for Updates</button>
               <label style="display:flex;align-items:center;gap:6px;font-size:12px">
                 <input type="checkbox" id="set-auto-updates" ${cfg?.check_updates !== false ? "checked" : ""} />
                 <span>Check on startup</span>
@@ -1024,6 +1058,12 @@ export class SettingsController {
       </div>
     `;
 
+    body.querySelector("#set-install-update")?.addEventListener("click", () => {
+      void installAvailableUpdate();
+    });
+    body.querySelector("#set-open-release")?.addEventListener("click", () => {
+      if (upd?.release_url) void api.openExternalUrl(upd.release_url).catch(() => {});
+    });
     body.querySelector("#set-check-updates")?.addEventListener("click", async () => {
       try {
         const res = await api.checkForUpdates();

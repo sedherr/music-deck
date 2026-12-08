@@ -366,8 +366,16 @@ export interface UpdateInfo {
   current_version: string;
   latest_version: string | null;
   update_available: boolean;
+  can_auto_install: boolean;
   release_url: string | null;
+  release_notes: string | null;
   note: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: string;
+  downloaded: number;
+  total: number | null;
 }
 
 export interface TasteSeed {
@@ -519,6 +527,7 @@ export interface EventMap {
   "core://event": unknown;
   "core://sync": unknown;
   "core://status": CoreStatus;
+  "update-progress": UpdateProgressEvent;
   "core://error": string;
   "indexer://progress": ScanProgress;
   "library://updated": ScanProgress;
@@ -612,6 +621,7 @@ export const api = {
   detectTailscaleStatus: () => backend.call<TailscaleStatus>("detect_tailscale_status"),
   generateCoreToken: () => backend.call<string>("generate_core_token"),
   checkForUpdates: () => backend.call<UpdateInfo>("check_for_updates"),
+  installUpdate: () => backend.call<void>("install_update"),
   getTasteProfile: () => backend.call<TasteProfile>("get_taste_profile"),
   scoutSnapshot: () => backend.call<ScoutSnapshot>("scout_snapshot"),
   scoutRefresh: (chaos = 0.5, reroll = false) => backend.call<ScoutSnapshot>("scout_refresh", { chaos, reroll }),
@@ -1570,12 +1580,17 @@ function createPreviewBackend(): Backend {
     generate_core_token: (): string =>
       Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
-      current_version: "0.1.0",
+      current_version: "0.4.0",
       latest_version: null,
       update_available: false,
+      can_auto_install: false,
       release_url: null,
+      release_notes: null,
       note: "Browser preview",
     }),
+    install_update: (): void => {
+      throw new Error("In-app updates are only available in the desktop app");
+    },
     get_taste_profile: (): TasteProfile => ({
       top_artists: [],
       top_labels: [],

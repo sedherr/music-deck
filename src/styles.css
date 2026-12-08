@@ -4458,6 +4458,37 @@ input[type="range"].rd-slider:focus-visible {
   background: #9ca3af;
 }
 
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--gold) 20%, var(--control));
+  border: 1px solid color-mix(in srgb, var(--gold) 65%, var(--hairline));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.update-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gold) 32%, var(--control));
+}
+
+.update-pill:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.settings-btn-primary {
+  background: color-mix(in srgb, var(--gold) 24%, var(--control));
+  border-color: color-mix(in srgb, var(--gold) 65%, var(--border));
+  color: var(--text);
+  font-weight: 600;
+}
+
 .settings-input {
   flex: 1;
   min-width: 0;

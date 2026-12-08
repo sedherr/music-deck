@@ -10,6 +10,7 @@ import {
   type ScanProgress,
   type Track,
   type UpdateInfo,
+  type UpdateProgressEvent,
 } from "./api";
 import { createLatestRunner, uiPrefs, type RowDensity } from "./dom";
 
@@ -66,6 +67,8 @@ class Store extends EventTarget {
   appConfig: AppConfigPayload | null = null;
   scanProgress: ScanProgress | null = null;
   updateInfo: UpdateInfo | null = null;
+  updateProgress: UpdateProgressEvent | null = null;
+  updateInstalling = false;
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
   /** Human-readable description of the active Library filter (null when showing All Tracks). */
@@ -465,7 +468,26 @@ export async function startRadioWithCrate(crateType: "scene" | "label" | "cohort
     .catch((e) => toast(String(e), "error"));
 }
 
+export async function installAvailableUpdate(): Promise<void> {
+  if (store.updateInstalling) return;
+  store.updateInstalling = true;
+  store.updateProgress = { stage: "downloading", downloaded: 0, total: null };
+  store.emit("update");
+  try {
+    await api.installUpdate();
+  } catch (err) {
+    store.updateInstalling = false;
+    store.updateProgress = null;
+    store.emit("update");
+    toast(`Update install failed: ${err}`, "error");
+  }
+}
+
 export function initStoreEvents(): void {
+  on("update-progress", (p) => {
+    store.updateProgress = p;
+    store.emit("update");
+  });
   on("audio://status", (s) => {
     store.status = s;
     if (s.duration_ms != null) store.durationMs = s.duration_ms;

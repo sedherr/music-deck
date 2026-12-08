@@ -63,6 +63,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -139,6 +140,7 @@ fn main() {
             commands::detect_tailscale_status,
             commands::generate_core_token,
             commands::check_for_updates,
+            commands::install_update,
             commands::get_taste_profile,
             commands::scout_snapshot,
             commands::scout_refresh,

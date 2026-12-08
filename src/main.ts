@@ -12,6 +12,7 @@ import {
   fmtRate,
   fmtTime,
   initStoreEvents,
+  installAvailableUpdate,
   loadAppConfig,
   loadLibrary,
   next,
@@ -62,6 +63,7 @@ app.innerHTML = `
   </div>
   <div class="topbar-right">
     <span class="track-count" id="track-count">— tracks</span>
+    <button type="button" class="update-pill" id="update-pill" hidden title="Click to install update and relaunch"></button>
     <button type="button" class="daemon-pill" id="daemon-pill" data-state="connecting" title="music-core local engine status">
       <span class="daemon-dot" aria-hidden="true"></span><span id="daemon-label">Core…</span>
     </button>
@@ -145,6 +147,37 @@ app.innerHTML = `
 const drawerBtn = $<HTMLButtonElement>("#drawer-btn");
 const settingsBtn = $<HTMLButtonElement>("#settings-btn");
 const settingsDot = $("#settings-dot");
+const updatePill = $<HTMLButtonElement>("#update-pill");
+
+function syncUpdatePill() {
+  const u = store.updateInfo;
+  if (!u?.update_available || !u.latest_version) {
+    updatePill.hidden = true;
+    return;
+  }
+  updatePill.hidden = false;
+  updatePill.disabled = store.updateInstalling;
+  if (store.updateInstalling) {
+    const p = store.updateProgress;
+    const pct = p?.total && p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : null;
+    updatePill.textContent = p?.stage === "installing" ? "Installing…" : pct != null ? `Updating ${pct}%…` : "Updating…";
+  } else {
+    updatePill.textContent = u.can_auto_install ? `Update v${u.latest_version}` : `v${u.latest_version} available`;
+    updatePill.title = u.can_auto_install
+      ? `Click to download & relaunch music-deck v${u.latest_version}`
+      : `Open Settings → Diagnostics to view music-deck v${u.latest_version}`;
+  }
+}
+
+updatePill.addEventListener("click", () => {
+  const u = store.updateInfo;
+  if (u?.update_available && u.can_auto_install) {
+    void installAvailableUpdate();
+  } else {
+    void settings.open("diag", updatePill);
+  }
+});
+store.sub("update", syncUpdatePill);
 
 const syncDrawerBtn = (open: boolean) => {
   drawerBtn.setAttribute("aria-pressed", String(open));
