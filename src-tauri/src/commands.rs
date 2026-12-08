@@ -18,8 +18,10 @@ use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
+use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
 use crate::paths::{catalog_db, telemetry_db};
 use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
+use crate::shell_menu::{self, ShellMenuStatus, ShellOpenPayload};
 
 type R<T> = Result<T, String>;
 
@@ -31,6 +33,7 @@ pub struct AppState {
     pub log: Mutex<Vec<Value>>,
     pub scout_busy: AtomicBool,
     pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
+    pub pending_shell_open: Mutex<Option<ShellOpenPayload>>,
 }
 
 impl AppState {
@@ -43,6 +46,7 @@ impl AppState {
             log: Mutex::new(Vec::new()),
             scout_busy: AtomicBool::new(false),
             last_scout_seeds: Mutex::new(std::collections::HashSet::new()),
+            pending_shell_open: Mutex::new(None),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -86,6 +90,12 @@ impl AppState {
             l.push(json!({ "at": chrono::Utc::now().to_rfc3339(), "source": source, "message": message }));
             let excess = l.len().saturating_sub(200);
             l.drain(..excess);
+        }
+    }
+
+    pub fn set_pending_shell_open(&self, payload: ShellOpenPayload) {
+        if let Ok(mut g) = self.pending_shell_open.lock() {
+            *g = Some(payload);
         }
     }
 }
@@ -1939,4 +1949,172 @@ pub fn open_external_url(url: String) -> R<()> {
             .map_err(|e| format!("open url: {e}"))?;
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ move files to library
+
+#[tauri::command]
+pub async fn pick_move_sources(app: AppHandle, pick_files: Option<bool>) -> R<Vec<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let files_mode = pick_files.unwrap_or(false);
+    let picked = tokio::task::spawn_blocking(move || {
+        if files_mode {
+            app.dialog()
+                .file()
+                .add_filter(
+                    "Audio files",
+                    &["flac", "fla", "mp3", "m4a", "aac", "ogg", "opus", "wav", "aiff", "wv", "ape"],
+                )
+                .blocking_pick_files()
+                .unwrap_or_default()
+        } else {
+            app.dialog()
+                .file()
+                .blocking_pick_folders()
+                .unwrap_or_default()
+        }
+    })
+    .await
+    .map_err(|e| format!("source dialog failed: {e}"))?;
+    Ok(picked
+        .into_iter()
+        .filter_map(|fp| fp.into_path().ok())
+        .map(|p| crate::paths::display_path(&p.to_string_lossy()))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn preview_move_to_library(
+    sources: Vec<String>,
+    destination_root: String,
+    template: String,
+) -> R<MovePreviewResult> {
+    tokio::task::spawn_blocking(move || file_ops::preview_move(&sources, &destination_root, &template))
+        .await
+        .map_err(|e| format!("preview join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn execute_move_to_library(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sources: Vec<String>,
+    destination_root: String,
+    template: String,
+) -> R<MoveExecuteResult> {
+    let tpl_save = template.clone();
+    let res = tokio::task::spawn_blocking(move || file_ops::execute_move(&sources, &destination_root, &template))
+        .await
+        .map_err(|e| format!("move join failed: {e}"))??;
+
+    // Persist the user's preferred move template.
+    let mut cfg = crate::config::get();
+    if !tpl_save.trim().is_empty() && cfg.move_template != tpl_save.trim() {
+        cfg.move_template = tpl_save.trim().to_string();
+        let _ = crate::config::save(cfg.clone());
+    }
+
+    // Automatically trigger incremental sync / library rescan so moved files appear immediately.
+    if res.moved > 0 {
+        if cfg.mode == crate::config::CatalogMode::ExternalCore {
+            let core = state.core.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = core.sync_incremental().await;
+            });
+        } else {
+            let app_clone = app.clone();
+            std::thread::spawn(move || {
+                let _ = crate::db::indexer::run_standalone_scan(|prog| {
+                    let _ = app_clone.emit("library://scan-progress", prog);
+                });
+            });
+        }
+    }
+    Ok(res)
+}
+
+// ------------------------------------------------------------------ cross-OS shell context menu
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedShellOpen {
+    pub action: String,
+    pub track_ids: Vec<String>,
+    pub unmatched_paths: Vec<String>,
+}
+
+pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) -> ResolvedShellOpen {
+    use std::collections::HashMap;
+    use walkdir::WalkDir;
+
+    let mut raw_audio_paths: Vec<String> = Vec::new();
+    for raw in &payload.paths {
+        let unc = crate::paths::to_unc_path(raw);
+        if unc.is_file() {
+            raw_audio_paths.push(crate::paths::display_path(&unc.to_string_lossy()));
+        } else if unc.is_dir() {
+            for entry in WalkDir::new(&unc).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let is_audio = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        let low = e.to_ascii_lowercase();
+                        shell_menu::CONTEXT_AUDIO_EXTS.iter().any(|x| *x == low)
+                    })
+                    .unwrap_or(false);
+                if is_audio {
+                    raw_audio_paths.push(crate::paths::display_path(&p.to_string_lossy()));
+                }
+            }
+        }
+    }
+    raw_audio_paths.sort();
+
+    let mut path_to_id: HashMap<String, String> = HashMap::new();
+    if let Ok(tracks) = state.with_catalog(|c| c.tracks()) {
+        for t in tracks {
+            let norm = crate::paths::display_path(&t.path).to_lowercase();
+            path_to_id.entry(norm).or_insert(t.id);
+        }
+    }
+
+    let mut track_ids = Vec::new();
+    let mut unmatched_paths = Vec::new();
+    for p in raw_audio_paths {
+        if let Some(id) = path_to_id.get(&p.to_lowercase()) {
+            track_ids.push(id.clone());
+        } else {
+            unmatched_paths.push(p);
+        }
+    }
+
+    ResolvedShellOpen {
+        action: payload.action.clone(),
+        track_ids,
+        unmatched_paths,
+    }
+}
+
+#[tauri::command]
+pub fn get_shell_menu_status() -> ShellMenuStatus {
+    let cfg = crate::config::get();
+    shell_menu::get_status(cfg.context_menu_enabled)
+}
+
+#[tauri::command]
+pub fn set_shell_menu_enabled(enabled: bool) -> R<ShellMenuStatus> {
+    let st = shell_menu::set_enabled(enabled)?;
+    let mut cfg = crate::config::get();
+    cfg.context_menu_enabled = st.enabled;
+    let _ = crate::config::save(cfg);
+    Ok(st)
+}
+
+#[tauri::command]
+pub fn take_pending_shell_open(state: State<'_, AppState>) -> Option<ResolvedShellOpen> {
+    let pending = state.pending_shell_open.lock().ok()?.take()?;
+    Some(resolve_shell_open_inner(&state, &pending))
 }

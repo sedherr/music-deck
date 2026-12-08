@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub global_hotkeys: HashMap<String, String>,
     pub check_updates: bool,
     pub onboarding_completed: bool,
+    pub move_template: String,
+    pub context_menu_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -79,6 +81,8 @@ impl Default for AppConfig {
             global_hotkeys: default_global_hotkeys(),
             check_updates: true,
             onboarding_completed: false,
+            move_template: crate::file_ops::DEFAULT_MOVE_TEMPLATE.to_string(),
+            context_menu_enabled: false,
         }
     }
 }

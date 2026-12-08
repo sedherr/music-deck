@@ -393,8 +393,8 @@ export class ScoutView {
             </div>
             ${
               this.rabbitHole
-                ? `<button type="button" class="scout-taste-pill scout-rabbit-pill" id="scout-exit-rabbit" title="Exit rabbit hole and return to Behavioral Taste">
-                     <span>Rabbit hole: ${esc(this.rabbitHole.trail.join(" → "))}</span>
+                ? `<button type="button" class="scout-taste-pill scout-rabbit-pill" id="scout-exit-rabbit" title="Exit similar trail and return to Behavioral Taste">
+                     <span>Similar to: ${esc(this.rabbitHole.trail.join(" → "))}</span>
                      <span class="scout-pill-x" aria-hidden="true">×</span>
                    </button>`
                 : `<button type="button" class="scout-taste-pill scout-taste-btn" id="scout-reroll-taste" ${this.snapshot.refreshing ? "disabled" : ""} title="${esc(tasteTitle)}&#10;&#10;Click to reroll a fresh slice of your library's taste seeds">
@@ -506,7 +506,10 @@ export class ScoutView {
     const playing = this.isItemPlaying(it.item_id);
     const loading = this.loadingPreviewId === it.item_id;
     const extUrl = safeHttps(it.external_url);
-    const year = it.release_date ? it.release_date.slice(0, 10) : "";
+    const reason = it.seed_reason
+      .replace(/^(?:Rabbit hole|Deep cut|Deep tail)\s*[·:]\s*/i, "")
+      .replace(/^(?:Deep cut|Deep tail)$/i, "")
+      .trim();
 
     return `
       <article class="scout-card${playing ? " is-playing" : ""}" data-item-id="${esc(it.item_id)}">
@@ -525,10 +528,13 @@ export class ScoutView {
         <div class="scout-card-body">
           <div class="scout-title" title="${esc(it.title)}">${esc(it.title)}</div>
           <div class="scout-artist" title="${esc(it.artist)}">${esc(it.artist)}${it.label ? ` <span class="muted">· ${esc(it.label)}</span>` : ""}</div>
-          <div class="scout-meta-row">
-            <span class="scout-reason" title="${esc(it.seed_reason.replace(/^Rabbit hole\s*[·:]\s*/i, ""))}">${esc(it.seed_reason.replace(/^Rabbit hole\s*[·:]\s*/i, ""))}</span>
-            ${year ? `<span class="scout-date muted">${esc(year)}</span>` : ""}
-          </div>
+          ${
+            reason
+              ? `<div class="scout-meta-row">
+                   <span class="scout-reason" title="${esc(reason)}">${esc(reason)}</span>
+                 </div>`
+              : ""
+          }
           <div class="scout-actions">
             <button type="button" class="scout-btn-sm${want ? " is-wanted" : ""}" data-want="${esc(it.item_id)}" title="${want ? "Remove from Wantlist" : "Save to Wantlist"}">
               ${want ? (want.status === "acquired" ? "✓ Acquired" : "★ Wanted") : "☆ Want"}

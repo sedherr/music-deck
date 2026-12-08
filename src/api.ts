@@ -323,6 +323,48 @@ export interface AppConfig {
   global_hotkeys: Record<string, string>;
   check_updates: boolean;
   onboarding_completed: boolean;
+  move_template?: string;
+  context_menu_enabled?: boolean;
+}
+
+export interface MovePreviewItem {
+  source: string;
+  destination: string;
+  is_companion: boolean;
+  size_bytes: number;
+  status: "ready" | "conflict" | "blocked" | "error";
+  reason: string | null;
+}
+
+export interface MovePreviewResult {
+  destination_root: string;
+  template: string;
+  items: MovePreviewItem[];
+  ready_count: number;
+  conflict_count: number;
+  blocked_count: number;
+  total_bytes: number;
+}
+
+export interface MoveExecuteResult {
+  moved: number;
+  skipped: number;
+  failed: number;
+  pruned_dirs: number;
+  errors: string[];
+}
+
+export interface ShellMenuStatus {
+  enabled: boolean;
+  supported: boolean;
+  platform: string;
+  detail: string;
+}
+
+export interface ResolvedShellOpen {
+  action: "play" | "enqueue" | string;
+  track_ids: string[];
+  unmatched_paths: string[];
 }
 
 export interface AppConfigPayload {
@@ -524,6 +566,7 @@ export interface EventMap {
   "audio://media-key": "next" | "previous" | "toggle";
   "audio://error": string;
   "radio://state": RadioStatePayload;
+  "shell://open-paths": ResolvedShellOpen;
   "core://event": unknown;
   "core://sync": unknown;
   "core://status": CoreStatus;
@@ -676,6 +719,14 @@ export const api = {
     }),
   scoutWantlistRemove: (wantId: string) => backend.call<WantlistItem[]>("scout_wantlist_remove", { wantId }),
   openExternalUrl: (url: string) => backend.call<void>("open_external_url", { url }),
+  pickMoveSources: (pickFiles = false) => backend.call<string[]>("pick_move_sources", { pickFiles }),
+  previewMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
+    backend.call<MovePreviewResult>("preview_move_to_library", { sources, destinationRoot, template }),
+  executeMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
+    backend.call<MoveExecuteResult>("execute_move_to_library", { sources, destinationRoot, template }),
+  getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
+  setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
+  takePendingShellOpen: () => backend.call<ResolvedShellOpen | null>("take_pending_shell_open"),
 };
 
 // ---------------------------------------------------------------------------- preview
@@ -1580,7 +1631,7 @@ function createPreviewBackend(): Backend {
     generate_core_token: (): string =>
       Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
-      current_version: "0.4.1",
+      current_version: "0.5.0",
       latest_version: null,
       update_available: false,
       can_auto_install: false,
@@ -1635,6 +1686,36 @@ function createPreviewBackend(): Backend {
     scout_wantlist_add: () => [],
     scout_wantlist_remove: () => [],
     open_external_url: () => undefined,
+    pick_move_sources: () => [],
+    preview_move_to_library: ({ destinationRoot, template }): MovePreviewResult => ({
+      destination_root: destinationRoot,
+      template,
+      items: [],
+      ready_count: 0,
+      conflict_count: 0,
+      blocked_count: 0,
+      total_bytes: 0,
+    }),
+    execute_move_to_library: (): MoveExecuteResult => ({
+      moved: 0,
+      skipped: 0,
+      failed: 0,
+      pruned_dirs: 0,
+      errors: [],
+    }),
+    get_shell_menu_status: (): ShellMenuStatus => ({
+      enabled: false,
+      supported: false,
+      platform: "browser",
+      detail: "Browser preview — context menu requires the desktop app",
+    }),
+    set_shell_menu_enabled: (): ShellMenuStatus => ({
+      enabled: false,
+      supported: false,
+      platform: "browser",
+      detail: "Browser preview — context menu requires the desktop app",
+    }),
+    take_pending_shell_open: () => null,
   };
 
   return {

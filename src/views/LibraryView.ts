@@ -1266,7 +1266,7 @@ export class LibraryView {
       return;
     }
     if (hidden) {
-      this.coverMeta.innerHTML = `<div class="rail-cover-title">Blind Omakase</div><div class="rail-cover-sub">Hidden until reveal</div>`;
+      this.coverMeta.innerHTML = `<div class="rail-cover-title">Surprise Me</div><div class="rail-cover-sub">Hidden until reveal</div>`;
       return;
     }
     this.coverMeta.innerHTML = `<div class="rail-cover-title"></div><div class="rail-cover-sub"></div><div class="rail-cover-sub"></div>`;
@@ -1405,7 +1405,7 @@ export class LibraryView {
       hint: canBridge ? "geodesic" : cur ? "current track" : "nothing playing",
     });
     item("Save to Sample Jar (Ableton)", () => void this.stageToJar(t), { hint: "roulette" });
-    item("Start DJ set from track", () => void startRadioFromTrack(t.id), { hint: "dj" });
+    item("Start Auto DJ from track", () => void startRadioFromTrack(t.id), { hint: "dj" });
     sep();
     item(
       "Toggle optional columns: BPM · Key · DR",

@@ -1,7 +1,7 @@
 // App shell: header (tabs · Ctrl+K unified search · diagnostics · mini spectrum),
 // view host, and the bottom player bar. All audio is owned by the Rust engine.
 
-import { api, on, type SearchHit, type Track } from "./api";
+import { api, on, type ResolvedShellOpen, type SearchHit, type Track } from "./api";
 import { drawCover } from "./covers";
 import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
 import { icons } from "./icons";
@@ -49,7 +49,7 @@ app.innerHTML = `
   <nav class="tabs" role="tablist" aria-label="Views">
     <button type="button" role="tab" class="tab" id="tab-library" aria-selected="true" aria-controls="view-library">Library</button>
     <button type="button" role="tab" class="tab" id="tab-galaxy" aria-selected="false" aria-controls="view-galaxy" tabindex="-1">3D Galaxy</button>
-    <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">DJ Mode</button>
+    <button type="button" role="tab" class="tab" id="tab-radio" aria-selected="false" aria-controls="view-radio" tabindex="-1">Auto DJ</button>
     <button type="button" role="tab" class="tab" id="tab-jar" aria-selected="false" aria-controls="view-jar" tabindex="-1">Sample Jar</button>
     <button type="button" role="tab" class="tab" id="tab-scout" aria-selected="false" aria-controls="view-scout" tabindex="-1">Scout</button>
   </nav>
@@ -368,7 +368,7 @@ function renderResults() {
     const id = `sr-${i}`;
     const html = `<div class="sr-item${i === activeIdx ? " active" : ""}" role="option" id="${id}" data-i="${i}" aria-selected="${i === activeIdx}">
       <span class="sr-title">${blind ? "▒▒▒▒▒▒" : esc(t.title)}</span>
-      <span class="sr-sub">${blind ? "Blind Omakase" : esc([t.artist, t.album, t.year].filter(Boolean).join(" · "))}</span>
+      <span class="sr-sub">${blind ? "Surprise Me" : esc([t.artist, t.album, t.year].filter(Boolean).join(" · "))}</span>
       <span class="sr-extra">${extra}</span></div>`;
     i++;
     return html;
@@ -786,7 +786,7 @@ function renderNowPlaying() {
     title.textContent = eph.title;
     sub.textContent = [eph.artist, eph.album].filter(Boolean).join(" · ");
   } else if (blind) {
-    title.textContent = "Blind Omakase";
+    title.textContent = "Surprise Me";
     sub.textContent = "Listen first — click to reveal, then rate";
   } else if (t) {
     title.textContent = t.title;
@@ -797,10 +797,10 @@ function renderNowPlaying() {
     if (rs.crossfader > 0.15 && rs.crossfader < 0.85 && rs.deck_a.track_id && rs.deck_b.track_id) {
       title.textContent = `${rs.deck_a.title} → ${rs.deck_b.title}`;
       const pctB = Math.round(rs.crossfader * 100);
-      sub.textContent = `Blending ${100 - pctB}% A / ${pctB}% B · ${rs.deck_b.effective_bpm.toFixed(1)} BPM · DJ Mode`;
+      sub.textContent = `Blending ${100 - pctB}% A / ${pctB}% B · ${rs.deck_b.effective_bpm.toFixed(1)} BPM · Auto DJ`;
     }
   }
-  $("#pb-np").setAttribute("aria-label", blind ? "Reveal Omakase track" : t ? `Now playing: ${t.title} by ${t.artist}` : "Nothing playing");
+  $("#pb-np").setAttribute("aria-label", blind ? "Reveal Surprise Me track" : t ? `Now playing: ${t.title} by ${t.artist}` : "Nothing playing");
   const isUp = t?.rating === 5;
   const isDown = t?.rating === 0.5;
   up.setAttribute("aria-pressed", String(isUp));
@@ -1401,6 +1401,32 @@ async function boot() {
       }
     }
   }
+  const handleShellOpen = (ev: ResolvedShellOpen) => {
+    if (!ev) return;
+    if (ev.action === "play") {
+      if (ev.track_ids.length) {
+        void playFrom(ev.track_ids, 0);
+        toast(`Playing ${ev.track_ids.length} track${ev.track_ids.length === 1 ? "" : "s"}`);
+      } else if (ev.unmatched_paths.length) {
+        const first = ev.unmatched_paths[0];
+        const name = first.split(/[\\/]/).pop() ?? first;
+        store.ephemeralTrack = { id: `pack:${first}`, title: name, artist: "External file", album: "" };
+        void api.playLocalPackAudio(first).catch((err) => toast(`Could not play file: ${err}`, "error"));
+      }
+    } else if (ev.action === "enqueue") {
+      if (ev.track_ids.length) {
+        store.queue = [...store.queue, ...ev.track_ids];
+        store.emit("queue");
+        toast(`Added ${ev.track_ids.length} track${ev.track_ids.length === 1 ? "" : "s"} to current playlist`);
+      } else if (ev.unmatched_paths.length) {
+        toast(`${ev.unmatched_paths.length} file(s) not in library yet — use Settings → Library → Move Files to Library`);
+      }
+    }
+  };
+  void on("shell://open-paths", handleShellOpen);
+  void api.takePendingShellOpen().then((pending) => {
+    if (pending) handleShellOpen(pending);
+  }).catch(() => {});
   try {
     store.status = await api.engineStatus();
     store.emit("status");

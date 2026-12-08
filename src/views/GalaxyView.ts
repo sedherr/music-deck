@@ -32,6 +32,7 @@ export class GalaxyView {
   private active = false;
   private viewMode: "tracks" | "albums" = "tracks";
   private labelMode: LandmarkMode = "auto";
+  private lens: "all" | "queue" | "filter" | "gems" = "all";
   private palette: GalaxyPalette = uiPrefs.load().galaxyPalette;
   private followPlaying = true;
   private auditionLatched = uiPrefs.load().galaxyAudition;
@@ -79,6 +80,15 @@ export class GalaxyView {
               <option value="imprints">Imprints</option>
               <option value="artists">Artists</option>
               <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="gx-select-wrap">
+            <span class="gx-lbl">Lens</span>
+            <select id="gx-lens" class="gx-select" title="Highlight a session slice in 3D">
+              <option value="all" selected>All</option>
+              <option value="queue">Current Queue</option>
+              <option value="filter">Library Filter</option>
+              <option value="gems">Unheard Gems</option>
             </select>
           </label>
           <label class="gx-select-wrap">
@@ -143,6 +153,9 @@ export class GalaxyView {
     this.bindControls();
     store.sub("tracks", () => void this.rebuildDataset());
     store.sub("tracks-meta", () => this.refreshVisibility());
+    store.sub("queue", () => {
+      if (this.lens === "queue") this.refreshVisibility();
+    });
     store.sub("radio", () => this.syncRadioTrail());
     store.sub("nowplaying", () => {
       const pid = store.nowPlayingId;
@@ -285,10 +298,40 @@ export class GalaxyView {
     this.panToPlayingIfNeeded(false);
   }
 
+  private computeLensSet(): Set<string> | null {
+    if (this.lens === "all") return null;
+    if (this.lens === "queue") {
+      return store.queue.length ? new Set(store.queue) : new Set();
+    }
+    if (this.lens === "filter") {
+      if (store.filterLabel && store.visibleIds.length) {
+        return new Set(store.visibleIds);
+      }
+      return null;
+    }
+    // "gems": unheard high-taste tracks (excluding 0.5★ cuts)
+    const unheard = store.tracks.filter((t) => t.play_count === 0 && t.rating !== 0.5);
+    const highPrior = unheard.filter((t) => (t.taste_prior ?? -1) >= 0.35);
+    if (highPrior.length >= 10) return new Set(highPrior.map((t) => t.id));
+    const withPrior = unheard.filter((t) => t.taste_prior != null).sort((a, b) => (b.taste_prior ?? 0) - (a.taste_prior ?? 0));
+    if (withPrior.length) {
+      const topN = Math.max(10, Math.ceil(withPrior.length * 0.15));
+      return new Set(withPrior.slice(0, topN).map((t) => t.id));
+    }
+    return new Set(unheard.map((t) => t.id));
+  }
+
   private refreshVisibility() {
     if (!this.renderer) return;
     const pathIds = this.pathTracks.length ? new Set(this.pathTracks.map((t) => t.id)) : null;
-    this.renderer.updateVisibility(this.spotlightSet, this.searchSet, store.nowPlayingId, pathIds);
+    const lensSet = this.computeLensSet();
+    let filterSet = this.searchSet;
+    if (lensSet && this.searchSet) {
+      filterSet = new Set([...this.searchSet].filter((id) => lensSet.has(id)));
+    } else if (lensSet) {
+      filterSet = lensSet;
+    }
+    this.renderer.updateVisibility(this.spotlightSet, filterSet, store.nowPlayingId, pathIds);
   }
 
   private onFrame(cam: any, dist: number) {
@@ -339,7 +382,7 @@ export class GalaxyView {
       <span class="gx-sp-title">${esc(lm.label)}</span>
       <span class="gx-sp-meta">${lm.albumCount} albums · ${lm.count} ${this.viewMode}</span>
       <button type="button" class="gx-sp-btn" id="gx-sp-play">Play</button>
-      <button type="button" class="gx-sp-btn" id="gx-sp-radio">Start DJ set</button>
+      <button type="button" class="gx-sp-btn" id="gx-sp-radio">Start Auto DJ</button>
       <button type="button" class="gx-sp-btn" id="gx-sp-clear" aria-label="Clear spotlight">Clear</button>
     `;
     this.spotlightPill.querySelector("#gx-sp-play")?.addEventListener("click", () => {
@@ -382,6 +425,23 @@ export class GalaxyView {
     const labelSel = this.el.querySelector<HTMLSelectElement>("#gx-label-mode")!;
     labelSel.addEventListener("change", () => {
       this.labelMode = labelSel.value as LandmarkMode;
+    });
+
+    const lensSel = this.el.querySelector<HTMLSelectElement>("#gx-lens")!;
+    lensSel.addEventListener("change", () => {
+      const next = lensSel.value as "all" | "queue" | "filter" | "gems";
+      if (next === "filter" && !store.filterLabel) {
+        toast("Pick a playlist, genre, artist, or album in Library first");
+        lensSel.value = this.lens;
+        return;
+      }
+      if (next === "queue" && !store.queue.length) {
+        toast("Queue is empty — play or enqueue tracks first");
+        lensSel.value = this.lens;
+        return;
+      }
+      this.lens = next;
+      this.refreshVisibility();
     });
 
     const palSel = this.el.querySelector<HTMLSelectElement>("#gx-palette")!;

@@ -558,7 +558,7 @@ pub fn parse_bandcamp_discover_web(
             cover_url,
             external_url,
             preview_url,
-            seed_reason: format!("Deep cut · #{tag_label}"),
+            seed_reason: format!("#{tag_label}"),
             score: (base_score * 100.0).round() / 100.0,
             fetched_at: fetched_at.to_string(),
             dismissed_at: None,

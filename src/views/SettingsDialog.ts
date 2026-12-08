@@ -8,6 +8,8 @@ import {
   type AppConfig,
   type AudioDeviceInfo,
   type Diagnostics,
+  type MovePreviewResult,
+  type ShellMenuStatus,
   type StemCacheStats,
   type TailscaleStatus,
 } from "../api";
@@ -58,6 +60,12 @@ export class SettingsController {
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
   private aiReadiness: AiReadiness | null = null;
+  private shellMenuStatus: ShellMenuStatus | null = null;
+  private moveSources: string[] = [];
+  private moveDestRoot = "";
+  private moveTemplate = "";
+  private movePreview: MovePreviewResult | null = null;
+  private moveBusy = false;
   private tailscaleStatus: TailscaleStatus | null = null;
   private showCoreToken = false;
   private recordingTarget: { kind: "window"; id: ActionId } | { kind: "global"; id: "previous" | "toggle" | "next" } | null =
@@ -325,6 +333,13 @@ export class SettingsController {
       } catch (e) {
         toast(`Could not list audio devices: ${e}`, "error");
       }
+    } else if (tab === "library") {
+      try {
+        this.shellMenuStatus = await api.getShellMenuStatus();
+        if (this.dialog.open && this.activeTab === "library") this.renderBody();
+      } catch {
+        /* ignore */
+      }
     } else if (tab === "core") {
       try {
         const [st, hw, ts] = await Promise.all([
@@ -494,6 +509,23 @@ export class SettingsController {
           .join("")
       : `<div class="muted" style="font-size:12px">No standalone folders configured yet.</div>`;
 
+    const defaultDest =
+      this.moveDestRoot ||
+      folders[0] ||
+      (store.appConfig?.platform === "windows" ? "D:\\Music" : "");
+    const activeTemplate =
+      this.moveTemplate ||
+      cfg?.move_template ||
+      "{artist}/{album}/{track_num} - {title}";
+    const movePresets: { label: string; tpl: string }[] = [
+      { label: "Artist / Album", tpl: "{artist}/{album}/{track_num} - {title}" },
+      { label: "Artist / [Year] Album", tpl: "{artist}/[{year}] {album}/{track_num} - {title}" },
+      { label: "Genre / Artist / Album", tpl: "{genre}/{artist}/{album}/{track_num} - {title}" },
+      { label: "Keep Folder", tpl: "{album}/{filename}" },
+    ];
+    const sm = this.shellMenuStatus;
+    const mp = this.movePreview;
+
     body.innerHTML = `
       <div class="settings-section">
         <h3>Music Folders (Strictly Read-Only)</h3>
@@ -516,6 +548,77 @@ export class SettingsController {
                  }`
           }
         </div>
+
+        <h3>Move Files to Library</h3>
+        <div class="settings-info-card">
+          <div class="settings-hint" style="margin-bottom:8px">Cleanly move new downloads (e.g. Soulseek or Bandcamp) into your library without Explorer. Copies, verifies byte size, removes source &amp; empty folders, never overwrites existing files, and auto-syncs your catalog.</div>
+          <div class="settings-field">
+            <span class="settings-label">Destination Library Folder</span>
+            <div class="settings-row-inline">
+              <input type="text" id="set-move-dest" class="settings-input" value="${esc(defaultDest)}" placeholder="e.g. D:\\Music" />
+              <button type="button" id="set-move-dest-pick" class="settings-btn">Browse…</button>
+            </div>
+          </div>
+          <div class="settings-field">
+            <span class="settings-label">Folder &amp; Filename Template</span>
+            <div class="move-preset-row">
+              ${movePresets
+                .map(
+                  (p) =>
+                    `<button type="button" class="settings-seg-btn move-preset-btn${activeTemplate === p.tpl ? " is-active" : ""}" data-move-tpl="${esc(p.tpl)}">${esc(p.label)}</button>`,
+                )
+                .join("")}
+            </div>
+            <input type="text" id="set-move-tpl" class="settings-input" value="${esc(activeTemplate)}" spellcheck="false" />
+            <div class="settings-hint">Tokens: <code>{artist}</code> <code>{album}</code> <code>{year}</code> <code>{genre}</code> <code>{track_num}</code> <code>{title}</code> <code>{filename}</code></div>
+          </div>
+          <div class="settings-row-inline" style="margin-top:8px">
+            <button type="button" id="set-move-pick-folders" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Pick Source Folders…</button>
+            <button type="button" id="set-move-pick-files" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Pick Audio Files…</button>
+            ${
+              this.moveSources.length
+                ? `<button type="button" id="set-move-clear" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Clear</button>`
+                : ""
+            }
+          </div>
+          ${
+            mp
+              ? `<div class="move-preview-box">
+                   <div class="move-preview-summary">
+                     <span><strong>${mp.ready_count}</strong> ready (${fmtBytes(mp.total_bytes)})</span>
+                     ${mp.conflict_count ? `<span class="move-badge-warn">${mp.conflict_count} conflict (skipped)</span>` : ""}
+                     ${mp.blocked_count ? `<span class="move-badge-err">${mp.blocked_count} protected (blocked)</span>` : ""}
+                   </div>
+                   <div class="move-preview-list">
+                     ${mp.items
+                       .slice(0, 60)
+                       .map(
+                         (it) => `<div class="move-preview-row move-st-${esc(it.status)}">
+                           <span class="move-st-dot" title="${esc(it.reason ?? it.status)}"></span>
+                           <span class="move-path" title="${esc(it.source)} → ${esc(it.destination)}">${esc(it.destination)}</span>
+                         </div>`,
+                       )
+                       .join("")}
+                     ${mp.items.length > 60 ? `<div class="muted" style="font-size:11px;padding:4px">…and ${mp.items.length - 60} more files</div>` : ""}
+                   </div>
+                   <div class="settings-row-inline" style="margin-top:8px">
+                     <button type="button" id="set-move-exec" class="settings-btn settings-btn-primary" ${this.moveBusy || mp.ready_count === 0 ? "disabled" : ""}>
+                       ${this.moveBusy ? "Moving files…" : `Move ${mp.ready_count} File${mp.ready_count === 1 ? "" : "s"} to Library`}
+                     </button>
+                   </div>
+                 </div>`
+              : ""
+          }
+        </div>
+
+        <h3>OS File Manager Context Menu</h3>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Right-click "Play in music-deck" &amp; "Add to current playlist"</div>
+            <div class="settings-hint">${esc(sm?.detail ?? "Registers on audio files and folders without admin privileges.")}</div>
+          </div>
+          <input type="checkbox" id="set-shell-menu" ${sm?.enabled ? "checked" : ""} ${sm && !sm.supported ? "disabled" : ""} />
+        </label>
 
         <h3>Library Table &amp; Row Density</h3>
         <div class="settings-field">
@@ -588,6 +691,109 @@ export class SettingsController {
       store.optionalCols = (e.target as HTMLInputElement).checked;
       uiPrefs.save({ optionalCols: store.optionalCols });
       store.emit("optional-cols");
+    });
+
+    const refreshMovePreview = async () => {
+      const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
+      const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
+      this.moveDestRoot = dest;
+      this.moveTemplate = tpl;
+      if (!this.moveSources.length || !dest) {
+        this.movePreview = null;
+        this.renderBody();
+        return;
+      }
+      try {
+        this.movePreview = await api.previewMoveToLibrary(this.moveSources, dest, tpl);
+        this.renderBody();
+      } catch (e) {
+        toast(`Preview failed: ${e}`, "error");
+      }
+    };
+
+    body.querySelector("#set-move-dest-pick")?.addEventListener("click", async () => {
+      try {
+        const picked = await api.pickMusicFolder();
+        if (!picked) return;
+        this.moveDestRoot = picked;
+        await refreshMovePreview();
+      } catch (e) {
+        toast(`Folder picker failed: ${e}`, "error");
+      }
+    });
+
+    body.querySelector<HTMLInputElement>("#set-move-dest")?.addEventListener("change", () => {
+      void refreshMovePreview();
+    });
+
+    body.querySelector<HTMLInputElement>("#set-move-tpl")?.addEventListener("change", () => {
+      void refreshMovePreview();
+    });
+
+    body.querySelectorAll<HTMLButtonElement>(".move-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tpl = btn.dataset.moveTpl;
+        if (!tpl) return;
+        this.moveTemplate = tpl;
+        const inp = body.querySelector<HTMLInputElement>("#set-move-tpl");
+        if (inp) inp.value = tpl;
+        if (this.moveSources.length) void refreshMovePreview();
+        else this.renderBody();
+      });
+    });
+
+    const pickSources = async (filesMode: boolean) => {
+      try {
+        const picked = await api.pickMoveSources(filesMode);
+        if (!picked.length) return;
+        this.moveSources = picked;
+        await refreshMovePreview();
+      } catch (e) {
+        toast(`Could not pick sources: ${e}`, "error");
+      }
+    };
+    body.querySelector("#set-move-pick-folders")?.addEventListener("click", () => void pickSources(false));
+    body.querySelector("#set-move-pick-files")?.addEventListener("click", () => void pickSources(true));
+    body.querySelector("#set-move-clear")?.addEventListener("click", () => {
+      this.moveSources = [];
+      this.movePreview = null;
+      this.renderBody();
+    });
+
+    body.querySelector("#set-move-exec")?.addEventListener("click", async () => {
+      if (this.moveBusy || !this.moveSources.length) return;
+      const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
+      const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
+      this.moveBusy = true;
+      this.renderBody();
+      try {
+        const res = await api.executeMoveToLibrary(this.moveSources, dest, tpl);
+        this.moveBusy = false;
+        this.moveSources = [];
+        this.movePreview = null;
+        if (res.failed > 0) {
+          toast(`Moved ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
+        } else {
+          toast(`Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${res.pruned_dirs ? ` & cleaned ${res.pruned_dirs} empty folder${res.pruned_dirs === 1 ? "" : "s"}` : ""} — syncing library…`);
+        }
+        this.renderBody();
+      } catch (e) {
+        this.moveBusy = false;
+        toast(`Move failed: ${e}`, "error");
+        this.renderBody();
+      }
+    });
+
+    body.querySelector<HTMLInputElement>("#set-shell-menu")?.addEventListener("change", async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      try {
+        this.shellMenuStatus = await api.setShellMenuEnabled(checked);
+        toast(this.shellMenuStatus.enabled ? "OS context menu registered" : "OS context menu removed");
+        this.renderBody();
+      } catch (err) {
+        toast(`Context menu update failed: ${err}`, "error");
+        (e.target as HTMLInputElement).checked = !checked;
+      }
     });
   }
 
@@ -999,7 +1205,7 @@ export class SettingsController {
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.4.1")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
               updStageLabel
                 ? esc(updStageLabel)

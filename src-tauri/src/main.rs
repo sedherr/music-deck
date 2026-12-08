@@ -6,9 +6,11 @@ mod commands;
 mod config;
 mod core_client;
 mod db;
+mod file_ops;
 mod hotkeys;
 mod paths;
 mod scout;
+mod shell_menu;
 mod verify;
 #[cfg(test)]
 mod invariants_test;
@@ -58,9 +60,26 @@ fn main() {
     let engine = audio::engine::spawn(evt_tx);
     let core = core_client::CoreClient::new();
     let state = AppState::new(engine.clone(), core.clone());
+    let cold_args: Vec<String> = std::env::args().collect();
+    if let Some(payload) = shell_menu::parse_cli_open_args(&cold_args) {
+        state.set_pending_shell_open(payload);
+    }
     let core_exit = core.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            use tauri::Emitter;
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            if let Some(payload) = shell_menu::parse_cli_open_args(&args) {
+                let st = app.state::<AppState>();
+                let resolved = commands::resolve_shell_open_inner(&st, &payload);
+                let _ = app.emit("shell://open-paths", resolved);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -152,6 +171,12 @@ fn main() {
             commands::scout_wantlist_add,
             commands::scout_wantlist_remove,
             commands::open_external_url,
+            commands::pick_move_sources,
+            commands::preview_move_to_library,
+            commands::execute_move_to_library,
+            commands::get_shell_menu_status,
+            commands::set_shell_menu_enabled,
+            commands::take_pending_shell_open,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")

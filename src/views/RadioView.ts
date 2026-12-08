@@ -88,6 +88,7 @@ export class RadioView {
   private lastStateAt = performance.now();
   private rafId = 0;
   private crates: RadioCrates | null = null;
+  private tuningOpen = false;
   private railTab: "upcoming" | "played" = "upcoming";
   private railSig = "";
   private deckActionSig: Record<DeckId, string> = { A: "", B: "" };
@@ -101,7 +102,7 @@ export class RadioView {
 
   constructor() {
     this.el.className = "radio-view";
-    this.el.setAttribute("aria-label", "DJ Mode");
+    this.el.setAttribute("aria-label", "Auto DJ");
     this.render();
     this.bindDelegated();
     store.sub("radio", () => this.syncFromStore());
@@ -274,8 +275,8 @@ export class RadioView {
     this.el.innerHTML = `
       <header class="radio-top">
         <div class="radio-top-row">
-          <button type="button" class="radio-power ${active ? "on" : ""}" id="rd-power">${active ? "Stop DJ set" : "Start DJ set"}</button>
-          <div class="pills" role="group" aria-label="Station presets">
+          <button type="button" class="radio-power ${active ? "on" : ""}" id="rd-power">${active ? "Stop Auto DJ" : "Start Auto DJ"}</button>
+          <div class="pills" role="group" aria-label="Mix presets">
             ${PRESETS.map((p) => `<button type="button" class="pill rd-preset" data-station="${p.id}" aria-checked="${this.params.station === p.id}">${esc(p.label)}</button>`).join("")}
           </div>
           ${this.params.station === "seed" ? `<input type="search" id="rd-seed-input" class="rd-seed" placeholder="Seed prompt or track…" value="${esc(this.params.seed_query ?? "")}" />` : ""}
@@ -283,15 +284,20 @@ export class RadioView {
             <span class="visually-hidden">Crate</span>
             <select id="rd-crate" class="rd-crate" aria-label="Crate">${this.crateOptionsHtml()}</select>
           </label>
-          <button type="button" class="pill rd-toggle" id="rd-autochop" role="switch" aria-checked="${this.params.auto_chop}" title="DJ Screw 1-beat twin-platter chops on the on-air deck">Auto-chop</button>
-          <button type="button" class="pill rd-bumper" id="rd-bumper" title="Cycle shortwave bumper mode">Bumpers: ${esc(this.params.bumper_mode)}</button>
+          <button type="button" class="pill rd-toggle" id="rd-tuning-toggle" aria-expanded="${this.tuningOpen}" aria-controls="rd-tuning-drawer" title="Show or hide Auto DJ tuning dials, auto-chop, and bumpers">Tuning ${this.tuningOpen ? "▴" : "▾"}</button>
           <div class="radio-bus-meta" id="rd-bus-meta">−14.0 LUFS · 0.0 dB GR · ${esc(rs?.planner ?? "clap_beam")}</div>
         </div>
-        <div class="radio-dials">
-          ${this.dialHtml("screw", "Screw bias", -33, 8, 1, this.params.screw_bias_pct, `${this.params.screw_bias_pct > 0 ? "+" : ""}${Math.round(this.params.screw_bias_pct)}%`)}
-          ${this.dialHtml("drift", "Arc drift", 0, 100, 5, Math.round(this.params.arc_drift * 100), `${Math.round(this.params.arc_drift * 100)}%`)}
-          ${this.dialHtml("gravity", "5.0★ gravity", 0, 100, 5, Math.round(this.params.anchor_gravity * 100), `${Math.round(this.params.anchor_gravity * 100)}%`)}
-          ${this.dialHtml("unheard", "Unheard %", 0, 100, 5, Math.round(this.params.unheard_ratio * 100), `${Math.round(this.params.unheard_ratio * 100)}%`)}
+        <div class="radio-tuning-drawer" id="rd-tuning-drawer" ${this.tuningOpen ? "" : "hidden"}>
+          <div class="radio-dials">
+            ${this.dialHtml("screw", "Screw bias", -33, 8, 1, this.params.screw_bias_pct, `${this.params.screw_bias_pct > 0 ? "+" : ""}${Math.round(this.params.screw_bias_pct)}%`)}
+            ${this.dialHtml("drift", "Arc drift", 0, 100, 5, Math.round(this.params.arc_drift * 100), `${Math.round(this.params.arc_drift * 100)}%`)}
+            ${this.dialHtml("gravity", "5.0★ gravity", 0, 100, 5, Math.round(this.params.anchor_gravity * 100), `${Math.round(this.params.anchor_gravity * 100)}%`)}
+            ${this.dialHtml("unheard", "Unheard %", 0, 100, 5, Math.round(this.params.unheard_ratio * 100), `${Math.round(this.params.unheard_ratio * 100)}%`)}
+          </div>
+          <div class="radio-tuning-switches">
+            <button type="button" class="pill rd-toggle" id="rd-autochop" role="switch" aria-checked="${this.params.auto_chop}" title="DJ Screw 1-beat twin-platter chops on the on-air deck">Auto-chop</button>
+            <button type="button" class="pill rd-bumper" id="rd-bumper" title="Cycle shortwave bumper mode">Bumpers: ${esc(this.params.bumper_mode)}</button>
+          </div>
         </div>
       </header>
 
@@ -327,9 +333,9 @@ export class RadioView {
           </div>
         </div>
 
-        <aside class="radio-arc" aria-label="Broadcast log">
+        <aside class="radio-arc" aria-label="Auto DJ queue">
           <div class="radio-arc-head">
-            <div class="rd-rail-tabs" role="tablist" aria-label="Broadcast log">
+            <div class="rd-rail-tabs" role="tablist" aria-label="Auto DJ queue">
               <button type="button" role="tab" class="rd-rail-tab" id="rd-tab-upcoming" data-rail="upcoming" aria-selected="${this.railTab === "upcoming"}" aria-controls="rd-arc-list">Upcoming</button>
               <button type="button" role="tab" class="rd-rail-tab" id="rd-tab-played" data-rail="played" aria-selected="${this.railTab === "played"}" aria-controls="rd-arc-list">Played</button>
             </div>
@@ -409,7 +415,7 @@ export class RadioView {
           <canvas class="rd-cover" id="rd-cover-${which}" width="44" height="44" aria-hidden="true"></canvas>
           <div class="rd-deck-meta">
             <div class="rd-deck-title"><span class="rd-onair" id="rd-onair-${which}" hidden>On air</span><span id="rd-title-${which}">${esc(d?.title || `Deck ${which} idle`)}</span></div>
-            <div class="rd-deck-sub" id="rd-sub-${which}">${esc(d?.artist ? `${d.artist} · ${d.album}` : "Press Start DJ set")}</div>
+            <div class="rd-deck-sub" id="rd-sub-${which}">${esc(d?.artist ? `${d.artist} · ${d.album}` : "Press Start Auto DJ")}</div>
           </div>
           <div class="rd-deck-readout">
             <div class="rd-bpm" id="rd-bpm-${which}">${d?.effective_bpm ? d.effective_bpm.toFixed(1) : "—"} BPM</div>
@@ -453,7 +459,7 @@ export class RadioView {
   private updateDynamic(rs: RadioStatePayload) {
     const pwr = this.el.querySelector<HTMLButtonElement>("#rd-power");
     if (pwr) {
-      pwr.textContent = rs.active ? "Stop DJ set" : "Start DJ set";
+      pwr.textContent = rs.active ? "Stop Auto DJ" : "Start Auto DJ";
       pwr.classList.toggle("on", rs.active);
     }
     const meta = this.el.querySelector("#rd-bus-meta");
@@ -535,7 +541,7 @@ export class RadioView {
         ? played
             .map(
               (it, i) => `
-          <button type="button" class="rd-arc-row rd-played-row ${i % 2 === 1 ? "odd" : ""}" data-seed="${esc(it.track_id)}" title="Re-seed the DJ set from this track">
+          <button type="button" class="rd-arc-row rd-played-row ${i % 2 === 1 ? "odd" : ""}" data-seed="${esc(it.track_id)}" title="Re-seed Auto DJ from this track">
             <span class="rd-arc-num">${i + 1}</span>
             <span class="rd-arc-meta">
               <span class="rd-arc-title">${it.is_5star ? `<span class="rd-star">★ </span>` : ""}${esc(it.title)}</span>
@@ -562,7 +568,7 @@ export class RadioView {
           </div>`,
           )
           .join("")
-      : `<div class="rd-arc-empty">${rs.active ? "Planning arc…" : "Start a DJ set to plan an arc"}</div>`;
+      : `<div class="rd-arc-empty">${rs.active ? "Planning arc…" : "Start Auto DJ to plan an arc"}</div>`;
   }
 
   // ------------------------------------------------------------------ waveforms
@@ -1043,7 +1049,7 @@ export class RadioView {
     if (rs) this.renderRail(rs);
     else {
       const list = this.el.querySelector("#rd-arc-list");
-      if (list) list.innerHTML = `<div class="rd-arc-empty">${tab === "played" ? "Nothing has aired yet" : "Start a DJ set to plan an arc"}</div>`;
+      if (list) list.innerHTML = `<div class="rd-arc-empty">${tab === "played" ? "Nothing has played yet" : "Start Auto DJ to plan an arc"}</div>`;
     }
   }
 
@@ -1080,6 +1086,15 @@ export class RadioView {
       clearTimeout(this.paramTimer);
       this.paramsDirty = false;
       this.sendParamsUpdate();
+    });
+
+    this.el.querySelector("#rd-tuning-toggle")?.addEventListener("click", (e) => {
+      this.tuningOpen = !this.tuningOpen;
+      const btn = e.currentTarget as HTMLButtonElement;
+      btn.setAttribute("aria-expanded", String(this.tuningOpen));
+      btn.textContent = `Tuning ${this.tuningOpen ? "▴" : "▾"}`;
+      const drawer = this.el.querySelector<HTMLElement>("#rd-tuning-drawer");
+      if (drawer) drawer.hidden = !this.tuningOpen;
     });
 
     this.el.querySelector("#rd-autochop")?.addEventListener("click", (e) => {
