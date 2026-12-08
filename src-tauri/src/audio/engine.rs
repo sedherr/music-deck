@@ -115,6 +115,7 @@ pub enum EngineEvent {
     Status(EngineStatus),
     Position { track_id: String, position_ms: u64, duration_ms: Option<u64> },
     TrackStarted {
+        playback_seq: u64,
         track_id: String,
         title: Option<String>,
         artist: Option<String>,
@@ -122,7 +123,7 @@ pub enum EngineEvent {
         omakase_session: Option<String>,
         varispeed_ratio: f64,
     },
-    TrackEnded { track_id: String, listened_ms: u64, duration_ms: u64, completed: bool },
+    TrackEnded { playback_seq: u64, track_id: String, listened_ms: u64, duration_ms: u64, completed: bool },
     Spectrum(Vec<f32>),
     RadioState(RadioStatePayload),
     RadioNeedReplenish {
@@ -264,6 +265,7 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
 }
 
 struct Current {
+    playback_seq: u64,
     track: PlayableTrack,
     dec: TrackDecoder,
     listened_frames: u64,
@@ -329,6 +331,8 @@ struct Engine {
     radio_played: Vec<super::radio::RadioPlayedItem>,
     peaks_seq: u64,
     bottom_bar_deck: char,
+    playback_seq_counter: u64,
+    radio_active_seq: u64,
 }
 
 pub fn is_ephemeral_pack_id(track_id: &str) -> bool {
@@ -416,7 +420,14 @@ impl Engine {
             radio_played: Vec::new(),
             peaks_seq: 0,
             bottom_bar_deck: 'A',
+            playback_seq_counter: 0,
+            radio_active_seq: 0,
         }
+    }
+
+    fn alloc_playback_seq(&mut self) -> u64 {
+        self.playback_seq_counter = self.playback_seq_counter.wrapping_add(1).max(1);
+        self.playback_seq_counter
     }
 
     fn run(mut self, rx: Receiver<EngineCmd>) {
@@ -476,6 +487,9 @@ impl Engine {
                 }
             }
             EngineCmd::QueueNext(t) => {
+                // P1-5: Invalidate any already-parked incompatible-format successor so queue edits
+                // never leave a stale track staged to play on drain or seek.
+                self.pending_switch = None;
                 self.next = t;
                 Ok(())
             }
@@ -520,20 +534,45 @@ impl Engine {
                     self.publish_status();
                     return true;
                 }
+                let prev_locked = self.dac_locked;
+                let prev_note = self.note.clone();
                 self.dac_locked = locked;
                 if locked {
                     self.clear_preview_state();
                 }
-                self.reconfigure_output(true)
+                if let Err(e) = self.reconfigure_output(true) {
+                    // P1-6: Roll back lock intent and attempt to restore prior output on total open failure.
+                    self.dac_locked = prev_locked;
+                    self.note = prev_note;
+                    if self.reconfigure_output(true).is_err() {
+                        self.fail(format!("DAC lock transition failed and recovery failed: {e}"));
+                    }
+                    Err(e)
+                } else {
+                    Ok(())
+                }
             }
             EngineCmd::SetDevice(dev) => {
                 let norm = dev.and_then(|s| {
                     let t = s.trim().to_string();
                     if t.is_empty() { None } else { Some(t) }
                 });
+                let prev_dev = self.preferred_device.clone();
+                let prev_note = self.note.clone();
                 self.preferred_device = norm;
                 self.endpoint = None;
-                self.reconfigure_output(true)
+                if let Err(e) = self.reconfigure_output(true) {
+                    // P1-6: Restore prior preferred device on open failure instead of leaving stale status.
+                    self.preferred_device = prev_dev;
+                    self.note = prev_note;
+                    self.endpoint = None;
+                    if self.reconfigure_output(true).is_err() {
+                        self.fail(format!("Audio device switch failed: {e}"));
+                    }
+                    Err(e)
+                } else {
+                    Ok(())
+                }
             }
             EngineCmd::SetPreviewClip { req_id, samples, sample_rate } => {
                 self.set_preview_clip(req_id, samples, sample_rate)
@@ -720,7 +759,10 @@ impl Engine {
         self.draining = false;
         self.tail_cycles = 0;
         if let Some((t, _)) = self.pending_switch.take() {
-            self.next = Some(t);
+            // P1-5: Only restore parked successor if no newer QueueNext superseded it.
+            if self.next.is_none() {
+                self.next = Some(t);
+            }
         }
         if let Some(o) = self.out.as_mut() {
             o.flush()?;
@@ -736,7 +778,8 @@ impl Engine {
         self.draining = false;
         self.tail_cycles = 0;
         self.fifo_ch = out_channels(dec.channels);
-        self.cur = Some(Current { track, dec, listened_frames: 0 });
+        let playback_seq = self.alloc_playback_seq();
+        self.cur = Some(Current { playback_seq, track, dec, listened_frames: 0 });
         self.reconfigure_output(false)?;
         if let Some(o) = self.out.as_mut() {
             o.flush()?;
@@ -751,6 +794,7 @@ impl Engine {
             s.set_metadata(&cur.track.title, &cur.track.artist, &cur.track.album);
         }
         let _ = self.evt.send(EngineEvent::TrackStarted {
+            playback_seq: cur.playback_seq,
             track_id: cur.track.id.clone(),
             title: Some(cur.track.title.clone()),
             artist: Some(cur.track.artist.clone()),
@@ -765,6 +809,7 @@ impl Engine {
         if let Some(cur) = self.cur.take() {
             let sr = cur.dec.sample_rate.max(1) as u64;
             let _ = self.evt.send(EngineEvent::TrackEnded {
+                playback_seq: cur.playback_seq,
                 track_id: cur.track.id,
                 listened_ms: cur.listened_frames * 1000 / sr,
                 duration_ms: cur.dec.total_frames().map(|f| f * 1000 / sr).unwrap_or(0),
@@ -942,7 +987,8 @@ impl Engine {
             return Ok(false);
         }
         self.finish_current(true);
-        self.cur = Some(Current { track: next, dec, listened_frames: 0 });
+        let playback_seq = self.alloc_playback_seq();
+        self.cur = Some(Current { playback_seq, track: next, dec, listened_frames: 0 });
         self.announce_started();
         self.publish_status();
         Ok(true)
@@ -1050,28 +1096,43 @@ impl Engine {
                 if self.radio_played.len() > 50 {
                     self.radio_played.truncate(50);
                 }
+                let ended_seq = self.radio_active_seq;
                 let _ = self.evt.send(EngineEvent::TrackEnded {
+                    playback_seq: ended_seq,
                     track_id: tid,
                     listened_ms: l_ms,
                     duration_ms: d_ms,
                     completed: true,
                 });
-                if let Some(bus) = &self.radio_bus {
+                let next_radio_info = self.radio_bus.as_ref().and_then(|bus| {
                     let active_voice = if bus.active_deck == 'B' { &bus.deck_b } else { &bus.deck_a };
-                    if let Some(ref ta) = active_voice.track {
-                        self.bottom_bar_deck = bus.active_deck;
-                        if let Some(s) = &self.smtc {
-                            s.set_metadata(&ta.meta.title, &ta.meta.artist, &ta.meta.album);
-                        }
-                        let _ = self.evt.send(EngineEvent::TrackStarted {
-                            track_id: ta.meta.track_id.clone(),
-                            title: Some(ta.meta.title.clone()),
-                            artist: Some(ta.meta.artist.clone()),
-                            output_mode: "32f DJ".into(),
-                            omakase_session: None,
-                            varispeed_ratio: active_voice.ratio(),
-                        });
+                    active_voice.track.as_ref().map(|ta| {
+                        (
+                            bus.active_deck,
+                            ta.meta.track_id.clone(),
+                            ta.meta.title.clone(),
+                            ta.meta.artist.clone(),
+                            ta.meta.album.clone(),
+                            active_voice.ratio(),
+                        )
+                    })
+                });
+                if let Some((active_deck, track_id, title, artist, album, ratio)) = next_radio_info {
+                    self.bottom_bar_deck = active_deck;
+                    let new_seq = self.alloc_playback_seq();
+                    self.radio_active_seq = new_seq;
+                    if let Some(s) = &self.smtc {
+                        s.set_metadata(&title, &artist, &album);
                     }
+                    let _ = self.evt.send(EngineEvent::TrackStarted {
+                        playback_seq: new_seq,
+                        track_id,
+                        title: Some(title),
+                        artist: Some(artist),
+                        output_mode: "32f DJ".into(),
+                        omakase_session: None,
+                        varispeed_ratio: ratio,
+                    });
                 }
                 self.load_next_into_slot(next_slot);
                 self.publish_status();
@@ -1186,7 +1247,10 @@ impl Engine {
                 s.set_metadata(&a.meta.title, &a.meta.artist, &a.meta.album);
             }
             self.radio_history.push_back(a.meta.track_id.clone());
+            let new_seq = self.alloc_playback_seq();
+            self.radio_active_seq = new_seq;
             let _ = self.evt.send(EngineEvent::TrackStarted {
+                playback_seq: new_seq,
                 track_id: a.meta.track_id.clone(),
                 title: Some(a.meta.title.clone()),
                 artist: Some(a.meta.artist.clone()),
@@ -1297,6 +1361,7 @@ impl Engine {
             if let Some(ref t) = active_voice.track {
                 let listened_ms = (active_voice.listened_frames * 1000) / RADIO_SR as u64;
                 let _ = self.evt.send(EngineEvent::TrackEnded {
+                    playback_seq: self.radio_active_seq,
                     track_id: t.meta.track_id.clone(),
                     listened_ms,
                     duration_ms: t.duration_ms,

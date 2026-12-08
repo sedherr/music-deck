@@ -115,8 +115,17 @@ export async function loadAppConfig(): Promise<AppConfigPayload | null> {
 
 export async function loadLibrary(): Promise<void> {
   const tracks = await api.listTracks();
+  // P1-7: Preserve active ephemeral `ext:` tracks in `byId` across catalog refreshes so
+  // playing or queued external files never lose metadata mid-session.
+  const preservedExt: Track[] = [];
+  for (const [id, t] of store.byId.entries()) {
+    if (id.startsWith("ext:")) preservedExt.push(t);
+  }
   store.tracks = tracks;
   store.byId = new Map(tracks.map((t) => [t.id, t]));
+  for (const ext of preservedExt) {
+    if (!store.byId.has(ext.id)) store.byId.set(ext.id, ext);
+  }
   store.emit("tracks");
 }
 
@@ -438,7 +447,19 @@ export function dispatchMediaKey(k: "next" | "previous" | "toggle"): void {
   else void togglePlay();
 }
 
+function isEphemeralTrackId(trackId: string): boolean {
+  return (
+    trackId.startsWith("ext:") ||
+    trackId.startsWith("pack:") ||
+    trackId.startsWith("scout_preview:")
+  );
+}
+
 export async function startRadioFromTrack(trackId: string): Promise<void> {
+  if (isEphemeralTrackId(trackId)) {
+    toast("Auto DJ requires a catalog track — wait for library sync to finish", "error");
+    return;
+  }
   store.emit("radio-seed");
   await api
     .radioStart({
@@ -502,7 +523,12 @@ export function initStoreEvents(): void {
     store.durationMs = p.durationMs;
     store.emit("position");
   });
+  let lastPlaybackSeq = 0;
   on("audio://track-started", (e) => {
+    if (e.playbackSeq != null && e.playbackSeq > 0) {
+      if (e.playbackSeq < lastPlaybackSeq) return;
+      lastPlaybackSeq = e.playbackSeq;
+    }
     store.nowPlayingId = e.trackId;
     const isScoutPreview = e.trackId.startsWith("scout_preview:");
     if (!store.byId.has(e.trackId) && e.title) {
@@ -518,7 +544,8 @@ export function initStoreEvents(): void {
     store.positionMs = 0;
     store.durationMs = store.byId.get(e.trackId)?.duration_ms ?? null;
     if (!isScoutPreview) {
-      const idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));
+      let idx = store.queue.indexOf(e.trackId, Math.max(0, store.queueIndex));
+      if (idx < 0) idx = store.queue.indexOf(e.trackId);
       if (idx >= 0) store.queueIndex = idx;
       else {
         store.queue = [e.trackId];
@@ -544,8 +571,16 @@ export function initStoreEvents(): void {
     store.emit("nowplaying");
   });
   on("audio://track-ended", (e) => {
+    if (e.playbackSeq != null && e.playbackSeq > 0 && e.playbackSeq < lastPlaybackSeq) {
+      return;
+    }
     const t = store.byId.get(e.trackId);
-    if (t && (e.completed || e.listenedMs >= 30000 || (e.durationMs > 0 && e.listenedMs / e.durationMs >= 0.5))) {
+    // P1-7: Align frontend play_count with backend telemetry exclusion for ephemeral IDs.
+    if (
+      t &&
+      !isEphemeralTrackId(e.trackId) &&
+      (e.completed || e.listenedMs >= 30000 || (e.durationMs > 0 && e.listenedMs / e.durationMs >= 0.5))
+    ) {
       t.play_count += 1;
       store.emit("tracks-meta");
     }

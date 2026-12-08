@@ -1394,6 +1394,43 @@ pub fn sanitize_preview_bytes(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+async fn ensure_public_resolved_host(valid_url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(valid_url).map_err(|e| format!("invalid preview URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "preview URL missing host".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("preview DNS lookup failed: {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) if !is_public_ipv4(v4) => {
+                return Err("preview host resolved to non-public IPv4 address".into());
+            }
+            std::net::IpAddr::V6(v6) if !is_public_ipv6(v6) => {
+                return Err("preview host resolved to non-public IPv6 address".into());
+            }
+            _ => {}
+        }
+    }
+    if !saw_any {
+        return Err("preview host did not resolve to any address".into());
+    }
+    Ok(())
+}
+
+fn preview_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(user_agent())
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("preview http client: {e}"))
+}
+
 pub async fn download_preview_to_cache(preview_url: &str) -> Result<(PathBuf, String), String> {
     let valid_url = validate_external_url(preview_url)
         .ok_or_else(|| "Preview URL blocked (must be public https://)".to_string())?;
@@ -1416,28 +1453,118 @@ pub async fn download_preview_to_cache(preview_url: &str) -> Result<(PathBuf, St
     let writable_target = paths::assert_writable(&target_str)?;
 
     if !writable_target.is_file() {
-        let client = http_client()?;
-        let resp = client
-            .get(&valid_url)
-            .send()
-            .await
-            .map_err(|e| format!("preview download failed: {e}"))?;
+        let client = preview_http_client()?;
+        let mut current_url = valid_url.clone();
+        let mut resp_opt = None;
+        for _hop in 0..=3 {
+            ensure_public_resolved_host(&current_url).await?;
+            let resp = client
+                .get(&current_url)
+                .send()
+                .await
+                .map_err(|e| format!("preview download failed: {e}"))?;
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "preview redirect missing Location header".to_string())?;
+                let base = url::Url::parse(&current_url)
+                    .map_err(|e| format!("parse redirect base: {e}"))?;
+                let next = base
+                    .join(loc)
+                    .map_err(|e| format!("resolve redirect target: {e}"))?;
+                current_url = validate_external_url(next.as_str())
+                    .ok_or_else(|| "preview redirect target blocked (must be public https://)".to_string())?;
+                continue;
+            }
+            resp_opt = Some(resp);
+            break;
+        }
+        let mut resp = resp_opt.ok_or_else(|| "preview exceeded maximum redirect hops".to_string())?;
         if !resp.status().is_success() {
             return Err(format!("preview HTTP {}", resp.status().as_u16()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("preview read failed: {e}"))?;
-        if bytes.is_empty() {
-            return Err("preview response was empty".into());
+        if let Some(len) = resp.content_length() {
+            if len > PREVIEW_MAX_FILE_BYTES as u64 {
+                return Err("preview exceeded 15 MB safety cap".into());
+            }
         }
-        if bytes.len() > PREVIEW_MAX_FILE_BYTES {
-            return Err("preview exceeded 15 MB safety cap".into());
+
+        // P1-8: Stream directly into an operation-owned temp file with a hard byte budget,
+        // never buffering unbounded responses in memory, then publish atomically.
+        let tmp_name = format!("v2_{short}_{}.tmp", &uuid::Uuid::new_v4().to_string()[..8]);
+        let tmp_path = writable_dir.join(tmp_name);
+        let writable_tmp = paths::assert_writable(&tmp_path.to_string_lossy())?;
+
+        let stream_res: Result<usize, String> = async {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&writable_tmp)
+                .map_err(|e| format!("create preview tmp: {e}"))?;
+            let mut total = 0usize;
+            let mut header_buf: Vec<u8> = Vec::with_capacity(12);
+            let mut header_flushed = false;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("preview stream read failed: {e}"))?
+            {
+                if chunk.is_empty() {
+                    continue;
+                }
+                total = total.saturating_add(chunk.len());
+                if total > PREVIEW_MAX_FILE_BYTES {
+                    return Err("preview exceeded 15 MB safety cap".into());
+                }
+                if !header_flushed {
+                    let need = 12usize.saturating_sub(header_buf.len());
+                    let take = need.min(chunk.len());
+                    header_buf.extend_from_slice(&chunk[..take]);
+                    if header_buf.len() >= 12 {
+                        let clean_head = sanitize_preview_bytes(&header_buf);
+                        file.write_all(clean_head)
+                            .map_err(|e| format!("write preview head: {e}"))?;
+                        if take < chunk.len() {
+                            file.write_all(&chunk[take..])
+                                .map_err(|e| format!("write preview chunk: {e}"))?;
+                        }
+                        header_flushed = true;
+                    }
+                } else {
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("write preview chunk: {e}"))?;
+                }
+            }
+            if !header_flushed && !header_buf.is_empty() {
+                file.write_all(sanitize_preview_bytes(&header_buf))
+                    .map_err(|e| format!("write preview short: {e}"))?;
+            }
+            file.sync_all()
+                .map_err(|e| format!("sync preview tmp: {e}"))?;
+            Ok(total)
         }
-        let clean = sanitize_preview_bytes(&bytes);
-        fs::write(&writable_target, clean).map_err(|e| format!("write preview cache: {e}"))?;
-        let _ = enforce_preview_cache_cap(&writable_dir, PREVIEW_CACHE_MAX_BYTES);
+        .await;
+
+        match stream_res {
+            Ok(0) => {
+                let _ = fs::remove_file(&writable_tmp);
+                return Err("preview response was empty".into());
+            }
+            Ok(_) => {
+                if let Err(e) = fs::rename(&writable_tmp, &writable_target) {
+                    let _ = fs::remove_file(&writable_tmp);
+                    return Err(format!("publish preview cache: {e}"));
+                }
+                let _ = enforce_preview_cache_cap(&writable_dir, PREVIEW_CACHE_MAX_BYTES);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&writable_tmp);
+                return Err(e);
+            }
+        }
     }
 
     let track_id = format!("scout_preview:{short}");

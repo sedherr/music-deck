@@ -16,9 +16,9 @@ mod verify;
 #[cfg(test)]
 mod invariants_test;
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use commands::AppState;
 
@@ -57,38 +57,44 @@ fn main() {
         std::process::exit(code);
     }
 
-    let (evt_tx, evt_rx) = mpsc::channel();
-    let engine = audio::engine::spawn(evt_tx);
-    let core = core_client::CoreClient::new();
-    let state = AppState::new(engine.clone(), core.clone());
+    // P1-1: Construct ONLY cheap shared ingress before `tauri_plugin_single_instance::init`.
+    // Audio engine, SQLite handles, and CoreClient are deferred into `.setup(...)` so secondary
+    // Explorer `--enqueue` / `--play` invocations forward args and exit without cold-starting
+    // the full runtime.
+    let ingress = Arc::new(shell_menu::ShellIngress::new());
     let cold_args: Vec<String> = std::env::args().collect();
-    if let Some(payload) = shell_menu::parse_cli_open_args(&cold_args) {
-        state.set_pending_shell_open(payload);
+    let cold_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    if let Some(payload) = shell_menu::parse_cli_open_args_with_cwd(&cold_args, cold_cwd.as_deref()) {
+        ingress.push(payload);
     }
-    let core_exit = core.clone();
+
+    let ingress_cb = ingress.clone();
+    let ingress_setup = ingress.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            use tauri::Emitter;
+        .plugin(tauri_plugin_single_instance::init(move |app, args, cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
             }
-            if let Some(payload) = shell_menu::parse_cli_open_args(&args) {
-                let app_h = app.clone();
-                std::thread::spawn(move || {
-                    let st = app_h.state::<AppState>();
-                    let resolved = commands::resolve_shell_open_inner(&st, &payload);
-                    let _ = app_h.emit("shell://open-paths", resolved);
-                });
+            if let Some(payload) = shell_menu::parse_cli_open_args_with_cwd(&args, Some(cwd.as_str())) {
+                let seq = ingress_cb.push(payload);
+                let _ = app.emit("shell://inbox-updated", seq);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(state)
         .setup(move |app| {
+            let (evt_tx, evt_rx) = mpsc::channel();
+            let engine = audio::engine::spawn(evt_tx);
+            let core = core_client::CoreClient::new();
+            let state = AppState::new(engine, core.clone(), ingress_setup);
+            app.manage(state);
+
             let handle = app.handle().clone();
             {
                 let handle = handle.clone();
@@ -183,13 +189,17 @@ fn main() {
             commands::get_shell_menu_status,
             commands::set_shell_menu_enabled,
             commands::take_pending_shell_open,
+            commands::drain_shell_ingress,
+            commands::ack_shell_ingress,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")
-        .run(move |_app, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
-                let _ = engine.send(audio::engine::EngineCmd::Shutdown);
-                core_exit.shutdown_daemon();
+                if let Some(st) = app.try_state::<AppState>() {
+                    let _ = st.engine.send(audio::engine::EngineCmd::Shutdown);
+                    st.core.shutdown_daemon();
+                }
             }
         });
 }

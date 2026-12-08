@@ -1392,13 +1392,29 @@ async function boot() {
   let shellBatchTimer = 0;
   let shellBatchAction: string | null = null;
   let shellBatchIds: string[] = [];
+  let shellBatchUnmatched = 0;
+  let shellBatchMaxSeq = 0;
+  let shellCursor = 0;
+  let shellDraining = false;
+  let shellDrainAgain = false;
 
   const flushShellOpenBatch = async () => {
     const action = shellBatchAction;
     const ids = shellBatchIds;
+    const unmatched = shellBatchUnmatched;
+    const ackSeq = shellBatchMaxSeq;
     shellBatchAction = null;
     shellBatchIds = [];
+    shellBatchUnmatched = 0;
+    shellBatchMaxSeq = 0;
     shellBatchTimer = 0;
+    if (ackSeq > 0) {
+      void api.ackShellIngress(ackSeq).catch(() => {});
+    }
+    if (unmatched > 0 && !ids.length) {
+      toast(`Skipped ${unmatched} unsupported or missing path${unmatched === 1 ? "" : "s"}`, "error");
+      return;
+    }
     if (!action || !ids.length) return;
     if (action === "play") {
       void playFrom(ids, 0);
@@ -1418,26 +1434,57 @@ async function boot() {
     }
   };
 
-  const handleShellOpen = (ev: ResolvedShellOpen) => {
+  const handleShellOpen = (ev: ResolvedShellOpen, seq = 0) => {
     if (!ev) return;
     for (const ext of ev.external_tracks ?? []) {
       store.byId.set(ext.id, ext);
     }
-    if (!ev.track_ids.length) return;
+    const unmatched = ev.unmatched_paths?.length ?? 0;
+    if (!ev.track_ids.length && unmatched === 0) {
+      if (seq > 0) void api.ackShellIngress(seq).catch(() => {});
+      return;
+    }
     // Windows Explorer invokes once per selected file — coalesce rapid events into one batch.
     if (shellBatchAction && shellBatchAction !== ev.action) {
       clearTimeout(shellBatchTimer);
-      flushShellOpenBatch();
+      void flushShellOpenBatch();
     }
     shellBatchAction = ev.action;
     shellBatchIds.push(...ev.track_ids);
+    shellBatchUnmatched += unmatched;
+    if (seq > shellBatchMaxSeq) shellBatchMaxSeq = seq;
     clearTimeout(shellBatchTimer);
-    shellBatchTimer = window.setTimeout(flushShellOpenBatch, 180);
+    shellBatchTimer = window.setTimeout(() => void flushShellOpenBatch(), 180);
   };
-  void on("shell://open-paths", handleShellOpen);
-  void api.takePendingShellOpen().then((pending) => {
-    if (pending) handleShellOpen(pending);
-  }).catch(() => {});
+
+  const drainShellInbox = async () => {
+    if (shellDraining) {
+      shellDrainAgain = true;
+      return;
+    }
+    shellDraining = true;
+    try {
+      do {
+        shellDrainAgain = false;
+        const batches = await api.drainShellIngress(shellCursor);
+        for (const b of batches) {
+          if (b.seq > shellCursor) shellCursor = b.seq;
+          handleShellOpen(b, b.seq);
+        }
+      } while (shellDrainAgain);
+    } catch {
+      /* ignore transient IPC errors during startup */
+    } finally {
+      shellDraining = false;
+    }
+  };
+
+  // Subscribe BEFORE draining so no warm single-instance wake-up is ever missed.
+  await on("shell://inbox-updated", () => {
+    void drainShellInbox();
+  });
+  void on("shell://open-paths", (ev) => handleShellOpen(ev));
+  void drainShellInbox();
   try {
     store.status = await api.engineStatus();
     store.emit("status");

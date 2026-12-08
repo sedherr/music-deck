@@ -5,6 +5,11 @@
 //! - macOS:   `~/Library/Services/*.workflow` Quick Actions
 //! - Linux:   `~/.local/share/kio/servicemenus/music-deck.desktop` + Nautilus scripts
 
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(windows))]
@@ -33,9 +38,113 @@ pub struct ShellOpenPayload {
     pub paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngressEntry {
+    pub seq: u64,
+    pub payload: ShellOpenPayload,
+}
+
+const MAX_INGRESS_ENTRIES: usize = 256;
+
+/// Cheap, lock-minimal FIFO inbox constructed BEFORE `tauri_plugin_single_instance::init`
+/// so secondary instances forward args and exit without waiting on audio/DB initialization,
+/// and cold/warm requests replay cleanly across WebView reloads until acknowledged.
+pub struct ShellIngress {
+    next_seq: AtomicU64,
+    queue: Mutex<VecDeque<IngressEntry>>,
+}
+
+impl ShellIngress {
+    pub fn new() -> Self {
+        Self {
+            next_seq: AtomicU64::new(1),
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn push(&self, payload: ShellOpenPayload) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= MAX_INGRESS_ENTRIES {
+                q.pop_front();
+            }
+            q.push_back(IngressEntry { seq, payload });
+        }
+        seq
+    }
+
+    pub fn drain_after(&self, after_seq: u64) -> Vec<IngressEntry> {
+        self.queue
+            .lock()
+            .map(|q| q.iter().filter(|e| e.seq > after_seq).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn ack(&self, up_to_seq: u64) {
+        if let Ok(mut q) = self.queue.lock() {
+            while q.front().is_some_and(|e| e.seq <= up_to_seq) {
+                q.pop_front();
+            }
+        }
+    }
+}
+
+/// Natural numeric-aware case-insensitive comparator for deterministic directory ordering
+/// (e.g. `2 - Track.flac` before `10 - Track.flac`).
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut an = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        an.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bn = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        bn.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = an.trim_start_matches('0');
+                let b_trim = bn.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| an.len().cmp(&bn.len()));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(&ac), Some(&bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 /// Parses `--play` / `--enqueue` CLI arguments from process args (either cold launch
-/// or forwarded by `tauri-plugin-single-instance`).
-pub fn parse_cli_open_args(args: &[String]) -> Option<ShellOpenPayload> {
+/// or forwarded by `tauri-plugin-single-instance`), optionally resolving relative paths
+/// against the sender's `cwd`.
+pub fn parse_cli_open_args_with_cwd(args: &[String], cwd: Option<&str>) -> Option<ShellOpenPayload> {
     let mut action: Option<&str> = None;
     let mut out_paths = Vec::new();
     let mut it = args.iter().skip(1);
@@ -45,7 +154,8 @@ pub fn parse_cli_open_args(args: &[String]) -> Option<ShellOpenPayload> {
         } else if arg == "--enqueue" {
             action = Some("enqueue");
         } else if !arg.starts_with('-') && action.is_some() {
-            out_paths.push(arg.clone());
+            let resolved = resolve_arg_path(arg, cwd);
+            out_paths.push(resolved);
         }
     }
     let act = action?;
@@ -56,6 +166,27 @@ pub fn parse_cli_open_args(args: &[String]) -> Option<ShellOpenPayload> {
         action: act.to_string(),
         paths: out_paths,
     })
+}
+
+fn resolve_arg_path(raw: &str, cwd: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() || trimmed.starts_with("file://") {
+        return paths::display_path(&paths::to_unc_path(trimmed).to_string_lossy());
+    }
+    if let Some(base) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        let joined = Path::new(base).join(p);
+        return paths::display_path(&paths::to_unc_path(&joined.to_string_lossy()).to_string_lossy());
+    }
+    trimmed.to_string()
+}
+
+/// Parses `--play` / `--enqueue` CLI arguments without a sender `cwd`.
+pub fn parse_cli_open_args(args: &[String]) -> Option<ShellOpenPayload> {
+    parse_cli_open_args_with_cwd(args, None)
 }
 
 fn current_exe_str() -> Result<String, String> {
@@ -450,5 +581,37 @@ mod tests {
 
         let none = parse_cli_open_args(&["music-deck.exe".into()]);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn shell_ingress_replay_ack_and_natural_order() {
+        let ingress = ShellIngress::new();
+        let s1 = ingress.push(ShellOpenPayload {
+            action: "enqueue".into(),
+            paths: vec![r"D:\a.flac".into()],
+        });
+        let s2 = ingress.push(ShellOpenPayload {
+            action: "enqueue".into(),
+            paths: vec![r"D:\b.flac".into()],
+        });
+        assert!(s2 > s1);
+
+        // Drain without ack replays cleanly on WebView reload.
+        assert_eq!(ingress.drain_after(0).len(), 2);
+        assert_eq!(ingress.drain_after(s1).len(), 1);
+        assert_eq!(ingress.drain_after(0).len(), 2);
+
+        // Ack removes acknowledged prefix.
+        ingress.ack(s1);
+        let rem = ingress.drain_after(0);
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].seq, s2);
+        ingress.ack(s2);
+        assert!(ingress.drain_after(0).is_empty());
+
+        // Natural numeric-aware sorting puts track 2 before track 10.
+        let mut names = vec!["10 - Outro.flac", "2 - Intro.flac", "1 - Prelude.flac"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["1 - Prelude.flac", "2 - Intro.flac", "10 - Outro.flac"]);
     }
 }

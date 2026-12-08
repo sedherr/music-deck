@@ -379,6 +379,10 @@ export interface ResolvedShellOpen {
   unmatched_paths: string[];
 }
 
+export interface ResolvedShellBatch extends ResolvedShellOpen {
+  seq: number;
+}
+
 export interface AppConfigPayload {
   config: AppConfig;
   platform: string;
@@ -556,6 +560,7 @@ export interface PositionEvent {
 }
 
 export interface TrackStartedEvent {
+  playbackSeq?: number;
   trackId: string;
   title?: string | null;
   artist?: string | null;
@@ -564,6 +569,7 @@ export interface TrackStartedEvent {
 }
 
 export interface TrackEndedEvent {
+  playbackSeq?: number;
   trackId: string;
   listenedMs: number;
   durationMs: number;
@@ -580,6 +586,7 @@ export interface EventMap {
   "audio://error": string;
   "radio://state": RadioStatePayload;
   "shell://open-paths": ResolvedShellOpen;
+  "shell://inbox-updated": number;
   "core://event": unknown;
   "core://sync": unknown;
   "core://status": CoreStatus;
@@ -744,6 +751,10 @@ export const api = {
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
   setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
   takePendingShellOpen: () => backend.call<ResolvedShellOpen | null>("take_pending_shell_open"),
+  drainShellIngress: (afterSeq: number) =>
+    backend.call<ResolvedShellBatch[]>("drain_shell_ingress", { afterSeq }),
+  ackShellIngress: (upToSeq: number) =>
+    backend.call<void>("ack_shell_ingress", { upToSeq }),
 };
 
 // ---------------------------------------------------------------------------- preview
@@ -1746,6 +1757,8 @@ function createPreviewBackend(): Backend {
       detail: "Browser preview — context menu requires the desktop app",
     }),
     take_pending_shell_open: () => null,
+    drain_shell_ingress: () => [],
+    ack_shell_ingress: () => undefined,
     append_playlist_tracks: () => 0,
   };
 

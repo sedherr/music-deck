@@ -1,8 +1,8 @@
 //! Tauri IPC surface + engine event forwarding.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,7 +21,7 @@ use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
 use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
 use crate::paths::{catalog_db, telemetry_db};
 use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
-use crate::shell_menu::{self, ShellMenuStatus, ShellOpenPayload};
+use crate::shell_menu::{self, ShellIngress, ShellMenuStatus, ShellOpenPayload};
 
 type R<T> = Result<T, String>;
 
@@ -33,12 +33,14 @@ pub struct AppState {
     pub log: Mutex<Vec<Value>>,
     pub scout_busy: AtomicBool,
     pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
-    pub pending_shell_open: Mutex<Option<ShellOpenPayload>>,
+    pub shell_ingress: Arc<ShellIngress>,
+    pub path_index: Mutex<Option<std::collections::HashMap<String, String>>>,
     pub external_tracks: Mutex<std::collections::HashMap<String, Track>>,
+    pub radio_intent_gen: AtomicU64,
 }
 
 impl AppState {
-    pub fn new(engine: EngineHandle, core: CoreClient) -> Self {
+    pub fn new(engine: EngineHandle, core: CoreClient, shell_ingress: Arc<ShellIngress>) -> Self {
         let st = Self {
             catalog: Mutex::new(None),
             telemetry: Mutex::new(None),
@@ -47,8 +49,10 @@ impl AppState {
             log: Mutex::new(Vec::new()),
             scout_busy: AtomicBool::new(false),
             last_scout_seeds: Mutex::new(std::collections::HashSet::new()),
-            pending_shell_open: Mutex::new(None),
+            shell_ingress,
+            path_index: Mutex::new(None),
             external_tracks: Mutex::new(std::collections::HashMap::new()),
+            radio_intent_gen: AtomicU64::new(0),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -57,6 +61,20 @@ impl AppState {
             st.push_log("telemetry", &e);
         }
         st
+    }
+
+    pub fn next_radio_intent(&self) -> u64 {
+        self.radio_intent_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    pub fn is_radio_intent_current(&self, gen: u64) -> bool {
+        self.radio_intent_gen.load(Ordering::SeqCst) == gen
+    }
+
+    pub fn invalidate_path_index(&self) {
+        if let Ok(mut idx) = self.path_index.lock() {
+            *idx = None;
+        }
     }
 
     /// Runs `f` against the read-only catalog, (re)opening it lazily.
@@ -77,7 +95,7 @@ impl AppState {
         f(g.as_ref().expect("telemetry"))
     }
 
-    /// Drops cached SQLite handles so the next command reopens the updated paths.
+    /// Drops cached SQLite handles and path index so the next command reopens updated data.
     pub fn reload_databases(&self) {
         if let Ok(mut g) = self.catalog.lock() {
             *g = None;
@@ -85,6 +103,7 @@ impl AppState {
         if let Ok(mut g) = self.telemetry.lock() {
             *g = None;
         }
+        self.invalidate_path_index();
     }
 
     pub fn push_log(&self, source: &str, message: &str) {
@@ -92,12 +111,6 @@ impl AppState {
             l.push(json!({ "at": chrono::Utc::now().to_rfc3339(), "source": source, "message": message }));
             let excess = l.len().saturating_sub(200);
             l.drain(..excess);
-        }
-    }
-
-    pub fn set_pending_shell_open(&self, payload: ShellOpenPayload) {
-        if let Ok(mut g) = self.pending_shell_open.lock() {
-            *g = Some(payload);
         }
     }
 }
@@ -276,6 +289,7 @@ pub fn play_track(
     autoplay: Option<bool>,
     omakase_session: Option<String>,
 ) -> R<()> {
+    state.next_radio_intent();
     let t = lookup(&state, &track_id)?;
     state.engine.send(EngineCmd::Load { track: playable(&t, omakase_session), autoplay: autoplay.unwrap_or(true) })
 }
@@ -295,7 +309,10 @@ pub fn transport(state: State<'_, AppState>, action: String) -> R<()> {
         "play" => EngineCmd::Play,
         "pause" => EngineCmd::Pause,
         "toggle" => EngineCmd::Toggle,
-        "stop" => EngineCmd::Stop,
+        "stop" => {
+            state.next_radio_intent();
+            EngineCmd::Stop
+        }
         other => return Err(format!("unknown transport action {other}")),
     };
     state.engine.send(cmd)
@@ -975,22 +992,51 @@ async fn plan_arc_with_fallback(
 #[tauri::command]
 pub async fn radio_start(state: State<'_, AppState>, params: Option<RadioParams>) -> R<()> {
     let p = params.unwrap_or_default();
+    if let Some(ref seed) = p.seed_track_id {
+        if is_ephemeral_pack_id(seed) {
+            return Err("Auto DJ requires a catalog track — wait for library sync to finish".into());
+        }
+    }
+    // P1-6: Version the originating intent BEFORE async planning & blocking deck preparation
+    // so a later Stop, Load, or newer RadioStart cleanly cancels stale work before commit.
+    let intent = state.next_radio_intent();
     let (planner, mut arc) = plan_arc_with_fallback(&state, &p, 8, None, None, false, &[], None).await?;
+    if !state.is_radio_intent_current(intent) {
+        return Ok(());
+    }
     let a_meta = (!arc.is_empty()).then(|| arc.remove(0));
     let b_meta = (!arc.is_empty()).then(|| arc.remove(0));
-    let prep = |meta: Option<RadioArcItem>| -> Option<PreparedDeckTrack> {
-        let m = meta?;
-        let row = state.with_catalog(|c| c.radio_track(&m.track_id)).ok().flatten()?;
-        let end_ms = (row.duration_ms.max(45_000) as u64).max(m.cue_out_ms.saturating_add(16_000));
-        PreparedDeckTrack::open_window(&row, m.clone(), 0, end_ms).ok()
-    };
-    let deck_a = prep(a_meta);
-    let deck_b = prep(b_meta);
+    let a_row = a_meta
+        .as_ref()
+        .and_then(|m| state.with_catalog(|c| c.radio_track(&m.track_id)).ok().flatten());
+    let b_row = b_meta
+        .as_ref()
+        .and_then(|m| state.with_catalog(|c| c.radio_track(&m.track_id)).ok().flatten());
+
+    // P1-6: Move blocking audio decode/window prep off Tokio async worker threads.
+    let (deck_a, deck_b) = tokio::task::spawn_blocking(move || {
+        let prep = |meta: Option<RadioArcItem>, row: Option<crate::db::catalog::RadioCatalogRow>| -> Option<PreparedDeckTrack> {
+            let (m, r) = (meta?, row?);
+            let end_ms = (r.duration_ms.max(45_000) as u64).max(m.cue_out_ms.saturating_add(16_000));
+            PreparedDeckTrack::open_window(&r, m, 0, end_ms).ok()
+        };
+        (prep(a_meta, a_row), prep(b_meta, b_row))
+    })
+    .await
+    .map_err(|e| format!("radio deck prep join failed: {e}"))?;
+
+    if !state.is_radio_intent_current(intent) {
+        return Ok(());
+    }
+    if deck_a.is_none() && deck_b.is_none() {
+        return Err("Auto DJ could not decode any candidate tracks from the selected crate".into());
+    }
     state.engine.send(EngineCmd::RadioStart { params: p, planner, arc, deck_a, deck_b })
 }
 
 #[tauri::command]
 pub fn radio_stop(state: State<'_, AppState>) -> R<()> {
+    state.next_radio_intent();
     state.engine.send(EngineCmd::RadioStop)
 }
 
@@ -1045,9 +1091,86 @@ pub async fn list_radio_crates(state: State<'_, AppState>) -> R<Value> {
 
 // ------------------------------------------------------------------ events
 
-/// Forwards engine events to the WebView and records play/skip/retention telemetry.
+enum TelemetryJob {
+    Begin {
+        playback_seq: u64,
+        track_id: String,
+        mode: String,
+        varispeed_ratio: f64,
+        omakase_session: Option<String>,
+    },
+    Finish {
+        playback_seq: u64,
+        track_id: String,
+        listened_ms: u64,
+        duration_ms: u64,
+        completed: bool,
+    },
+}
+
+/// Forwards engine events to the WebView and records play/skip/retention telemetry on a
+/// dedicated background worker so SQLite WAL writes never stall `audio://position` or `audio://status`.
 pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
-    let mut open_event: Option<(String, String)> = None;
+    let (tel_tx, tel_rx) = mpsc::channel::<TelemetryJob>();
+    {
+        let app_tel = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("telemetry-writer".into())
+            .spawn(move || {
+                let mut open_events: std::collections::HashMap<u64, (String, String)> =
+                    std::collections::HashMap::new();
+                for job in tel_rx {
+                    match job {
+                        TelemetryJob::Begin {
+                            playback_seq,
+                            track_id,
+                            mode,
+                            varispeed_ratio,
+                            omakase_session,
+                        } => {
+                            let state = app_tel.state::<AppState>();
+                            match state.with_telemetry(|t| {
+                                t.begin_play_with_ratio(
+                                    &track_id,
+                                    &mode,
+                                    varispeed_ratio,
+                                    omakase_session.as_deref(),
+                                )
+                            }) {
+                                Ok(id) => {
+                                    open_events.insert(playback_seq, (track_id, id));
+                                    if open_events.len() > 64 {
+                                        if let Some(&oldest) = open_events.keys().min() {
+                                            open_events.remove(&oldest);
+                                        }
+                                    }
+                                }
+                                Err(e) => state.push_log("telemetry", &e),
+                            }
+                        }
+                        TelemetryJob::Finish {
+                            playback_seq,
+                            track_id,
+                            listened_ms,
+                            duration_ms,
+                            completed,
+                        } => {
+                            if let Some((tid, eid)) = open_events.remove(&playback_seq) {
+                                if tid == track_id {
+                                    let state = app_tel.state::<AppState>();
+                                    if let Err(e) = state.with_telemetry(|t| {
+                                        t.finish_play(&eid, listened_ms, duration_ms, completed)
+                                    }) {
+                                        state.push_log("telemetry", &e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     for ev in rx {
         match ev {
             EngineEvent::Status(s) => {
@@ -1059,20 +1182,33 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
                 );
             }
-            EngineEvent::TrackStarted { track_id, title, artist, output_mode, omakase_session, varispeed_ratio } => {
+            EngineEvent::TrackStarted {
+                playback_seq,
+                track_id,
+                title,
+                artist,
+                output_mode,
+                omakase_session,
+                varispeed_ratio,
+            } => {
                 if !is_ephemeral_pack_id(&track_id) {
-                    let state = app.state::<AppState>();
-                    let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" { "pirate_radio" } else { output_mode.as_str() };
-                    match state.with_telemetry(|t| t.begin_play_with_ratio(&track_id, mode, varispeed_ratio, omakase_session.as_deref())) {
-                        Ok(id) => open_event = Some((track_id.clone(), id)),
-                        Err(e) => state.push_log("telemetry", &e),
-                    }
-                } else {
-                    open_event = None;
+                    let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" {
+                        "pirate_radio".to_string()
+                    } else {
+                        output_mode.clone()
+                    };
+                    let _ = tel_tx.send(TelemetryJob::Begin {
+                        playback_seq,
+                        track_id: track_id.clone(),
+                        mode,
+                        varispeed_ratio,
+                        omakase_session: omakase_session.clone(),
+                    });
                 }
                 let _ = app.emit(
                     "audio://track-started",
                     json!({
+                        "playbackSeq": playback_seq,
                         "trackId": track_id,
                         "title": title,
                         "artist": artist,
@@ -1081,20 +1217,25 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     }),
                 );
             }
-            EngineEvent::TrackEnded { track_id, listened_ms, duration_ms, completed } => {
-                if let Some((tid, eid)) = open_event.take() {
-                    if tid == track_id {
-                        let state = app.state::<AppState>();
-                        if let Err(e) =
-                            state.with_telemetry(|t| t.finish_play(&eid, listened_ms, duration_ms, completed))
-                        {
-                            state.push_log("telemetry", &e);
-                        }
-                    }
+            EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed } => {
+                if !is_ephemeral_pack_id(&track_id) {
+                    let _ = tel_tx.send(TelemetryJob::Finish {
+                        playback_seq,
+                        track_id: track_id.clone(),
+                        listened_ms,
+                        duration_ms,
+                        completed,
+                    });
                 }
                 let _ = app.emit(
                     "audio://track-ended",
-                    json!({ "trackId": track_id, "listenedMs": listened_ms, "durationMs": duration_ms, "completed": completed }),
+                    json!({
+                        "playbackSeq": playback_seq,
+                        "trackId": track_id,
+                        "listenedMs": listened_ms,
+                        "durationMs": duration_ms,
+                        "completed": completed
+                    }),
                 );
             }
             EngineEvent::Spectrum(bands) => {
@@ -2222,16 +2363,56 @@ fn build_external_track(raw_path: &str) -> Track {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedShellBatch {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub resolved: ResolvedShellOpen,
+}
+
+const MAX_SHELL_DIR_WALK_FILES: usize = 5000;
+
+fn lookup_catalog_id_by_path(state: &AppState, norm_path: &str) -> Option<String> {
+    let mut guard = state.path_index.lock().ok()?;
+    if guard.is_none() {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(tracks) = state.with_catalog(|c| c.tracks()) {
+            for t in tracks {
+                map.entry(norm_match_path(&t.path)).or_insert(t.id);
+            }
+        }
+        *guard = Some(map);
+    }
+    guard.as_ref().and_then(|m| m.get(norm_path).cloned())
+}
+
 pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) -> ResolvedShellOpen {
-    use std::collections::HashMap;
     use walkdir::WalkDir;
 
     let mut raw_audio_paths: Vec<String> = Vec::new();
+    let mut unmatched_paths: Vec<String> = Vec::new();
+
+    // P1-2: Preserve explicit multi-path order; sort directory walks deterministically
+    // with natural numeric ordering (`2.flac` before `10.flac`) and a bounded file cap.
     for raw in &payload.paths {
         let unc = crate::paths::to_unc_path(raw);
+        let disp = crate::paths::display_path(&unc.to_string_lossy());
         if unc.is_file() {
-            raw_audio_paths.push(crate::paths::display_path(&unc.to_string_lossy()));
+            let is_audio = unc
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    let low = e.to_ascii_lowercase();
+                    shell_menu::CONTEXT_AUDIO_EXTS.iter().any(|x| *x == low)
+                })
+                .unwrap_or(false);
+            if is_audio {
+                raw_audio_paths.push(disp);
+            } else {
+                unmatched_paths.push(disp);
+            }
         } else if unc.is_dir() {
+            let mut dir_paths: Vec<String> = Vec::new();
             for entry in WalkDir::new(&unc).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 if !entry.file_type().is_file() {
                     continue;
@@ -2246,26 +2427,28 @@ pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) ->
                     })
                     .unwrap_or(false);
                 if is_audio {
-                    raw_audio_paths.push(crate::paths::display_path(&p.to_string_lossy()));
+                    dir_paths.push(crate::paths::display_path(&p.to_string_lossy()));
+                    if dir_paths.len() >= MAX_SHELL_DIR_WALK_FILES {
+                        break;
+                    }
                 }
             }
-        }
-    }
-    raw_audio_paths.sort();
-
-    let mut path_to_id: HashMap<String, String> = HashMap::new();
-    if let Ok(tracks) = state.with_catalog(|c| c.tracks()) {
-        for t in tracks {
-            path_to_id.entry(norm_match_path(&t.path)).or_insert(t.id);
+            dir_paths.sort_by(|a, b| shell_menu::natural_cmp(a, b));
+            if dir_paths.is_empty() {
+                unmatched_paths.push(disp);
+            } else {
+                raw_audio_paths.extend(dir_paths);
+            }
+        } else {
+            unmatched_paths.push(disp);
         }
     }
 
     let mut track_ids = Vec::new();
     let mut external_tracks = Vec::new();
-    let unmatched_paths = Vec::new();
     for p in raw_audio_paths {
-        if let Some(id) = path_to_id.get(&norm_match_path(&p)) {
-            track_ids.push(id.clone());
+        if let Some(id) = lookup_catalog_id_by_path(state, &norm_match_path(&p)) {
+            track_ids.push(id);
         } else {
             let ext = build_external_track(&p);
             track_ids.push(ext.id.clone());
@@ -2301,6 +2484,35 @@ pub fn set_shell_menu_enabled(enabled: bool) -> R<ShellMenuStatus> {
 
 #[tauri::command]
 pub fn take_pending_shell_open(state: State<'_, AppState>) -> Option<ResolvedShellOpen> {
-    let pending = state.pending_shell_open.lock().ok()?.take()?;
-    Some(resolve_shell_open_inner(&state, &pending))
+    let entries = state.shell_ingress.drain_after(0);
+    let last = entries.last()?;
+    let seq = last.seq;
+    let mut resolved = resolve_shell_open_inner(&state, &entries[0].payload);
+    for entry in entries.iter().skip(1) {
+        if entry.payload.action == resolved.action {
+            let more = resolve_shell_open_inner(&state, &entry.payload);
+            resolved.track_ids.extend(more.track_ids);
+            resolved.external_tracks.extend(more.external_tracks);
+            resolved.unmatched_paths.extend(more.unmatched_paths);
+        }
+    }
+    state.shell_ingress.ack(seq);
+    Some(resolved)
+}
+
+#[tauri::command]
+pub fn drain_shell_ingress(state: State<'_, AppState>, after_seq: u64) -> Vec<ResolvedShellBatch> {
+    let entries = state.shell_ingress.drain_after(after_seq);
+    entries
+        .into_iter()
+        .map(|entry| ResolvedShellBatch {
+            seq: entry.seq,
+            resolved: resolve_shell_open_inner(&state, &entry.payload),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn ack_shell_ingress(state: State<'_, AppState>, up_to_seq: u64) {
+    state.shell_ingress.ack(up_to_seq);
 }
