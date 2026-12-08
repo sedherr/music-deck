@@ -999,7 +999,7 @@ export class SettingsController {
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.4.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.4.1")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
               updStageLabel
                 ? esc(updStageLabel)

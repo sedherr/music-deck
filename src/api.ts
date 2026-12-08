@@ -1580,7 +1580,7 @@ function createPreviewBackend(): Backend {
     generate_core_token: (): string =>
       Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
-      current_version: "0.4.0",
+      current_version: "0.4.1",
       latest_version: null,
       update_available: false,
       can_auto_install: false,
