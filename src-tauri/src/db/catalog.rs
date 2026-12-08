@@ -308,7 +308,25 @@ impl Catalog {
     }
 
     pub fn quarantine_anomalies(&self) -> Result<Vec<Value>, String> {
-        rows_json(&self.conn, "SELECT * FROM quarantine_anomalies LIMIT 1000")
+        let rows = rows_json(&self.conn, "SELECT * FROM quarantine_anomalies LIMIT 1000")?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                let raw = row
+                    .get("raw_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let fname = raw
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                !matches!(
+                    fname.as_str(),
+                    "desktop.ini" | "thumbs.db" | "ehthumbs.db" | ".ds_store"
+                ) && !fname.starts_with("._")
+            })
+            .collect())
     }
 
     pub fn taste_gaps(&self) -> Result<Vec<Value>, String> {
