@@ -65,48 +65,68 @@ pub fn preview_cache_dir() -> PathBuf {
     config::local_data_dir().join("scout_previews")
 }
 
-/// Validates that an external URL is strictly `https://` and does not target
-/// loopback or private network hosts (SSRF boundary).
+/// Validates that an external URL is strictly a public `https://` URL parsed by `url::Url`,
+/// rejecting credentials, control characters, and loopback/private/link-local/CGNAT hosts.
 pub fn validate_external_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix("https://")?;
-    if rest.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
         return None;
     }
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next()?
-    } else {
-        authority.split(':').next()?
-    };
-    let h = host.to_ascii_lowercase();
-    if h.is_empty()
-        || h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h == "::1"
-        || h == "0.0.0.0"
-        || h.starts_with("127.")
-        || h.starts_with("10.")
-        || h.starts_with("192.168.")
-        || h.starts_with("169.254.")
-        || h.starts_with("fc")
-        || h.starts_with("fd")
-        || h.starts_with("fe80:")
-    {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    if let Some(after_172) = h.strip_prefix("172.") {
-        if let Some(oct) = after_172.split('.').next().and_then(|s| s.parse::<u8>().ok()) {
-            if (16..=31).contains(&oct) {
+    match parsed.host()? {
+        url::Host::Domain(domain) => {
+            let h = domain.trim_end_matches('.').to_ascii_lowercase();
+            if h.is_empty()
+                || h == "localhost"
+                || h.ends_with(".localhost")
+                || h.ends_with(".local")
+                || h.ends_with(".internal")
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(ip) => {
+            if !is_public_ipv4(ip) {
+                return None;
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if !is_public_ipv6(ip) {
                 return None;
             }
         }
     }
-    Some(trimmed.to_string())
+    Some(parsed.as_str().to_string())
+}
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o[0] == 0
+        || is_cgnat)
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local)
 }
 
 /// Normalizes an artist or label name for exact case/punctuation-insensitive matching.
@@ -1479,6 +1499,10 @@ mod tests {
         assert!(validate_external_url("https://10.0.0.1/a.mp3").is_none());
         assert!(validate_external_url("https://169.254.169.254/latest").is_none());
         assert!(validate_external_url("https://[::1]/a.mp3").is_none());
+        assert!(validate_external_url("https://[::ffff:127.0.0.1]/a.mp3").is_none());
+        assert!(validate_external_url("https://100.64.0.1/tailscale").is_none());
+        assert!(validate_external_url("https://user:pass@bandcamp.com/album").is_none());
+        assert!(validate_external_url("https://bandcamp.com/album\r\n&calc").is_none());
     }
 
     #[test]

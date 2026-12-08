@@ -18,7 +18,7 @@ use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
-use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult, MovedPair};
+use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
 use crate::paths::{catalog_db, telemetry_db};
 use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
 use crate::shell_menu::{self, ShellMenuStatus, ShellOpenPayload};
@@ -578,38 +578,7 @@ pub fn open_pack_in_shell(path: String) -> R<()> {
     if !unc.exists() {
         return Err(format!("path does not exist: {display}"));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if unc.is_dir() {
-            std::process::Command::new("explorer.exe")
-                .arg(&display)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &display])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&display)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&display)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::os_shell::open_local_path(&unc)
 }
 
 #[tauri::command]
@@ -1974,30 +1943,7 @@ pub fn scout_wantlist_remove(state: State<AppState>, want_id: String) -> R<Vec<W
 
 #[tauri::command]
 pub fn open_external_url(url: String) -> R<()> {
-    let valid = scout::validate_external_url(&url)
-        .ok_or_else(|| "Only public https:// URLs can be opened".to_string())?;
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &valid])
-            .spawn()
-            .map_err(|e| format!("open url: {e}"))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&valid)
-            .spawn()
-            .map_err(|e| format!("open url: {e}"))?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&valid)
-            .spawn()
-            .map_err(|e| format!("open url: {e}"))?;
-    }
-    Ok(())
+    crate::os_shell::open_https_url(&url)
 }
 
 // ------------------------------------------------------------------ move files to library
@@ -2032,13 +1978,42 @@ pub async fn pick_move_sources(app: AppHandle, pick_files: Option<bool>) -> R<Ve
         .collect())
 }
 
+fn resolve_approved_ingest_root(requested: &str) -> R<String> {
+    let cfg = crate::config::get();
+    if !cfg.move_to_library_enabled {
+        return Err("Move Files is disabled in Settings".into());
+    }
+    let configured = cfg
+        .ingest_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Configure a dedicated writable Ingestion Folder in Settings (separate from read-only archives) before moving files".to_string()
+        })?;
+    crate::paths::validate_ingest_root(configured)?;
+    let req_trimmed = requested.trim();
+    if !req_trimmed.is_empty() && !crate::paths::is_inside_root(req_trimmed, configured) {
+        return Err(format!(
+            "Destination ({req_trimmed}) must stay inside configured ingestion folder ({configured})"
+        ));
+    }
+    Ok(if req_trimmed.is_empty() {
+        configured.to_string()
+    } else {
+        crate::paths::validate_ingest_root(req_trimmed)?;
+        req_trimmed.to_string()
+    })
+}
+
 #[tauri::command]
 pub async fn preview_move_to_library(
     sources: Vec<String>,
     destination_root: String,
     template: String,
 ) -> R<MovePreviewResult> {
-    tokio::task::spawn_blocking(move || file_ops::preview_move(&sources, &destination_root, &template))
+    let approved_root = resolve_approved_ingest_root(&destination_root)?;
+    tokio::task::spawn_blocking(move || file_ops::preview_move(&sources, &approved_root, &template))
         .await
         .map_err(|e| format!("preview join failed: {e}"))?
 }
@@ -2058,10 +2033,13 @@ pub async fn execute_move_to_library(
     destination_root: String,
     template: String,
 ) -> R<MoveExecuteResponse> {
+    let approved_root = resolve_approved_ingest_root(&destination_root)?;
     let tpl_save = template.clone();
-    let res = tokio::task::spawn_blocking(move || file_ops::execute_move(&sources, &destination_root, &template))
-        .await
-        .map_err(|e| format!("move join failed: {e}"))??;
+    let res = tokio::task::spawn_blocking(move || {
+        file_ops::execute_move(&sources, &approved_root, &template)
+    })
+    .await
+    .map_err(|e| format!("move join failed: {e}"))??;
 
     // Persist the user's preferred move template.
     let mut cfg = crate::config::get();
@@ -2115,10 +2093,12 @@ pub async fn execute_move_to_library(
 }
 
 #[tauri::command]
-pub async fn undo_move_to_library(
-    pairs: Vec<MovedPair>,
-) -> R<MoveExecuteResult> {
-    tokio::task::spawn_blocking(move || file_ops::undo_move(&pairs))
+pub async fn undo_move_to_library(operation_id: String) -> R<MoveExecuteResult> {
+    let cfg = crate::config::get();
+    if !cfg.move_to_library_enabled {
+        return Err("Move Files is disabled in Settings".into());
+    }
+    tokio::task::spawn_blocking(move || file_ops::undo_move_by_id(&operation_id))
         .await
         .map_err(|e| format!("undo join failed: {e}"))?
 }

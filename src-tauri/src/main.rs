@@ -8,6 +8,7 @@ mod core_client;
 mod db;
 mod file_ops;
 mod hotkeys;
+mod os_shell;
 mod paths;
 mod scout;
 mod shell_menu;

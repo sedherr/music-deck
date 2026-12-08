@@ -8,7 +8,6 @@ import {
   type AppConfig,
   type AudioDeviceInfo,
   type Diagnostics,
-  type MovedPair,
   type MovePreviewResult,
   type ShellMenuStatus,
   type StemCacheStats,
@@ -72,7 +71,8 @@ export class SettingsController {
   private movePreview: MovePreviewResult | null = null;
   private moveConfirming = false;
   private moveQueueAfter = true;
-  private lastMovedPairs: MovedPair[] = [];
+  private lastMoveOpId: string | null = null;
+  private lastMovedCount = 0;
   private lastMovedTracks: Track[] = [];
   private moveBusy = false;
   private tailscaleStatus: TailscaleStatus | null = null;
@@ -523,10 +523,7 @@ export class SettingsController {
           .join("")
       : `<div class="muted" style="font-size:12px">No standalone folders configured yet.</div>`;
 
-    const defaultDest =
-      this.moveDestRoot ||
-      folders[0] ||
-      (store.appConfig?.platform === "windows" ? "D:\\Music" : "");
+    const defaultDest = this.moveDestRoot || cfg?.ingest_root || "";
     const activeTemplate =
       this.moveTemplate ||
       cfg?.move_template ||
@@ -575,11 +572,11 @@ export class SettingsController {
         ${
           moveEnabled
             ? `<div class="settings-info-card" style="margin-top:8px">
-          <div class="settings-hint" style="margin-bottom:8px">Cleanly move new downloads (e.g. Soulseek or Bandcamp) into your library without Explorer. Copies, verifies byte size, removes source &amp; empty folders, never overwrites existing files, and auto-syncs your catalog.</div>
+          <div class="settings-hint" style="margin-bottom:8px">Cleanly move new downloads (e.g. Soulseek or Bandcamp) into a dedicated writable ingestion folder without touching read-only archives. Stages exclusively, verifies BLAKE3 integrity, publishes atomically without overwriting, and journals every file for verified Undo.</div>
           <div class="settings-field">
-            <span class="settings-label">Destination Library Folder</span>
+            <span class="settings-label">Writable Ingestion Folder (separate from read-only archives)</span>
             <div class="settings-row-inline">
-              <input type="text" id="set-move-dest" class="settings-input" value="${esc(defaultDest)}" placeholder="e.g. D:\\Music" />
+              <input type="text" id="set-move-dest" class="settings-input" value="${esc(defaultDest)}" placeholder="e.g. D:\\Music_Ingest" />
               <button type="button" id="set-move-dest-pick" class="settings-btn">Browse…</button>
             </div>
           </div>
@@ -645,9 +642,9 @@ export class SettingsController {
               : ""
           }
           ${
-            this.lastMovedPairs.length
+            this.lastMoveOpId && this.lastMovedCount > 0
               ? `<div class="move-undo-bar">
-                   <span>Last move: <strong>${this.lastMovedPairs.length}</strong> file${this.lastMovedPairs.length === 1 ? "" : "s"} moved into library.</span>
+                   <span>Last move: <strong>${this.lastMovedCount}</strong> file${this.lastMovedCount === 1 ? "" : "s"} moved into ingestion folder.</span>
                    <div class="settings-row-inline">
                      ${this.lastMovedTracks.length ? `<button type="button" id="set-move-play-now" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Play Now</button>` : ""}
                      <button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>
@@ -748,16 +745,17 @@ export class SettingsController {
       if (!ok) (e.target as HTMLInputElement).checked = !enabled;
     });
 
-    const runUndoLastMove = async (pairs: MovedPair[]) => {
-      if (!pairs.length || this.moveBusy) return;
+    const runUndoLastMove = async (opId: string | null) => {
+      if (!opId || this.moveBusy) return;
       this.moveBusy = true;
       this.renderBody();
       try {
-        const res = await api.undoMoveToLibrary(pairs);
+        const res = await api.undoMoveToLibrary(opId);
         this.moveBusy = false;
-        this.lastMovedPairs = [];
-        if (res.failed > 0) {
-          toast(`Undo restored ${res.moved}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
+        this.lastMoveOpId = null;
+        this.lastMovedCount = 0;
+        if (res.failed > 0 || res.skipped > 0) {
+          toast(`Undo restored ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else {
           toast(`Restored ${res.moved} file${res.moved === 1 ? "" : "s"} back to original location`);
         }
@@ -775,7 +773,20 @@ export class SettingsController {
       this.moveDestRoot = dest;
       this.moveTemplate = tpl;
       this.moveConfirming = false;
-      if (!this.moveSources.length || !dest) {
+      if (!dest) {
+        this.movePreview = null;
+        this.renderBody();
+        return;
+      }
+      if (dest !== (cfg?.ingest_root ?? "")) {
+        const saved = await this.saveConfigPatch({ ingest_root: dest });
+        if (!saved) {
+          this.movePreview = null;
+          this.renderBody();
+          return;
+        }
+      }
+      if (!this.moveSources.length) {
         this.movePreview = null;
         this.renderBody();
         return;
@@ -784,7 +795,9 @@ export class SettingsController {
         this.movePreview = await api.previewMoveToLibrary(this.moveSources, dest, tpl);
         this.renderBody();
       } catch (e) {
+        this.movePreview = null;
         toast(`Preview failed: ${e}`, "error");
+        this.renderBody();
       }
     };
 
@@ -856,7 +869,7 @@ export class SettingsController {
       this.close();
     });
     body.querySelector("#set-move-undo")?.addEventListener("click", () => {
-      void runUndoLastMove(this.lastMovedPairs);
+      void runUndoLastMove(this.lastMoveOpId);
     });
 
     body.querySelector("#set-move-confirm")?.addEventListener("click", async () => {
@@ -871,7 +884,8 @@ export class SettingsController {
         this.moveConfirming = false;
         this.moveSources = [];
         this.movePreview = null;
-        this.lastMovedPairs = res.moved_pairs ?? [];
+        this.lastMoveOpId = res.moved > 0 ? res.operation_id : null;
+        this.lastMovedCount = res.moved;
         this.lastMovedTracks = res.moved_tracks ?? [];
         let addedTarget: string | null = null;
         if (this.lastMovedTracks.length) {
@@ -884,14 +898,20 @@ export class SettingsController {
             }
           }
         }
-        if (res.failed > 0) {
+        const lockedCount = res.locked_sources?.length ?? 0;
+        if (lockedCount > 0) {
+          toast(
+            `${lockedCount} file${lockedCount === 1 ? "" : "s"} copied safely, but original source was locked (stop playback and retry cleanup).`,
+            "error",
+          );
+        } else if (res.failed > 0) {
           toast(`Moved ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
-        } else if (this.lastMovedPairs.length) {
-          const snapshot = this.lastMovedPairs.slice();
+        } else if (this.lastMoveOpId && res.moved > 0) {
+          const opIdSnapshot = this.lastMoveOpId;
           const qNote = addedTarget ? ` & added to ${addedTarget}` : "";
           toastAction({
             message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${qNote}`,
-            onUndo: () => void runUndoLastMove(snapshot),
+            onUndo: () => void runUndoLastMove(opIdSnapshot),
           });
         } else {
           toast(`Moved ${res.moved} file${res.moved === 1 ? "" : "s"}`);

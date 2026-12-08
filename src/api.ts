@@ -325,6 +325,7 @@ export interface AppConfig {
   onboarding_completed: boolean;
   move_template?: string;
   move_to_library_enabled?: boolean;
+  ingest_root?: string | null;
   context_menu_enabled?: boolean;
 }
 
@@ -353,11 +354,13 @@ export interface MovePreviewResult {
 }
 
 export interface MoveExecuteResult {
+  operation_id: string;
   moved: number;
   skipped: number;
   failed: number;
   pruned_dirs: number;
   moved_pairs: MovedPair[];
+  locked_sources?: MovedPair[];
   moved_tracks?: Track[];
   errors: string[];
 }
@@ -736,8 +739,8 @@ export const api = {
     backend.call<MovePreviewResult>("preview_move_to_library", { sources, destinationRoot, template }),
   executeMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
     backend.call<MoveExecuteResult>("execute_move_to_library", { sources, destinationRoot, template }),
-  undoMoveToLibrary: (pairs: MovedPair[]) =>
-    backend.call<MoveExecuteResult>("undo_move_to_library", { pairs }),
+  undoMoveToLibrary: (operationId: string) =>
+    backend.call<MoveExecuteResult>("undo_move_to_library", { operationId }),
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
   setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
   takePendingShellOpen: () => backend.call<ResolvedShellOpen | null>("take_pending_shell_open"),
@@ -1711,19 +1714,23 @@ function createPreviewBackend(): Backend {
       total_bytes: 0,
     }),
     execute_move_to_library: (): MoveExecuteResult => ({
+      operation_id: "preview-op",
       moved: 0,
       skipped: 0,
       failed: 0,
       pruned_dirs: 0,
       moved_pairs: [],
+      locked_sources: [],
       errors: [],
     }),
     undo_move_to_library: (): MoveExecuteResult => ({
+      operation_id: "preview-op",
       moved: 0,
       skipped: 0,
       failed: 0,
       pruned_dirs: 0,
       moved_pairs: [],
+      locked_sources: [],
       errors: [],
     }),
     get_shell_menu_status: (): ShellMenuStatus => ({

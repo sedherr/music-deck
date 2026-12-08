@@ -61,6 +61,7 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     pub move_template: String,
     pub move_to_library_enabled: bool,
+    pub ingest_root: Option<String>,
     pub context_menu_enabled: bool,
 }
 
@@ -84,6 +85,7 @@ impl Default for AppConfig {
             onboarding_completed: false,
             move_template: crate::file_ops::DEFAULT_MOVE_TEMPLATE.to_string(),
             move_to_library_enabled: false,
+            ingest_root: None,
             context_menu_enabled: false,
         }
     }
@@ -192,6 +194,23 @@ pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
         }
     }
     cfg.library_folders = clean_folders;
+
+    // Normalize and validate dedicated writable ingest_root if configured.
+    if let Some(raw_ingest) = cfg.ingest_root.take() {
+        let trimmed = raw_ingest.trim().trim_end_matches(['\\', '/']).to_string();
+        if !trimmed.is_empty() {
+            // Validate against both existing read-only roots and the new cfg.library_folders.
+            paths::validate_ingest_root(&trimmed)?;
+            for folder in &cfg.library_folders {
+                if paths::is_inside_root(&trimmed, folder) || paths::is_inside_root(folder, &trimmed) {
+                    return Err(format!(
+                        "Ingestion folder ({trimmed}) must be separate from read-only library folder ({folder})"
+                    ));
+                }
+            }
+            cfg.ingest_root = Some(trimmed);
+        }
+    }
 
     let file = config_file();
     let file_str = file.to_string_lossy().to_string();

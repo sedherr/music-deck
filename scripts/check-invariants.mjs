@@ -123,10 +123,20 @@ for (const file of [
   }
 }
 
+// 5. No Windows shell interpreter (`cmd /C`) in Rust backend (P0-1).
+for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
+  const rel = path.relative(root, file).replace(/\\/g, "/");
+  if (rel.endsWith("invariants_test.rs")) continue;
+  const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+  if (/Command::new\s*\(\s*"cmd(?:\.exe)?"\s*\)/i.test(src)) {
+    failures.push(`[no-shell-exec] Forbidden Command::new("cmd") in ${rel}. Use os_shell native Win32 Shell APIs.`);
+  }
+}
+
 if (failures.length > 0) {
   console.error(`Invariant check failed (${failures.length}):`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
 
-console.log("check-invariants: PASS (single-dac-owner, sqlite-readonly, sqlite-wal, readonly-archive, core-url)");
+console.log("check-invariants: PASS (single-dac-owner, sqlite-readonly, sqlite-wal, readonly-archive, core-url, no-shell-exec)");

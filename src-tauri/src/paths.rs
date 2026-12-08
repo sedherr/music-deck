@@ -59,6 +59,10 @@ pub fn covers_dir() -> String {
     join_sub(&index_root(), "covers")
 }
 
+pub fn move_journals_dir() -> PathBuf {
+    to_unc_path(&join_sub(&index_root(), "move_journals"))
+}
+
 pub fn packs_root() -> String {
     if let Some(v) = env_override("ABLETON_ROULETTE_PACKS") {
         return v;
@@ -89,14 +93,70 @@ pub fn stems_root() -> String {
     }
 }
 
+/// Resolves a path to a canonical comparison key by canonicalizing the deepest existing
+/// ancestor (resolving symlinks, Windows junctions, 8.3 aliases, and extended-path namespaces)
+/// and re-attaching any non-existing tail segments.
+fn resolve_identity_key(path: &str) -> String {
+    let unc = to_unc_path(path);
+    let mut tail: Vec<String> = Vec::new();
+    let mut cur = unc.as_path();
+    let base = loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            break canon;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => {
+                if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+                    tail.push(name.to_string());
+                }
+                cur = parent;
+            }
+            _ => break unc.clone(),
+        }
+    };
+    let mut resolved = base;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    normalize_compare_key(&resolved.to_string_lossy())
+}
+
+fn normalize_compare_key(p: &str) -> String {
+    let disp = display_path(p).replace('\\', "/");
+    let trimmed = disp.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn key_is_inside(path_key: &str, root_key: &str) -> bool {
+    if root_key.is_empty() || path_key.is_empty() {
+        return false;
+    }
+    path_key == root_key || path_key.starts_with(&format!("{root_key}/"))
+}
+
+/// True if `path` resolves inside `root` using canonical filesystem identity
+/// (protects against junctions, symlinks, and namespace differences).
 pub fn is_inside_root(path: &str, root: &str) -> bool {
-    let p = to_unc_path(path);
-    let s = p.to_string_lossy();
-    is_inside(&s, root)
+    if is_device_namespace(path) || is_device_namespace(root) {
+        return false;
+    }
+    let pk = resolve_identity_key(path);
+    let rk = resolve_identity_key(root);
+    key_is_inside(&pk, &rk)
+}
+
+fn is_device_namespace(path: &str) -> bool {
+    let t = path.trim().replace('/', "\\");
+    t.starts_with(r"\\.\")
 }
 
 /// Roots that must never be opened for writing:
-/// all configured user music library folders plus legacy/env raw & canonical archive roots.
+/// all configured user music library folders plus BOTH default raw/canonical archive roots
+/// AND any env overrides (defaults are always retained alongside overrides).
 pub fn read_only_roots() -> Vec<String> {
     let mut roots = Vec::new();
     let cfg = config::get();
@@ -106,15 +166,17 @@ pub fn read_only_roots() -> Vec<String> {
             roots.push(t);
         }
     }
+    roots.push(DEFAULT_RAW_ROOT.to_string());
+    roots.push(DEFAULT_CANONICAL_ROOT.to_string());
     if let Some(raw) = env_override("MUSIC_CORE_RAW_ROOT") {
-        roots.push(raw);
-    } else {
-        roots.push(DEFAULT_RAW_ROOT.to_string());
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(&raw)) {
+            roots.push(raw);
+        }
     }
     if let Some(canon) = env_override("MUSIC_CORE_CANONICAL_ROOT") {
-        roots.push(canon);
-    } else {
-        roots.push(DEFAULT_CANONICAL_ROOT.to_string());
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(&canon)) {
+            roots.push(canon);
+        }
     }
     roots
 }
@@ -187,8 +249,17 @@ fn normalize_posix(p: &str) -> String {
     }
 }
 
-/// Strips the `\\?\` prefix for display / comparison purposes.
+/// Strips the `\\?\` prefix for display / comparison purposes, reconstructing
+/// standard `\\server\share\...` UNC paths from `\\?\UNC\server\share\...`.
 pub fn display_path(p: &str) -> String {
+    if let Some(unc_rest) = p.strip_prefix(r"\\?\UNC\").or_else(|| p.strip_prefix(r"\\?\unc\")) {
+        let norm = if cfg!(windows) {
+            unc_rest.replace('/', "\\")
+        } else {
+            unc_rest.to_string()
+        };
+        return format!(r"\\{norm}");
+    }
     let stripped = p.strip_prefix(r"\\?\").unwrap_or(p);
     if cfg!(windows) {
         stripped.replace('/', "\\")
@@ -242,19 +313,67 @@ fn is_inside(path: &str, root: &str) -> bool {
     p == r || p.starts_with(&format!("{r}/"))
 }
 
-/// True if `path` lives under the configured raw or canonical music roots.
+/// True if `path` lives under any configured library folder or raw/canonical archive root,
+/// checked by both lexical normalization and resolved filesystem identity (catching junctions/symlinks).
 pub fn is_read_only_root(path: &str) -> bool {
+    if is_device_namespace(path) {
+        return true;
+    }
     let p = to_unc_path(path);
     let s = p.to_string_lossy();
-    read_only_roots().iter().any(|r| is_inside(&s, r))
+    let resolved_p = resolve_identity_key(path);
+    read_only_roots().iter().any(|r| {
+        is_inside(&s, r) || key_is_inside(&resolved_p, &resolve_identity_key(r))
+    })
 }
 
-/// Refuses write targets inside the read-only media roots.
+/// Refuses write targets inside the read-only media roots or device namespaces.
 pub fn assert_writable(path: &str) -> Result<PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("refusing to write to empty path".into());
+    }
+    if is_device_namespace(path) {
+        return Err(format!("refusing to write to Win32 device namespace: {path}"));
+    }
     if is_read_only_root(path) {
         return Err(format!("refusing to write inside read-only media root: {path}"));
     }
     Ok(to_unc_path(path))
+}
+
+/// Validates a dedicated writable ingestion root:
+/// - must be an absolute, non-device path
+/// - must not be inside or equal to any read-only archive root (lexical or resolved identity)
+/// - must not be an ancestor of any read-only archive root (e.g. `D:\` containing `D:\Music`)
+pub fn validate_ingest_root(root: &str) -> Result<PathBuf, String> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return Err("Ingestion folder is not configured".into());
+    }
+    if is_device_namespace(trimmed) {
+        return Err(format!("Ingestion folder cannot use device namespace: {trimmed}"));
+    }
+    let unc = to_unc_path(trimmed);
+    if !unc.is_absolute() {
+        return Err(format!("Ingestion folder must be an absolute path: {trimmed}"));
+    }
+    if is_read_only_root(trimmed) {
+        return Err(format!(
+            "Ingestion folder cannot be inside a read-only archive root: {trimmed}"
+        ));
+    }
+    let root_lex = normalize_compare_key(&unc.to_string_lossy());
+    let root_res = resolve_identity_key(trimmed);
+    for ro in read_only_roots() {
+        let ro_lex = normalize_compare_key(&to_unc_path(&ro).to_string_lossy());
+        let ro_res = resolve_identity_key(&ro);
+        if key_is_inside(&ro_lex, &root_lex) || key_is_inside(&ro_res, &root_res) {
+            return Err(format!(
+                "Ingestion folder ({trimmed}) cannot contain read-only archive root ({ro})"
+            ));
+        }
+    }
+    Ok(unc)
 }
 
 /// Opens a file strictly for reading via its `\\?\` path.
@@ -287,5 +406,17 @@ mod tests {
         assert!(is_read_only_root(r"d:/music_canonical/y"));
         assert!(!is_read_only_root(r"D:\Music_Index\telemetry.sqlite"));
         assert!(assert_writable(r"D:\Music\x").is_err());
+        assert!(assert_writable(r"\\.\PhysicalDrive0").is_err());
+    }
+
+    #[test]
+    fn unc_display_and_ingest_root_validation() {
+        assert_eq!(display_path(r"\\?\UNC\nas\share\a.flac"), r"\\nas\share\a.flac");
+        assert!(validate_ingest_root(r"D:\Music").is_err());
+        assert!(validate_ingest_root(r"D:\Music\Sub").is_err());
+        assert!(validate_ingest_root(r"D:\Music_Canonical").is_err());
+        assert!(validate_ingest_root(r"D:\").is_err());
+        assert!(validate_ingest_root(r"\\.\pipe\foo").is_err());
+        assert!(validate_ingest_root(r"D:\Music_Ingest").is_ok());
     }
 }

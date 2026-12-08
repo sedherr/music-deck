@@ -37,12 +37,25 @@ dirs = "5"
 walkdir = "2"
 lofty = "0.21"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+url = "2"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"
 # `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
 # console when the release binary is built with the GUI subsystem.
-windows = { version = "0.58", features = ["Media", "Media_Playback", "Foundation", "Win32_Foundation", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.58", features = [
+    "Media",
+    "Media_Playback",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(not(windows))'.dependencies]
 cpal = "0.15"
