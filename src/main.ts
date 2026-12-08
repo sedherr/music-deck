@@ -204,16 +204,23 @@ const scout = new ScoutView({
 scout.mount($("#view-scout"));
 store.sub("radio-seed", () => selectTab(tabs[2]));
 
-const settings = new SettingsController((issueCount) => {
-  const hasUpdate = Boolean(store.updateInfo?.update_available);
-  settingsDot.hidden = issueCount === 0 && !hasUpdate;
-  settingsBtn.title =
-    issueCount > 0
-      ? `Settings & Diagnostics (${issueCount} notices) · ${formatChord(keymap.get("open_settings"))}`
-      : hasUpdate
-        ? `Update available (${store.updateInfo?.latest_version}) · Settings`
-        : `Settings & Diagnostics (${formatChord(keymap.get("open_settings"))})`;
-});
+const settings = new SettingsController(
+  (issueCount) => {
+    const hasUpdate = Boolean(store.updateInfo?.update_available);
+    settingsDot.hidden = issueCount === 0 && !hasUpdate;
+    settingsBtn.title =
+      issueCount > 0
+        ? `Settings & Diagnostics (${issueCount} notices) · ${formatChord(keymap.get("open_settings"))}`
+        : hasUpdate
+          ? `Update available (${store.updateInfo?.latest_version}) · Settings`
+          : `Settings & Diagnostics (${formatChord(keymap.get("open_settings"))})`;
+  },
+  async (tracks) => {
+    const ids = tracks.map((t) => t.id);
+    const plName = await library.appendToCurrentPlaylist(ids);
+    return plName ? `"${plName}"` : null;
+  },
+);
 
 const onboarding = new OnboardingModal();
 
@@ -1386,7 +1393,7 @@ async function boot() {
   let shellBatchAction: string | null = null;
   let shellBatchIds: string[] = [];
 
-  const flushShellOpenBatch = () => {
+  const flushShellOpenBatch = async () => {
     const action = shellBatchAction;
     const ids = shellBatchIds;
     shellBatchAction = null;
@@ -1399,10 +1406,15 @@ async function boot() {
       library.openDrawer("queue");
       toast(`Playing ${ids.length} track${ids.length === 1 ? "" : "s"}`);
     } else if (action === "enqueue") {
-      enqueueAfterCurrent(ids);
       if (tabs[0].getAttribute("aria-selected") !== "true") selectTab(tabs[0]);
-      library.openDrawer("queue");
-      toast(`Queued ${ids.length} track${ids.length === 1 ? "" : "s"} up next`);
+      const plName = await library.appendToCurrentPlaylist(ids);
+      if (plName) {
+        toast(`Added ${ids.length} track${ids.length === 1 ? "" : "s"} to "${plName}"`);
+      } else {
+        enqueueAfterCurrent(ids);
+        library.openDrawer("queue");
+        toast(`Queued ${ids.length} track${ids.length === 1 ? "" : "s"} up next`);
+      }
     }
   };
 

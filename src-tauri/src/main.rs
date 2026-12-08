@@ -109,6 +109,7 @@ fn main() {
             commands::list_tracks,
             commands::list_scenes,
             commands::list_playlists,
+            commands::append_playlist_tracks,
             commands::list_recently_played,
             commands::load_cover_atlas,
             commands::load_umap_points,

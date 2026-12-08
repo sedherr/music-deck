@@ -514,6 +514,7 @@ export interface Playlist {
   name: string;
   track_ids: string[];
   unresolved: number;
+  extra_tracks?: Track[];
 }
 
 export interface SearchHit {
@@ -609,6 +610,8 @@ export const api = {
   listTracks: () => backend.call<Track[]>("list_tracks"),
   listScenes: () => backend.call<Record<string, unknown>[]>("list_scenes"),
   listPlaylists: () => backend.call<Playlist[]>("list_playlists"),
+  appendPlaylistTracks: (playlistId: string, items: [string, string][]) =>
+    backend.call<number>("append_playlist_tracks", { playlistId, items }),
   listRecentlyPlayed: (limit = 250) => backend.call<RecentPlayItem[]>("list_recently_played", { limit }),
   loadCoverAtlas: (atlasId: number, mip?: 0 | 1 | 2) =>
     backend.call<ArrayBuffer>("load_cover_atlas", { atlasId, mip: mip ?? null }),
@@ -1642,7 +1645,7 @@ function createPreviewBackend(): Backend {
     generate_core_token: (): string =>
       Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
-      current_version: "0.5.2",
+      current_version: "0.5.3",
       latest_version: null,
       update_available: false,
       can_auto_install: false,
@@ -1736,6 +1739,7 @@ function createPreviewBackend(): Backend {
       detail: "Browser preview — context menu requires the desktop app",
     }),
     take_pending_shell_open: () => null,
+    append_playlist_tracks: () => 0,
   };
 
   return {

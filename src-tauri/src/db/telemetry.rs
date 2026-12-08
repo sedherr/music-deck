@@ -173,6 +173,15 @@ CREATE TABLE IF NOT EXISTS scout_mutes (
     created_at   TEXT NOT NULL,
     PRIMARY KEY (kind, name_norm)
 );
+
+CREATE TABLE IF NOT EXISTS playlist_additions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id TEXT NOT NULL,
+    track_id    TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    added_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_additions_pl ON playlist_additions(playlist_id, id);
 "#;
 
 fn now() -> String {
@@ -744,6 +753,57 @@ impl Telemetry {
         self.conn
             .query_row("SELECT MAX(fetched_at) FROM scout_items", [], |r| r.get(0))
             .map_err(|e| e.to_string())
+    }
+
+    pub fn append_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        items: &[(String, String)],
+    ) -> Result<usize, String> {
+        let ts = now();
+        let mut inserted = 0usize;
+        for (track_id, path) in items {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM playlist_additions WHERE playlist_id = ?1 AND lower(path) = lower(?2)",
+                    params![playlist_id, path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO playlist_additions (playlist_id, track_id, path, added_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![playlist_id, track_id, path, ts],
+                )
+                .map_err(|e| e.to_string())?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
+    pub fn list_playlist_additions(&self) -> Result<HashMap<String, Vec<(String, String)>>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT playlist_id, track_id, path FROM playlist_additions ORDER BY id ASC")
+            .map_err(|e| e.to_string())?;
+        let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            out.entry(row.0).or_default().push((row.1, row.2));
+        }
+        Ok(out)
     }
 
     pub fn probe_write(&self, run_id: &str, seq: usize) -> rusqlite::Result<()> {

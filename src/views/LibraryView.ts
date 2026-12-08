@@ -1021,11 +1021,52 @@ export class LibraryView {
   private async loadPlaylists() {
     try {
       this.playlists = await api.listPlaylists();
+      for (const pl of this.playlists) {
+        for (const ext of pl.extra_tracks ?? []) {
+          if (!store.byId.has(ext.id)) store.byId.set(ext.id, ext);
+        }
+      }
     } catch (e) {
       this.playlists = [];
       toast(`foobar2000 playlists unavailable: ${e}`, "error");
     }
     this.renderRail();
+    if (this.playlistSel && this.playlistSel !== RECENT_PLAYLIST_ID) {
+      this.recompute(true);
+    }
+  }
+
+  /** Appends track IDs to the currently selected Playlist (foobar2000 enqueue behavior) and persists them. */
+  async appendToCurrentPlaylist(ids: string[]): Promise<string | null> {
+    if (!this.playlistSel || this.playlistSel === RECENT_PLAYLIST_ID) return null;
+    const pl = this.playlists.find((p) => p.id === this.playlistSel);
+    if (!pl || !ids.length) return null;
+
+    const existing = new Set(pl.track_ids);
+    const toAdd: string[] = [];
+    const pairs: [string, string][] = [];
+    for (const id of ids) {
+      if (!existing.has(id)) {
+        existing.add(id);
+        pl.track_ids.push(id);
+        toAdd.push(id);
+        const t = store.byId.get(id);
+        if (t?.path) pairs.push([id, t.path]);
+      }
+    }
+    if (pairs.length) {
+      await api.appendPlaylistTracks(pl.id, pairs).catch(() => {});
+    }
+    // Clear sub-filters so the newly added tracks are guaranteed visible in the playlist table.
+    this.facetSel = this.artistSel = this.albumSel = null;
+    this.bpmMin = this.bpmMax = null;
+    this.camelotKey = null;
+    this.unplayedOnly = false;
+    this.renderRail();
+    this.recompute(true);
+    const firstNew = toAdd[0] ?? ids[0];
+    if (firstNew) this.snapToTrackInView(firstNew);
+    return pl.name;
   }
 
   private async loadRecentPlays() {

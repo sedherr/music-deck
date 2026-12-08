@@ -156,7 +156,47 @@ pub fn list_scenes(state: State<'_, AppState>) -> R<Vec<Value>> {
 #[tauri::command]
 pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<Playlist>> {
     let index = state.with_catalog(|c| c.path_index())?;
-    playlists::import(&index)
+    let mut pls = playlists::import(&index)?;
+    let additions = state
+        .with_telemetry(|t| t.list_playlist_additions())
+        .unwrap_or_default();
+
+    for pl in &mut pls {
+        let Some(added) = additions.get(&pl.id) else {
+            continue;
+        };
+        let mut existing: std::collections::HashSet<String> = pl.track_ids.iter().cloned().collect();
+        for (_saved_tid, saved_path) in added {
+            let norm = crate::db::catalog::normalize_key(saved_path);
+            if let Some(cat_id) = index.get(&norm) {
+                if existing.insert(cat_id.clone()) {
+                    pl.track_ids.push(cat_id.clone());
+                }
+            } else {
+                let unc = crate::paths::to_unc_path(saved_path);
+                if unc.is_file() {
+                    let ext = build_external_track(saved_path);
+                    if existing.insert(ext.id.clone()) {
+                        pl.track_ids.push(ext.id.clone());
+                        if let Ok(mut map) = state.external_tracks.lock() {
+                            map.insert(ext.id.clone(), ext.clone());
+                        }
+                        pl.extra_tracks.push(ext);
+                    }
+                }
+            }
+        }
+    }
+    Ok(pls)
+}
+
+#[tauri::command]
+pub fn append_playlist_tracks(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    items: Vec<(String, String)>,
+) -> R<usize> {
+    state.with_telemetry(|t| t.append_playlist_tracks(&playlist_id, &items))
 }
 
 #[tauri::command]

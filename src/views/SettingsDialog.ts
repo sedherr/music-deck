@@ -80,9 +80,14 @@ export class SettingsController {
   private recordingTarget: { kind: "window"; id: ActionId } | { kind: "global"; id: "previous" | "toggle" | "next" } | null =
     null;
   private onIssueCount: (count: number) => void;
+  private onTracksMoved?: (tracks: Track[]) => Promise<string | null>;
 
-  constructor(onIssueCount: (count: number) => void) {
+  constructor(
+    onIssueCount: (count: number) => void,
+    onTracksMoved?: (tracks: Track[]) => Promise<string | null>,
+  ) {
     this.onIssueCount = onIssueCount;
+    this.onTracksMoved = onTracksMoved;
 
     this.dialog = document.createElement("dialog");
     this.dialog.id = "settings-dialog";
@@ -624,7 +629,7 @@ export class SettingsController {
                      this.moveConfirming
                        ? `<div class="move-confirm-bar">
                             <div class="move-confirm-text">Move <strong>${mp.ready_count}</strong> file${mp.ready_count === 1 ? "" : "s"} (${fmtBytes(mp.total_bytes)}) into <code>${esc(mp.destination_root)}</code> and remove empty source folders? Existing library files will never be overwritten.</div>
-                            <label class="move-queue-opt"><input type="checkbox" id="set-move-queue-after" ${this.moveQueueAfter ? "checked" : ""} /> Queue moved tracks in Now Playing</label>
+                            <label class="move-queue-opt"><input type="checkbox" id="set-move-queue-after" ${this.moveQueueAfter ? "checked" : ""} /> Add moved tracks to current playlist (or Queue)</label>
                             <div class="settings-row-inline">
                               <button type="button" id="set-move-confirm" class="settings-btn settings-btn-primary" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Moving files…" : "Confirm Move"}</button>
                               <button type="button" id="set-move-cancel" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Cancel</button>
@@ -868,17 +873,22 @@ export class SettingsController {
         this.movePreview = null;
         this.lastMovedPairs = res.moved_pairs ?? [];
         this.lastMovedTracks = res.moved_tracks ?? [];
+        let addedTarget: string | null = null;
         if (this.lastMovedTracks.length) {
           for (const t of this.lastMovedTracks) store.byId.set(t.id, t);
           if (this.moveQueueAfter) {
-            enqueueAfterCurrent(this.lastMovedTracks.map((t) => t.id));
+            addedTarget = this.onTracksMoved ? await this.onTracksMoved(this.lastMovedTracks) : null;
+            if (!addedTarget) {
+              enqueueAfterCurrent(this.lastMovedTracks.map((t) => t.id));
+              addedTarget = "Queue";
+            }
           }
         }
         if (res.failed > 0) {
           toast(`Moved ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else if (this.lastMovedPairs.length) {
           const snapshot = this.lastMovedPairs.slice();
-          const qNote = this.moveQueueAfter && this.lastMovedTracks.length ? " & queued up next" : "";
+          const qNote = addedTarget ? ` & added to ${addedTarget}` : "";
           toastAction({
             message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${qNote}`,
             onUndo: () => void runUndoLastMove(snapshot),
@@ -1316,7 +1326,7 @@ export class SettingsController {
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.2")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.3")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
               updStageLabel
                 ? esc(updStageLabel)

@@ -32,6 +32,8 @@ pub struct Playlist {
     pub name: String,
     pub track_ids: Vec<String>,
     pub unresolved: usize,
+    #[serde(default)]
+    pub extra_tracks: Vec<super::catalog::Track>,
 }
 
 fn is_guidish(s: &str) -> bool {
@@ -130,6 +132,7 @@ pub fn import(path_index: &HashMap<String, String>) -> Result<Vec<Playlist>, Str
                     name: if name.is_empty() { "Untitled".into() } else { name },
                     track_ids,
                     unresolved,
+                    extra_tracks: Vec::new(),
                 });
             }
         }
@@ -179,7 +182,7 @@ pub fn import(path_index: &HashMap<String, String>) -> Result<Vec<Playlist>, Str
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Playlist".into());
                 let id = format!("m3u:{}", normalize_key(&p.to_string_lossy()));
-                out.push(Playlist { id, name, track_ids, unresolved });
+                out.push(Playlist { id, name, track_ids, unresolved, extra_tracks: Vec::new() });
             }
         }
     }
