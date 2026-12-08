@@ -2003,6 +2003,13 @@ pub async fn preview_move_to_library(
         .map_err(|e| format!("preview join failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveExecuteResponse {
+    #[serde(flatten)]
+    pub result: MoveExecuteResult,
+    pub moved_tracks: Vec<Track>,
+}
+
 #[tauri::command]
 pub async fn execute_move_to_library(
     app: AppHandle,
@@ -2010,7 +2017,7 @@ pub async fn execute_move_to_library(
     sources: Vec<String>,
     destination_root: String,
     template: String,
-) -> R<MoveExecuteResult> {
+) -> R<MoveExecuteResponse> {
     let tpl_save = template.clone();
     let res = tokio::task::spawn_blocking(move || file_ops::execute_move(&sources, &destination_root, &template))
         .await
@@ -2021,6 +2028,28 @@ pub async fn execute_move_to_library(
     if !tpl_save.trim().is_empty() && cfg.move_template != tpl_save.trim() {
         cfg.move_template = tpl_save.trim().to_string();
         let _ = crate::config::save(cfg.clone());
+    }
+
+    // Build instant playable Track entries for moved audio files so they can be queued
+    // immediately while music-core / standalone indexer updates in the background.
+    let mut moved_tracks = Vec::new();
+    for pair in &res.moved_pairs {
+        let p = std::path::Path::new(&pair.to);
+        let is_audio = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                let low = e.to_ascii_lowercase();
+                shell_menu::CONTEXT_AUDIO_EXTS.iter().any(|x| *x == low)
+            })
+            .unwrap_or(false);
+        if is_audio {
+            let t = build_external_track(&pair.to);
+            if let Ok(mut map) = state.external_tracks.lock() {
+                map.insert(t.id.clone(), t.clone());
+            }
+            moved_tracks.push(t);
+        }
     }
 
     // Automatically trigger incremental sync / library rescan so moved files appear immediately.
@@ -2039,7 +2068,10 @@ pub async fn execute_move_to_library(
             });
         }
     }
-    Ok(res)
+    Ok(MoveExecuteResponse {
+        result: res,
+        moved_tracks,
+    })
 }
 
 #[tauri::command]

@@ -9,6 +9,7 @@ import { formatChord, keymap } from "./keymap";
 import {
   codecLabel,
   dispatchMediaKey,
+  enqueueAfterCurrent,
   fmtRate,
   fmtTime,
   initStoreEvents,
@@ -1394,11 +1395,14 @@ async function boot() {
     if (!action || !ids.length) return;
     if (action === "play") {
       void playFrom(ids, 0);
+      if (tabs[0].getAttribute("aria-selected") !== "true") selectTab(tabs[0]);
+      library.openDrawer("queue");
       toast(`Playing ${ids.length} track${ids.length === 1 ? "" : "s"}`);
     } else if (action === "enqueue") {
-      store.queue = [...store.queue, ...ids];
-      store.emit("queue");
-      toast(`Added ${ids.length} track${ids.length === 1 ? "" : "s"} to current playlist`);
+      enqueueAfterCurrent(ids);
+      if (tabs[0].getAttribute("aria-selected") !== "true") selectTab(tabs[0]);
+      library.openDrawer("queue");
+      toast(`Queued ${ids.length} track${ids.length === 1 ? "" : "s"} up next`);
     }
   };
 

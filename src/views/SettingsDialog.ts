@@ -13,6 +13,7 @@ import {
   type ShellMenuStatus,
   type StemCacheStats,
   type TailscaleStatus,
+  type Track,
 } from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
 import {
@@ -25,9 +26,11 @@ import {
 } from "../keymap";
 import {
   codecLabel,
+  enqueueAfterCurrent,
   fmtRate,
   installAvailableUpdate,
   loadLibrary,
+  playFrom,
   reconnectDaemon,
   setFollowPlaying,
   setRowHeight,
@@ -68,7 +71,9 @@ export class SettingsController {
   private moveTemplate = "";
   private movePreview: MovePreviewResult | null = null;
   private moveConfirming = false;
+  private moveQueueAfter = true;
   private lastMovedPairs: MovedPair[] = [];
+  private lastMovedTracks: Track[] = [];
   private moveBusy = false;
   private tailscaleStatus: TailscaleStatus | null = null;
   private showCoreToken = false;
@@ -619,6 +624,7 @@ export class SettingsController {
                      this.moveConfirming
                        ? `<div class="move-confirm-bar">
                             <div class="move-confirm-text">Move <strong>${mp.ready_count}</strong> file${mp.ready_count === 1 ? "" : "s"} (${fmtBytes(mp.total_bytes)}) into <code>${esc(mp.destination_root)}</code> and remove empty source folders? Existing library files will never be overwritten.</div>
+                            <label class="move-queue-opt"><input type="checkbox" id="set-move-queue-after" ${this.moveQueueAfter ? "checked" : ""} /> Queue moved tracks in Now Playing</label>
                             <div class="settings-row-inline">
                               <button type="button" id="set-move-confirm" class="settings-btn settings-btn-primary" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Moving files…" : "Confirm Move"}</button>
                               <button type="button" id="set-move-cancel" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Cancel</button>
@@ -637,7 +643,10 @@ export class SettingsController {
             this.lastMovedPairs.length
               ? `<div class="move-undo-bar">
                    <span>Last move: <strong>${this.lastMovedPairs.length}</strong> file${this.lastMovedPairs.length === 1 ? "" : "s"} moved into library.</span>
-                   <button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>
+                   <div class="settings-row-inline">
+                     ${this.lastMovedTracks.length ? `<button type="button" id="set-move-play-now" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Play Now</button>` : ""}
+                     <button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>
+                   </div>
                  </div>`
               : ""
           }
@@ -832,6 +841,15 @@ export class SettingsController {
       this.moveConfirming = false;
       this.renderBody();
     });
+    body.querySelector<HTMLInputElement>("#set-move-queue-after")?.addEventListener("change", (e) => {
+      this.moveQueueAfter = (e.target as HTMLInputElement).checked;
+    });
+    body.querySelector("#set-move-play-now")?.addEventListener("click", () => {
+      if (!this.lastMovedTracks.length) return;
+      for (const t of this.lastMovedTracks) store.byId.set(t.id, t);
+      void playFrom(this.lastMovedTracks.map((t) => t.id), 0);
+      this.close();
+    });
     body.querySelector("#set-move-undo")?.addEventListener("click", () => {
       void runUndoLastMove(this.lastMovedPairs);
     });
@@ -849,12 +867,20 @@ export class SettingsController {
         this.moveSources = [];
         this.movePreview = null;
         this.lastMovedPairs = res.moved_pairs ?? [];
+        this.lastMovedTracks = res.moved_tracks ?? [];
+        if (this.lastMovedTracks.length) {
+          for (const t of this.lastMovedTracks) store.byId.set(t.id, t);
+          if (this.moveQueueAfter) {
+            enqueueAfterCurrent(this.lastMovedTracks.map((t) => t.id));
+          }
+        }
         if (res.failed > 0) {
           toast(`Moved ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else if (this.lastMovedPairs.length) {
           const snapshot = this.lastMovedPairs.slice();
+          const qNote = this.moveQueueAfter && this.lastMovedTracks.length ? " & queued up next" : "";
           toastAction({
-            message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${res.pruned_dirs ? ` & cleaned ${res.pruned_dirs} empty folder${res.pruned_dirs === 1 ? "" : "s"}` : ""}`,
+            message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${qNote}`,
             onUndo: () => void runUndoLastMove(snapshot),
           });
         } else {
@@ -1290,7 +1316,7 @@ export class SettingsController {
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.1")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.2")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
               updStageLabel
                 ? esc(updStageLabel)

@@ -75,9 +75,12 @@ fn main() {
                 let _ = win.set_focus();
             }
             if let Some(payload) = shell_menu::parse_cli_open_args(&args) {
-                let st = app.state::<AppState>();
-                let resolved = commands::resolve_shell_open_inner(&st, &payload);
-                let _ = app.emit("shell://open-paths", resolved);
+                let app_h = app.clone();
+                std::thread::spawn(move || {
+                    let st = app_h.state::<AppState>();
+                    let resolved = commands::resolve_shell_open_inner(&st, &payload);
+                    let _ = app_h.emit("shell://open-paths", resolved);
+                });
             }
         }))
         .plugin(tauri_plugin_dialog::init())
