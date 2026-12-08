@@ -1528,6 +1528,10 @@ export class LibraryView {
     this.renderRail();
     if (this.playlistSel === res.playlist_id || !res.summary) {
       this.recompute(true);
+      if (res.inserted_count > 0 && this.rows.length > 0) {
+        const firstNewIdx = Math.max(0, this.rows.length - res.inserted_count);
+        this.table.scrollToIndex(firstNewIdx, false);
+      }
     }
   }
 
@@ -1646,6 +1650,38 @@ export class LibraryView {
       pl.id,
       { op: "permanent_sort", ordered_entry_ids: orderedIds },
       { undoMessage: `Saved sorted order to "${pl.name}"` },
+    );
+    if (res) {
+      this.playlistSortKey = null;
+      this.playlistSortDir = 1;
+      this.renderHeader();
+      this.recompute(true);
+    }
+  }
+
+  private async sortPlaylistByTrackOrder(pl: PlaylistSummary) {
+    const detail = this.playlistDetails.get(pl.id);
+    const entries = detail?.entries;
+    if (!entries || entries.length < 2) return;
+    const sorted = entries
+      .map((e, i) => ({ e, t: e.track_id ? store.byId.get(e.track_id) ?? null : null, i }))
+      .sort((a, b) => {
+        if (!a.t && !b.t) return a.i - b.i;
+        if (!a.t) return 1;
+        if (!b.t) return -1;
+        return (
+          collator.compare(a.t.album_artist ?? a.t.artist, b.t.album_artist ?? b.t.artist) ||
+          collator.compare(a.t.album, b.t.album) ||
+          (a.t.track_no ?? 0) - (b.t.track_no ?? 0) ||
+          collator.compare(a.t.title, b.t.title) ||
+          a.i - b.i
+        );
+      });
+    const orderedIds = sorted.map((x) => x.e.entry_id);
+    const res = await this.runPlaylistMutation(
+      pl.id,
+      { op: "permanent_sort", ordered_entry_ids: orderedIds },
+      { undoMessage: `Sorted "${pl.name}" by album & track #` },
     );
     if (res) {
       this.playlistSortKey = null;
@@ -2755,9 +2791,12 @@ export class LibraryView {
     this.menu.append(subTrigger);
 
     if (activePl) {
-      if (this.canReorderInTable()) {
-        item("Move Up in Playlist", () => void this.nudgeSelectedInPlaylist(-1), { hint: "Alt+↑" });
-        item("Move Down in Playlist", () => void this.nudgeSelectedInPlaylist(1), { hint: "Alt+↓" });
+      if (activePl.capabilities.can_reorder && this.rows.length > 1) {
+        item(
+          "Sort Playlist by Album / Track #",
+          () => void this.sortPlaylistByTrackOrder(activePl),
+          { hint: "permanent" },
+        );
       }
       item(
         multi ? `Remove ${count.toLocaleString()} from "${activePl.name}"` : `Remove from "${activePl.name}"`,

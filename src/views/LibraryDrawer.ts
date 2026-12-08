@@ -37,7 +37,7 @@ function matchPct(score: number | null | undefined): string {
 
 export class LibraryDrawer {
   readonly el: HTMLElement;
-  private tab: DrawerTab = uiPrefs.load().drawerTab === "inspector" ? "inspector" : "queue";
+  private tab: DrawerTab = uiPrefs.load().drawerTab === "queue" ? "queue" : "inspector";
   private open = uiPrefs.load().drawerOpen;
   private inspectedId: string | null = null;
   private onFilterPill: (kind: FilterPillKind, value: string) => void;

@@ -215,7 +215,7 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   followPlaying: true,
   rowHeight: 26,
   drawerOpen: false,
-  drawerTab: "queue",
+  drawerTab: "inspector",
   drawerWidth: 312,
   railWidth: 256,
   surpriseScope: "library",
