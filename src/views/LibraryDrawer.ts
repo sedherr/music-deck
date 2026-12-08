@@ -76,8 +76,8 @@ export class LibraryDrawer {
     this.el.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-tabs" role="tablist" aria-label="Drawer panels">
-          <button type="button" role="tab" class="dtab" data-dtab="queue" aria-selected="true">Queue <span class="dtab-count" id="dq-count"></span></button>
-          <button type="button" role="tab" class="dtab" data-dtab="inspector" aria-selected="false">Inspector</button>
+          <button type="button" role="tab" class="dtab" data-dtab="inspector" aria-selected="true">Inspector</button>
+          <button type="button" role="tab" class="dtab" data-dtab="queue" aria-selected="false">Queue <span class="dtab-count" id="dq-count"></span></button>
         </div>
         <button type="button" class="ibtn drawer-close" id="drawer-close" aria-label="Close drawer" title="Close drawer (Ctrl+])">✕</button>
       </div>

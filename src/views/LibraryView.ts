@@ -1687,7 +1687,8 @@ export class LibraryView {
       this.playlistSortKey = null;
       this.playlistSortDir = 1;
       this.renderHeader();
-      this.recompute(true);
+      this.recompute(false);
+      if (this.rows.length > 0) this.table.scrollToIndex(0, false);
     }
   }
 
