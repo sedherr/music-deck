@@ -111,3 +111,21 @@ test("Track B layout guard: .view must remain position:absolute inset:0 with no 
   assert.match(viewRules[0][1], /position:\s*absolute/, ".view must stay position: absolute");
   assert.match(viewRules[0][1], /inset:\s*0/, ".view must stay inset: 0");
 });
+
+test("Phase 3: playlist overlay, default order, projected-key multi-select, pointer-capture drag, lifecycle, and context menu", () => {
+  const lv = read("src/views/LibraryView.ts");
+  const tel = read("src-tauri/src/db/telemetry.rs");
+  const pm = read("src/views/PropertiesModal.ts");
+
+  assert.match(tel, /PRAGMA foreign_keys=ON/, "telemetry.rs must enforce PRAGMA foreign_keys=ON");
+  assert.match(lv, /aria-multiselectable/, "LibraryView viewport must declare aria-multiselectable");
+  assert.match(lv, /selectedKeys\s*=\s*new Set/, "LibraryView must track projected selectedKeys");
+  assert.match(lv, /DRAG_THRESHOLD_PX\s*=\s*6/, "Drag threshold must be >= 6px");
+  assert.match(lv, /this\.viewport\.setPointerCapture/, "Drag must capture pointer on stable viewport, not recycled row");
+  assert.match(lv, /pointercancel/, "Drag must cancel on pointercancel");
+  assert.match(lv, /lostpointercapture/, "Drag must cancel on lostpointercapture");
+  assert.match(lv, /Reset to playlist order/, "Temporary playlist sort must offer 1-click reset to stored order");
+  assert.match(lv, /destroy\s*\(\)/, "LibraryView must expose explicit destroy() lifecycle teardown");
+  assert.match(lv, /revealInFileManager/, "Context menu must wire Open Containing Folder to revealInFileManager");
+  assert.match(pm, /inspectTrackProperties/, "PropertiesModal must lazily probe track properties via IPC");
+});

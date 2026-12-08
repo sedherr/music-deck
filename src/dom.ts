@@ -136,14 +136,16 @@ export const isEditableTarget = (el: EventTarget | null): boolean =>
   el instanceof HTMLElement &&
   el.matches('input:not([type="range"]):not([type="checkbox"]), textarea, select, [contenteditable], [role="combobox"], [role="listbox"]');
 
+export type FocusTarget = HTMLElement | (() => void) | null;
+
 export interface EscapeStack {
-  push(id: string, close: () => void, restoreFocus?: HTMLElement | null): void;
+  push(id: string, close: () => void, restoreFocus?: FocusTarget): void;
   remove(id: string): void;
   has(id: string): boolean;
 }
 
 export function createEscapeStack(): EscapeStack {
-  const stack: { id: string; close: () => void; restoreFocus?: HTMLElement | null }[] = [];
+  const stack: { id: string; close: () => void; restoreFocus?: FocusTarget }[] = [];
   window.addEventListener(
     "keydown",
     (e) => {
@@ -152,14 +154,16 @@ export function createEscapeStack(): EscapeStack {
       e.stopImmediatePropagation();
       const top = stack.pop()!;
       top.close();
-      if (top.restoreFocus && top.restoreFocus.isConnected) {
+      if (typeof top.restoreFocus === "function") {
+        top.restoreFocus();
+      } else if (top.restoreFocus && top.restoreFocus.isConnected) {
         top.restoreFocus.focus({ preventScroll: true });
       }
     },
     { capture: true },
   );
   return {
-    push(id: string, close: () => void, restoreFocus?: HTMLElement | null) {
+    push(id: string, close: () => void, restoreFocus?: FocusTarget) {
       const i = stack.findIndex((x) => x.id === id);
       if (i >= 0) stack.splice(i, 1);
       stack.push({ id, close, restoreFocus });

@@ -182,7 +182,13 @@ const syncDrawerBtn = (open: boolean) => {
   drawerBtn.classList.toggle("is-active", open);
 };
 
-const library = new LibraryView({ onDrawerOpenChange: syncDrawerBtn });
+const library = new LibraryView({
+  onDrawerOpenChange: syncDrawerBtn,
+  onShowInGalaxy: (trackId) => {
+    selectTab(tabs[1]);
+    galaxy.focusTrack(trackId);
+  },
+});
 library.mount($("#view-library"));
 syncDrawerBtn(library.isDrawerOpen());
 
@@ -217,8 +223,13 @@ const settings = new SettingsController(
   },
   async (tracks) => {
     const ids = tracks.map((t) => t.id);
-    const plName = await library.appendToCurrentPlaylist(ids);
-    return plName ? `"${plName}"` : null;
+    try {
+      const res = await library.appendToCurrentPlaylist(ids);
+      return res && res.inserted > 0 ? `"${res.name}"` : null;
+    } catch (e) {
+      toast(`Failed to append moved tracks to playlist: ${e}`, "error");
+      return null;
+    }
   },
 );
 
@@ -1423,13 +1434,21 @@ async function boot() {
       toast(`Playing ${ids.length} track${ids.length === 1 ? "" : "s"}`);
     } else if (action === "enqueue") {
       if (tabs[0].getAttribute("aria-selected") !== "true") selectTab(tabs[0]);
-      const plName = await library.appendToCurrentPlaylist(ids);
-      if (plName) {
-        toast(`Added ${ids.length} track${ids.length === 1 ? "" : "s"} to "${plName}"`);
-      } else {
-        enqueueAfterCurrent(ids);
-        library.openDrawer("queue");
-        toast(`Queued ${ids.length} track${ids.length === 1 ? "" : "s"} up next`);
+      try {
+        const res = await library.appendToCurrentPlaylist(ids);
+        if (res) {
+          if (res.inserted > 0) {
+            toast(`Added ${res.inserted} track${res.inserted === 1 ? "" : "s"} to "${res.name}"`);
+          } else {
+            toast(`No new tracks added to "${res.name}"`);
+          }
+        } else {
+          enqueueAfterCurrent(ids);
+          library.openDrawer("queue");
+          toast(`Queued ${ids.length} track${ids.length === 1 ? "" : "s"} up next`);
+        }
+      } catch (e) {
+        toast(`Failed to append to playlist: ${e}`, "error");
       }
     }
   };

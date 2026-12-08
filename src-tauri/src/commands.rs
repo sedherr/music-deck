@@ -15,7 +15,7 @@ use crate::audio::radio::{
 };
 use crate::core_client::{CoreClient, CoreStatus, SearchHit};
 use crate::db::catalog::{Catalog, Track, UmapPoint};
-use crate::db::playlists::{self, Playlist};
+use crate::db::playlists::{self, PlaylistDetail, PlaylistMutationOp, PlaylistMutationResult, PlaylistSummary};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
 use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
@@ -95,6 +95,53 @@ impl AppState {
         f(g.as_ref().expect("telemetry"))
     }
 
+    /// Runs `f` with mutable access to the single telemetry writer connection (for `BEGIN IMMEDIATE` transactions).
+    pub fn with_telemetry_mut<T>(&self, f: impl FnOnce(&mut Telemetry) -> R<T>) -> R<T> {
+        let mut g = self.telemetry.lock().map_err(|_| "telemetry lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Telemetry::open()?);
+        }
+        f(g.as_mut().expect("telemetry"))
+    }
+
+    /// Returns a cloned snapshot of the cached normalized-path -> track_id catalog index.
+    pub fn cached_path_index(&self) -> R<std::collections::HashMap<String, String>> {
+        if let Ok(g) = self.path_index.lock() {
+            if let Some(ref map) = *g {
+                return Ok(map.clone());
+            }
+        }
+        let map = self.with_catalog(|c| c.path_index())?;
+        if let Ok(mut g) = self.path_index.lock() {
+            *g = Some(map.clone());
+        }
+        Ok(map)
+    }
+
+    /// Resolves a non-catalog file locator into the live `external_tracks` registry if the file exists.
+    pub fn resolve_external_locator(&self, locator: &str) -> Option<Track> {
+        let stripped = locator.trim().strip_prefix("file://").unwrap_or(locator.trim());
+        if stripped.is_empty() {
+            return None;
+        }
+        let display = crate::paths::display_path(stripped);
+        let ext_id = format!("ext:{}", blake3::hash(norm_match_path(&display).as_bytes()).to_hex());
+        if let Ok(map) = self.external_tracks.lock() {
+            if let Some(existing) = map.get(&ext_id) {
+                return Some(existing.clone());
+            }
+        }
+        let unc = crate::paths::to_unc_path(&display);
+        if !unc.is_file() {
+            return None;
+        }
+        let ext = build_external_track(&display);
+        if let Ok(mut map) = self.external_tracks.lock() {
+            map.insert(ext.id.clone(), ext.clone());
+        }
+        Some(ext)
+    }
+
     /// Drops cached SQLite handles and path index so the next command reopens updated data.
     pub fn reload_databases(&self) {
         if let Ok(mut g) = self.catalog.lock() {
@@ -167,49 +214,418 @@ pub fn list_scenes(state: State<'_, AppState>) -> R<Vec<Value>> {
 }
 
 #[tauri::command]
-pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<Playlist>> {
-    let index = state.with_catalog(|c| c.path_index())?;
-    let mut pls = playlists::import(&index)?;
-    let additions = state
-        .with_telemetry(|t| t.list_playlist_additions())
-        .unwrap_or_default();
-
-    for pl in &mut pls {
-        let Some(added) = additions.get(&pl.id) else {
-            continue;
-        };
-        let mut existing: std::collections::HashSet<String> = pl.track_ids.iter().cloned().collect();
-        for (_saved_tid, saved_path) in added {
-            let norm = crate::db::catalog::normalize_key(saved_path);
-            if let Some(cat_id) = index.get(&norm) {
-                if existing.insert(cat_id.clone()) {
-                    pl.track_ids.push(cat_id.clone());
-                }
-            } else {
-                let unc = crate::paths::to_unc_path(saved_path);
-                if unc.is_file() {
-                    let ext = build_external_track(saved_path);
-                    if existing.insert(ext.id.clone()) {
-                        pl.track_ids.push(ext.id.clone());
-                        if let Ok(mut map) = state.external_tracks.lock() {
-                            map.insert(ext.id.clone(), ext.clone());
-                        }
-                        pl.extra_tracks.push(ext);
-                    }
-                }
-            }
-        }
-    }
-    Ok(pls)
+pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<PlaylistSummary>> {
+    let index = state.cached_path_index().unwrap_or_default();
+    let sources = playlists::discover_sources()?;
+    state.with_telemetry_mut(|t| playlists::list_playlists(t, &sources, &index))
 }
 
 #[tauri::command]
-pub fn append_playlist_tracks(
+pub fn get_playlist(state: State<'_, AppState>, id: String) -> R<PlaylistDetail> {
+    let index = state.cached_path_index().unwrap_or_default();
+    let sources = playlists::discover_sources()?;
+    let mut resolve_ext = |loc: &str| state.resolve_external_locator(loc);
+    state.with_telemetry_mut(|t| playlists::get_playlist(t, &id, &sources, &index, &mut resolve_ext))
+}
+
+#[tauri::command]
+pub fn create_playlist(state: State<'_, AppState>, name: String) -> R<PlaylistSummary> {
+    state.with_telemetry_mut(|t| playlists::create_playlist(t, &name))
+}
+
+#[tauri::command]
+pub fn mutate_playlist(
     state: State<'_, AppState>,
-    playlist_id: String,
-    items: Vec<(String, String)>,
-) -> R<usize> {
-    state.with_telemetry(|t| t.append_playlist_tracks(&playlist_id, &items))
+    id: String,
+    expected_revision: i64,
+    request_id: String,
+    op: PlaylistMutationOp,
+) -> R<PlaylistMutationResult> {
+    let index = state.cached_path_index().unwrap_or_default();
+    let sources = playlists::discover_sources()?;
+    let mut resolve_ext = |loc: &str| state.resolve_external_locator(loc);
+    state.with_telemetry_mut(|t| {
+        playlists::mutate_playlist(
+            t,
+            &id,
+            expected_revision,
+            &request_id,
+            op,
+            &sources,
+            &index,
+            &mut resolve_ext,
+        )
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RevealResult {
+    pub revealed: usize,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+pub fn reveal_in_file_manager(paths: Vec<String>) -> R<RevealResult> {
+    let mut seen = std::collections::HashSet::new();
+    let mut revealed = 0usize;
+    let mut errors = Vec::new();
+    for raw in paths {
+        let stripped = raw.trim().strip_prefix("file://").unwrap_or(raw.trim());
+        if stripped.is_empty() {
+            continue;
+        }
+        let display = crate::paths::display_path(stripped);
+        let key = norm_match_path(&display);
+        if !seen.insert(key) {
+            continue;
+        }
+        let unc = crate::paths::to_unc_path(&display);
+        match crate::os_shell::reveal_in_file_manager(&unc) {
+            Ok(()) => revealed += 1,
+            Err(e) => errors.push(format!("{display}: {e}")),
+        }
+    }
+    Ok(RevealResult { revealed, errors })
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct InspectTrackInput {
+    pub track_id: Option<String>,
+    pub locator: Option<String>,
+    pub cue_locator: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectedTrackProperties {
+    pub track_id: Option<String>,
+    pub display_path: String,
+    pub exists: bool,
+    pub resolution: String,
+    pub file_size_bytes: Option<u64>,
+    pub modified_at: Option<String>,
+    pub codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_no: Option<u32>,
+    pub disc_no: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+    pub comment: Option<String>,
+    pub cue_locator: Option<String>,
+    pub cue_start_sample: Option<i64>,
+    pub cue_end_sample: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackPropertiesSummary {
+    pub total_entries: usize,
+    pub unique_files: usize,
+    pub existing_files: usize,
+    pub missing_files: usize,
+    pub total_size_bytes: u64,
+    pub total_duration_ms: u64,
+    pub unique_folders: usize,
+    pub codecs: std::collections::HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackPropertiesReport {
+    pub items: Vec<InspectedTrackProperties>,
+    pub summary: TrackPropertiesSummary,
+}
+
+#[tauri::command]
+pub async fn inspect_track_properties(
+    state: State<'_, AppState>,
+    items: Vec<InspectTrackInput>,
+) -> R<TrackPropertiesReport> {
+    // Snapshot catalog/external metadata before spawning blocking filesystem/tag probe.
+    let mut resolved_inputs: Vec<(InspectTrackInput, Option<Track>, String)> = Vec::with_capacity(items.len());
+    for input in items {
+        let track = input.track_id.as_deref().and_then(|id| lookup(&state, id).ok());
+        let resolution = match (&input.track_id, &track) {
+            (Some(id), Some(_)) if id.starts_with("ext:") => "external".to_string(),
+            (Some(_), Some(_)) => "catalog".to_string(),
+            _ => "missing".to_string(),
+        };
+        resolved_inputs.push((input, track, resolution));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::probe::Probe;
+        use lofty::tag::{Accessor, ItemKey};
+
+        let mut out = Vec::with_capacity(resolved_inputs.len());
+        let mut unique_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut unique_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut codecs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut existing_files = 0usize;
+        let mut missing_files = 0usize;
+        let mut total_size_bytes = 0u64;
+        let mut total_duration_ms = 0u64;
+
+        // Cache per-file filesystem/lofty probe results so multiple CUE splits don't re-probe the same file.
+        struct FileProbe {
+            exists: bool,
+            size: Option<u64>,
+            modified_at: Option<String>,
+            codec: Option<String>,
+            sample_rate: Option<u32>,
+            bit_depth: Option<u8>,
+            channels: Option<u8>,
+            bitrate_kbps: Option<u32>,
+            duration_ms: Option<u64>,
+            title: Option<String>,
+            artist: Option<String>,
+            album: Option<String>,
+            album_artist: Option<String>,
+            track_no: Option<u32>,
+            disc_no: Option<u32>,
+            year: Option<u32>,
+            genre: Option<String>,
+            comment: Option<String>,
+            error: Option<String>,
+        }
+        let mut probe_cache: std::collections::HashMap<String, FileProbe> = std::collections::HashMap::new();
+
+        for (input, cat_track, resolution) in resolved_inputs {
+            let raw_path = cat_track
+                .as_ref()
+                .map(|t| t.path.clone())
+                .or(input.locator.clone())
+                .unwrap_or_default();
+            let stripped = raw_path.trim().strip_prefix("file://").unwrap_or(raw_path.trim());
+            let display_path = crate::paths::display_path(stripped);
+            let norm = norm_match_path(&display_path);
+            let is_new_file = !norm.is_empty() && unique_files.insert(norm.clone());
+
+            let probe = probe_cache.entry(norm.clone()).or_insert_with(|| {
+                if display_path.is_empty() {
+                    return FileProbe {
+                        exists: false,
+                        size: None,
+                        modified_at: None,
+                        codec: None,
+                        sample_rate: None,
+                        bit_depth: None,
+                        channels: None,
+                        bitrate_kbps: None,
+                        duration_ms: None,
+                        title: None,
+                        artist: None,
+                        album: None,
+                        album_artist: None,
+                        track_no: None,
+                        disc_no: None,
+                        year: None,
+                        genre: None,
+                        comment: None,
+                        error: Some("No file path".to_string()),
+                    };
+                }
+                let unc = crate::paths::to_unc_path(&display_path);
+                let meta = match std::fs::metadata(&unc) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return FileProbe {
+                            exists: false,
+                            size: None,
+                            modified_at: None,
+                            codec: None,
+                            sample_rate: None,
+                            bit_depth: None,
+                            channels: None,
+                            bitrate_kbps: None,
+                            duration_ms: None,
+                            title: None,
+                            artist: None,
+                            album: None,
+                            album_artist: None,
+                            track_no: None,
+                            disc_no: None,
+                            year: None,
+                            genre: None,
+                            comment: None,
+                            error: Some(e.to_string()),
+                        };
+                    }
+                };
+                let size = Some(meta.len());
+                let modified_at = meta
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                let ext_codec = unc
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_uppercase());
+
+                match Probe::open(&unc).and_then(|p| p.read()) {
+                    Ok(tagged) => {
+                        let props = tagged.properties();
+                        let dur = props.duration().as_millis() as u64;
+                        let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+                        FileProbe {
+                            exists: true,
+                            size,
+                            modified_at,
+                            codec: ext_codec,
+                            sample_rate: props.sample_rate(),
+                            bit_depth: props.bit_depth(),
+                            channels: props.channels(),
+                            bitrate_kbps: props.audio_bitrate(),
+                            duration_ms: if dur > 0 { Some(dur) } else { None },
+                            title: tag.and_then(|t| t.title().map(|s| s.into_owned())).filter(|s| !s.is_empty()),
+                            artist: tag.and_then(|t| t.artist().map(|s| s.into_owned())).filter(|s| !s.is_empty()),
+                            album: tag.and_then(|t| t.album().map(|s| s.into_owned())).filter(|s| !s.is_empty()),
+                            album_artist: tag
+                                .and_then(|t| t.get_string(&ItemKey::AlbumArtist).map(|s| s.to_string()))
+                                .filter(|s| !s.is_empty()),
+                            track_no: tag.and_then(|t| t.track()),
+                            disc_no: tag.and_then(|t| t.disk()),
+                            year: tag.and_then(|t| t.year()),
+                            genre: tag.and_then(|t| t.genre().map(|s| s.into_owned())).filter(|s| !s.is_empty()),
+                            comment: tag.and_then(|t| t.comment().map(|s| s.into_owned())).filter(|s| !s.is_empty()),
+                            error: None,
+                        }
+                    }
+                    Err(e) => FileProbe {
+                        exists: true,
+                        size,
+                        modified_at,
+                        codec: ext_codec,
+                        sample_rate: None,
+                        bit_depth: None,
+                        channels: None,
+                        bitrate_kbps: None,
+                        duration_ms: None,
+                        title: None,
+                        artist: None,
+                        album: None,
+                        album_artist: None,
+                        track_no: None,
+                        disc_no: None,
+                        year: None,
+                        genre: None,
+                        comment: None,
+                        error: Some(format!("Tag probe unavailable: {e}")),
+                    },
+                }
+            });
+
+            if is_new_file {
+                if probe.exists {
+                    existing_files += 1;
+                    total_size_bytes = total_size_bytes.saturating_add(probe.size.unwrap_or(0));
+                } else {
+                    missing_files += 1;
+                }
+                if let Some(parent) = std::path::Path::new(&display_path).parent() {
+                    let pstr = norm_match_path(&parent.to_string_lossy());
+                    if !pstr.is_empty() {
+                        unique_folders.insert(pstr);
+                    }
+                }
+            }
+
+            let codec = cat_track
+                .as_ref()
+                .and_then(|t| t.codec.clone())
+                .or_else(|| probe.codec.clone());
+            if let Some(ref c) = codec {
+                *codecs.entry(c.to_ascii_uppercase()).or_insert(0) += 1;
+            }
+            let duration_ms = cat_track
+                .as_ref()
+                .and_then(|t| t.duration_ms.filter(|&d| d > 0).map(|d| d as u64))
+                .or(probe.duration_ms);
+            total_duration_ms = total_duration_ms.saturating_add(duration_ms.unwrap_or(0));
+
+            out.push(InspectedTrackProperties {
+                track_id: input.track_id.or_else(|| cat_track.as_ref().map(|t| t.id.clone())),
+                display_path,
+                exists: probe.exists,
+                resolution,
+                file_size_bytes: probe.size,
+                modified_at: probe.modified_at.clone(),
+                codec,
+                sample_rate: cat_track
+                    .as_ref()
+                    .and_then(|t| t.sample_rate.map(|v| v as u32))
+                    .or(probe.sample_rate),
+                bit_depth: cat_track
+                    .as_ref()
+                    .and_then(|t| t.bit_depth.map(|v| v as u8))
+                    .or(probe.bit_depth),
+                channels: cat_track
+                    .as_ref()
+                    .and_then(|t| t.channels.map(|v| v as u8))
+                    .or(probe.channels),
+                bitrate_kbps: probe.bitrate_kbps,
+                duration_ms,
+                title: cat_track
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| probe.title.clone()),
+                artist: cat_track
+                    .as_ref()
+                    .map(|t| t.artist.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| probe.artist.clone()),
+                album: cat_track
+                    .as_ref()
+                    .map(|t| t.album.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| probe.album.clone()),
+                album_artist: cat_track
+                    .as_ref()
+                    .and_then(|t| t.album_artist.clone())
+                    .or_else(|| probe.album_artist.clone()),
+                track_no: cat_track
+                    .as_ref()
+                    .and_then(|t| t.track_no.filter(|&n| n > 0).map(|n| n as u32))
+                    .or(probe.track_no),
+                disc_no: probe.disc_no,
+                year: cat_track
+                    .as_ref()
+                    .and_then(|t| t.year.filter(|&y| y > 0).map(|y| y as u32))
+                    .or(probe.year),
+                genre: cat_track
+                    .as_ref()
+                    .and_then(|t| t.genre.clone())
+                    .or_else(|| probe.genre.clone()),
+                comment: probe.comment.clone(),
+                cue_locator: input.cue_locator,
+                cue_start_sample: cat_track.as_ref().and_then(|t| t.cue_start_sample),
+                cue_end_sample: cat_track.as_ref().and_then(|t| t.cue_end_sample),
+                error: probe.error.clone(),
+            });
+        }
+
+        let summary = TrackPropertiesSummary {
+            total_entries: out.len(),
+            unique_files: unique_files.len(),
+            existing_files,
+            missing_files,
+            total_size_bytes,
+            total_duration_ms,
+            unique_folders: unique_folders.len(),
+            codecs,
+        };
+        TrackPropertiesReport { items: out, summary }
+    })
+    .await
+    .map_err(|e| format!("inspect task failed: {e}"))
 }
 
 #[tauri::command]

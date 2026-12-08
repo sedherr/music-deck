@@ -52,6 +52,10 @@ export class LibraryDrawer {
   private qViewH = 0;
   private qCountEl!: HTMLElement;
   private qClearBtn!: HTMLButtonElement;
+  private qResizeObserver!: ResizeObserver;
+  private qDropLine!: HTMLElement;
+  private unsubs: (() => void)[] = [];
+  private abortCtrl = new AbortController();
 
   // Inspector
   private inspBody!: HTMLElement;
@@ -101,18 +105,58 @@ export class LibraryDrawer {
     this.qSpacer.className = "vlist-spacer";
     this.qLayer = document.createElement("div");
     this.qLayer.className = "vlist-layer";
-    this.qViewport.append(this.qSpacer, this.qLayer);
+    this.qDropLine = document.createElement("div");
+    this.qDropLine.className = "drag-insert-line";
+    this.qDropLine.hidden = true;
+    this.qViewport.append(this.qSpacer, this.qLayer, this.qDropLine);
 
     this.bindEvents();
-    store.addEventListener("daemon", () => {
-      if (store.daemon.status === "online") {
-        this.neighborCache.clear();
-        if (this.open && this.tab === "inspector") this.refreshInspector(true);
-      }
-    });
+    this.unsubs.push(
+      store.sub("daemon", () => {
+        if (store.daemon.status === "online") {
+          this.neighborCache.clear();
+          if (this.open && this.tab === "inspector") this.refreshInspector(true);
+        }
+      }),
+    );
     this.syncVisibility();
     this.syncTabs();
     this.refreshQueue();
+  }
+
+  destroy() {
+    this.abortCtrl.abort();
+    this.qResizeObserver?.disconnect();
+    if (this.qRaf) {
+      cancelAnimationFrame(this.qRaf);
+      this.qRaf = 0;
+    }
+    this.neighborRunner.cancelAll();
+    for (const u of this.unsubs) u();
+    this.unsubs = [];
+  }
+
+  /** Returns the live queue drop rect when the Queue tab is visible. */
+  getQueueDropRect(): DOMRect | null {
+    if (!this.open || this.tab !== "queue") return null;
+    const r = this.qViewport.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? r : null;
+  }
+
+  /** Computes the insertion index in `store.queue` for a viewport `clientY` during drag-and-drop. */
+  queueInsertIndexAt(clientY: number, cachedRect: DOMRect): number {
+    const relY = clientY - cachedRect.top + this.qViewport.scrollTop;
+    return Math.max(0, Math.min(store.queue.length, Math.round(relY / QUEUE_ROW_H)));
+  }
+
+  setQueueDropIndicator(insertIndex: number | null) {
+    this.qViewport.classList.toggle("is-drop-target", insertIndex !== null);
+    if (insertIndex === null) {
+      this.qDropLine.hidden = true;
+      return;
+    }
+    this.qDropLine.hidden = false;
+    this.qDropLine.style.transform = `translateY(${insertIndex * QUEUE_ROW_H}px)`;
   }
 
   private bindEvents() {
@@ -126,11 +170,13 @@ export class LibraryDrawer {
     this.el.querySelector("#dq-locate")?.addEventListener("click", () => this.scrollQueueToPlaying());
     this.qClearBtn.addEventListener("click", () => clearUpcomingQueue());
 
-    this.qViewport.addEventListener("scroll", () => this.scheduleQueuePaint(), { passive: true });
-    new ResizeObserver(() => {
+    const sig = this.abortCtrl.signal;
+    this.qViewport.addEventListener("scroll", () => this.scheduleQueuePaint(), { passive: true, signal: sig });
+    this.qResizeObserver = new ResizeObserver(() => {
       this.qViewH = this.qViewport.clientHeight;
       this.scheduleQueuePaint();
-    }).observe(this.qViewport);
+    });
+    this.qResizeObserver.observe(this.qViewport);
 
     this.qViewport.addEventListener("click", (e) => {
       const target = e.target as HTMLElement;
@@ -156,21 +202,23 @@ export class LibraryDrawer {
       if (Number.isInteger(idx)) void jumpToQueueIndex(idx);
     });
 
-    store.sub("queue", () => this.refreshQueue());
-    store.sub("tracks", () => {
-      this.refreshQueue();
-      this.refreshInspector(true);
-    });
-    store.sub("tracks-meta", () => this.refreshInspector(true));
-    store.sub("prefs", () => this.refreshInspector(true));
-    store.sub("nowplaying", () => {
-      this.refreshQueue();
-      this.refreshInspector(true);
-    });
-    store.sub("omakase-jump", () => {
-      if (this.open) this.setTab("inspector");
-      this.refreshInspector(true);
-    });
+    this.unsubs.push(
+      store.sub("queue", () => this.refreshQueue()),
+      store.sub("tracks", () => {
+        this.refreshQueue();
+        this.refreshInspector(true);
+      }),
+      store.sub("tracks-meta", () => this.refreshInspector(true)),
+      store.sub("prefs", () => this.refreshInspector(true)),
+      store.sub("nowplaying", () => {
+        this.refreshQueue();
+        this.refreshInspector(true);
+      }),
+      store.sub("omakase-jump", () => {
+        if (this.open) this.setTab("inspector");
+        this.refreshInspector(true);
+      }),
+    );
   }
 
   isOpen(): boolean {

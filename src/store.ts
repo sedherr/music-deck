@@ -56,6 +56,7 @@ class Store extends EventTarget {
   ephemeralTrack: { id: string; title: string; artist: string; album: string } | null = null;
   queue: string[] = [];
   queueIndex = -1;
+  queueRevision = 0;
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
   optionalCols = uiPrefs.load().optionalCols;
@@ -211,12 +212,39 @@ export async function playFrom(ids: string[], index: number): Promise<void> {
 
 /** Inserts `ids` right after the current queue position (and re-arms gapless next). */
 export function enqueueAfterCurrent(ids: string[]) {
+  if (!ids.length) return;
   if (store.queueIndex < 0) {
     void playFrom(ids, 0);
     return;
   }
   store.queue.splice(store.queueIndex + 1, 0, ...ids);
+  store.queueRevision += 1;
   syncQueueNext();
+  store.emit("queue");
+}
+
+/** Appends `ids` to the end of the queue without interrupting playback. */
+export function appendToQueue(ids: string[]) {
+  if (!ids.length) return;
+  store.queue.push(...ids);
+  store.queueRevision += 1;
+  if (store.queueIndex >= 0) syncQueueNext();
+  store.emit("queue");
+}
+
+/** Inserts `ids` at a specific queue index (`null` = end), never displacing the active playing item. */
+export function insertIntoQueueAt(ids: string[], beforeIndex: number | null) {
+  if (!ids.length) return;
+  const at =
+    beforeIndex == null
+      ? store.queue.length
+      : Math.max(0, Math.min(store.queue.length, beforeIndex));
+  store.queue.splice(at, 0, ...ids);
+  if (store.queueIndex >= 0 && at <= store.queueIndex) {
+    store.queueIndex += ids.length;
+  }
+  store.queueRevision += 1;
+  if (store.queueIndex >= 0) syncQueueNext();
   store.emit("queue");
 }
 

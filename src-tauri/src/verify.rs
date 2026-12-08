@@ -431,12 +431,12 @@ fn gate4_live_catalog_playlists_and_core() -> Value {
     let albums_pop = tracks.iter().filter(|t| !t.album.is_empty()).count();
     let atlases_pop = tracks.iter().filter(|t| t.atlas_id.is_some()).count();
 
-    let path_idx = cat.path_index().unwrap_or_default();
-    let pls = crate::db::playlists::import(&path_idx).unwrap_or_default();
+    let _ = cat.path_index().unwrap_or_default();
+    let pls = crate::db::playlists::discover_sources().unwrap_or_default();
     let telepath_count = pls
         .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("Telepath"))
-        .map(|p| p.track_ids.len())
+        .find(|p| p.default_name.eq_ignore_ascii_case("Telepath"))
+        .map(|p| p.entries.len())
         .unwrap_or(0);
 
     let sem_res = (|| -> Result<usize, String> {

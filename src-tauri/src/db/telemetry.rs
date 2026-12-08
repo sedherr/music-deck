@@ -182,6 +182,63 @@ CREATE TABLE IF NOT EXISTS playlist_additions (
     added_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_playlist_additions_pl ON playlist_additions(playlist_id, id);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id              TEXT PRIMARY KEY,
+    source_kind     TEXT NOT NULL DEFAULT 'native',
+    source_key      TEXT,
+    source_revision TEXT,
+    mode            TEXT NOT NULL DEFAULT 'native',
+    name_override   TEXT,
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    revision        INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_playlists_source
+    ON playlists(source_kind, source_key)
+    WHERE source_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    entry_id      TEXT PRIMARY KEY,
+    playlist_id   TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    ordinal       INTEGER NOT NULL,
+    locator       TEXT NOT NULL,
+    cue_locator   TEXT,
+    track_id_hint TEXT,
+    added_at      TEXT NOT NULL,
+    UNIQUE(playlist_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_items_pl ON playlist_items(playlist_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS playlist_mutations (
+    request_id      TEXT PRIMARY KEY,
+    playlist_id     TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    result_revision INTEGER NOT NULL,
+    response_json   TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_mutations_pl ON playlist_mutations(playlist_id, created_at);
+
+CREATE TABLE IF NOT EXISTS playlist_undo_log (
+    operation_id       TEXT PRIMARY KEY,
+    playlist_id        TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    resulting_revision INTEGER NOT NULL,
+    prior_revision     INTEGER NOT NULL,
+    prior_mode         TEXT NOT NULL,
+    prior_name         TEXT,
+    prior_hidden       INTEGER NOT NULL,
+    prior_items_json   TEXT NOT NULL,
+    created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_undo_pl ON playlist_undo_log(playlist_id, resulting_revision);
+
+CREATE TABLE IF NOT EXISTS playlist_migrations (
+    migration_key TEXT PRIMARY KEY,
+    migrated_at   TEXT NOT NULL,
+    summary_json  TEXT NOT NULL
+);
 "#;
 
 fn now() -> String {
@@ -204,7 +261,12 @@ impl Telemetry {
         let journal_mode: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(|e| format!("journal_mode=WAL: {e}"))?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+        if db_path != ":memory:" && !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(format!(
+                "telemetry.sqlite failed to enable WAL mode (got '{journal_mode}'); keep DB/WAL on a local filesystem"
+            ));
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
             .map_err(|e| e.to_string())?;
         conn.execute_batch(MIGRATIONS).map_err(|e| format!("telemetry migrate: {e}"))?;
         // Safe idempotent migration for existing telemetry.sqlite files missing start_ms/end_ms.
@@ -226,6 +288,14 @@ impl Telemetry {
                 .map_err(|e| format!("telemetry migrate end_ms: {e}"))?;
         }
         Ok(Self { conn, journal_mode })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     #[allow(dead_code)]

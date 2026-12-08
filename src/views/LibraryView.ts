@@ -1,14 +1,50 @@
 // Library tab: playlist rail + cover canvas | 3-column cascade | 120 FPS virtualized table.
+// Supports transactional playlist overlays, default stored playlist order, projected-key
+// multi-select, pointer-capture drag-and-drop, capability-driven context menus, and Properties modal.
 
-import { api, type Playlist, type RecentPlayItem, type Track } from "../api";
+import {
+  api,
+  type InspectTrackInput,
+  type PlaylistDetail,
+  type PlaylistEntry,
+  type PlaylistItemInput,
+  type PlaylistMutationOp,
+  type PlaylistMutationResult,
+  type PlaylistSummary,
+  type RecentPlayItem,
+  type Track,
+} from "../api";
 import { drawCover } from "../covers";
-import { bindPointerScrub, escapeStack, persistJson, ScrollMemory, uiPrefs } from "../dom";
+import {
+  bindPointerScrub,
+  createLatestRunner,
+  escapeStack,
+  isEditableTarget,
+  persistJson,
+  ScrollMemory,
+  uiPrefs,
+  type FocusTarget,
+} from "../dom";
 import { icons } from "../icons";
-import { codecLabel, enqueueAfterCurrent, fmtTime, playFrom, startRadioFromTrack, store, toast, toastAction } from "../store";
+import {
+  appendToQueue,
+  codecLabel,
+  enqueueAfterCurrent,
+  fmtTime,
+  insertIntoQueueAt,
+  playFrom,
+  startRadioFromTrack,
+  store,
+  toast,
+  toastAction,
+} from "../store";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
+import { PropertiesModal } from "./PropertiesModal";
 
 const CASCADE_ROW_H = 22;
 const OVERSCAN = 6;
+const DRAG_THRESHOLD_PX = 6;
+const EDGE_SCROLL_PX = 36;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", attrs: Record<string, string> = {}) => {
@@ -17,6 +53,13 @@ const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", attrs: Recor
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
   return el;
 };
+
+function newRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 // ---------------------------------------------------------------------------- VirtualList
 
@@ -32,6 +75,9 @@ export class VirtualList<T> {
   private pool: { el: HTMLElement; index: number }[] = [];
   private raf = 0;
   private viewH = 0;
+  private ro: ResizeObserver;
+  private onScroll: () => void;
+  private destroyed = false;
 
   constructor(
     readonly viewport: HTMLElement,
@@ -41,11 +87,24 @@ export class VirtualList<T> {
   ) {
     viewport.classList.add("vlist");
     viewport.append(this.spacer, this.layer);
-    viewport.addEventListener("scroll", () => this.schedule(), { passive: true });
-    new ResizeObserver(() => {
+    this.onScroll = () => this.schedule();
+    viewport.addEventListener("scroll", this.onScroll, { passive: true });
+    this.ro = new ResizeObserver(() => {
       this.viewH = viewport.clientHeight;
       this.schedule();
-    }).observe(viewport);
+    });
+    this.ro.observe(viewport);
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.ro.disconnect();
+    this.viewport.removeEventListener("scroll", this.onScroll);
+    if (this.raf) {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
   }
 
   setItems(items: T[], keepScroll = false) {
@@ -92,18 +151,19 @@ export class VirtualList<T> {
   }
 
   private schedule() {
+    if (this.destroyed) return;
     if (!this.raf) {
       this.raf = requestAnimationFrame(() => {
         this.raf = 0;
-        this.paint();
+        if (!this.destroyed) this.paint();
       });
     }
   }
 
   private paint() {
-    const h = this.viewH || this.viewport.clientHeight;
+    const vh = this.viewH || this.viewport.clientHeight;
     const first = Math.max(0, Math.floor(this.viewport.scrollTop / this.rowH) - OVERSCAN);
-    const want = Math.ceil(h / this.rowH) + OVERSCAN * 2;
+    const want = Math.ceil(vh / this.rowH) + OVERSCAN * 2;
     if (this.pool.length < want) {
       while (this.pool.length < want) {
         const el = this.create();
@@ -138,9 +198,18 @@ export class VirtualList<T> {
   }
 }
 
-// ---------------------------------------------------------------------------- columns
+// ---------------------------------------------------------------------------- columns & projected rows
 
 type ColKey = "artist" | "track_no" | "title" | "album" | "year" | "format" | "bpm" | "key" | "dr" | "rate" | "duration";
+
+interface ProjectedRow {
+  /** Projected identity: playlist `entry_id` inside playlists, `track.id` in Library, unique key in Recently Played. */
+  key: string;
+  trackId: string | null;
+  track: Track | null;
+  entry?: PlaylistEntry;
+  ordinal?: number;
+}
 
 interface ColDef {
   key: ColKey;
@@ -148,8 +217,8 @@ interface ColDef {
   width: string;
   optional?: boolean;
   end?: boolean;
-  sort?: (t: Track) => string | number | null;
-  text: (t: Track) => string;
+  sort?: (r: ProjectedRow) => string | number | null;
+  text: (r: ProjectedRow) => string;
 }
 
 const formatOf = (t: Track) => {
@@ -159,17 +228,72 @@ const formatOf = (t: Track) => {
 };
 
 const COLS: ColDef[] = [
-  { key: "artist", label: "Artist", width: "minmax(130px, 1.3fr)", sort: (t) => t.artist, text: (t) => t.artist },
-  { key: "track_no", label: "#", width: "42px", end: true, sort: (t) => t.track_no, text: (t) => (t.track_no ? String(t.track_no) : "") },
-  { key: "title", label: "Title", width: "minmax(180px, 2.2fr)", sort: (t) => t.title, text: (t) => t.title },
-  { key: "album", label: "Album", width: "minmax(140px, 1.6fr)", sort: (t) => t.album, text: (t) => t.album },
-  { key: "year", label: "Date", width: "56px", end: true, sort: (t) => t.year, text: (t) => (t.year ? String(t.year) : "") },
-  { key: "format", label: "Format", width: "96px", sort: (t) => formatOf(t), text: formatOf },
-  { key: "bpm", label: "BPM", width: "56px", end: true, optional: true, sort: (t) => t.bpm, text: (t) => (t.bpm ? t.bpm.toFixed(1) : "") },
-  { key: "key", label: "Key", width: "48px", optional: true, sort: (t) => t.musical_key, text: (t) => t.musical_key ?? "" },
-  { key: "dr", label: "DR", width: "44px", end: true, optional: true, sort: (t) => t.dr, text: (t) => (t.dr != null ? `DR${Math.round(t.dr)}` : "") },
+  { key: "artist", label: "Artist", width: "minmax(130px, 1.3fr)", sort: (r) => r.track?.artist ?? "", text: (r) => r.track?.artist ?? "—" },
+  {
+    key: "track_no",
+    label: "#",
+    width: "42px",
+    end: true,
+    sort: (r) => r.track?.track_no ?? null,
+    text: (r) => (r.track?.track_no ? String(r.track.track_no) : r.ordinal != null ? String(r.ordinal + 1) : ""),
+  },
+  {
+    key: "title",
+    label: "Title",
+    width: "minmax(180px, 2.2fr)",
+    sort: (r) => r.track?.title ?? r.entry?.display_name ?? "",
+    text: (r) => r.track?.title ?? r.entry?.display_name ?? "(Missing file)",
+  },
+  {
+    key: "album",
+    label: "Album",
+    width: "minmax(140px, 1.6fr)",
+    sort: (r) => r.track?.album ?? "",
+    text: (r) => (r.track ? r.track.album : r.entry?.resolution === "missing" ? "[Missing]" : ""),
+  },
+  { key: "year", label: "Date", width: "56px", end: true, sort: (r) => r.track?.year ?? null, text: (r) => (r.track?.year ? String(r.track.year) : "") },
+  {
+    key: "format",
+    label: "Format",
+    width: "96px",
+    sort: (r) => (r.track ? formatOf(r.track) : ""),
+    text: (r) => (r.track ? formatOf(r.track) : "MISSING"),
+  },
+  {
+    key: "bpm",
+    label: "BPM",
+    width: "56px",
+    end: true,
+    optional: true,
+    sort: (r) => r.track?.bpm ?? null,
+    text: (r) => (r.track?.bpm ? r.track.bpm.toFixed(1) : ""),
+  },
+  {
+    key: "key",
+    label: "Key",
+    width: "48px",
+    optional: true,
+    sort: (r) => r.track?.musical_key ?? null,
+    text: (r) => r.track?.musical_key ?? "",
+  },
+  {
+    key: "dr",
+    label: "DR",
+    width: "44px",
+    end: true,
+    optional: true,
+    sort: (r) => r.track?.dr ?? null,
+    text: (r) => (r.track?.dr != null ? `DR${Math.round(r.track.dr)}` : ""),
+  },
   { key: "rate", label: "", width: "58px", text: () => "" },
-  { key: "duration", label: "Length", width: "98px", end: true, sort: (t) => t.duration_ms, text: (t) => fmtTime(t.duration_ms) },
+  {
+    key: "duration",
+    label: "Length",
+    width: "98px",
+    end: true,
+    sort: (r) => r.track?.duration_ms ?? null,
+    text: (r) => (r.track ? fmtTime(r.track.duration_ms) : "—"),
+  },
 ];
 
 type FacetMode = "genre" | "scene" | "label";
@@ -204,14 +328,60 @@ interface CascadeItem {
   count: number;
 }
 
+interface ActiveDragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  active: boolean;
+  draggedRows: ProjectedRow[];
+  canReorderSelf: boolean;
+  sourcePlaylistId: string | null;
+  sourcePlaylistRev: number;
+  viewportRect: DOMRect;
+  railTargets: { id: string; name: string; rect: DOMRect; el: HTMLElement }[];
+  queueRect: DOMRect | null;
+  hoverRailId: string | null;
+  hoverQueueIndex: number | null;
+  hoverSelfInsertIndex: number | null;
+  scrollRaf: number;
+}
+
+export interface AppendPlaylistOutcome {
+  name: string;
+  inserted: number;
+  skipped: number;
+}
+
 const albumKey = (t: Track) => `${t.album}␟${t.album_artist ?? t.artist}`;
+
+function toPlaylistItemInput(r: ProjectedRow): PlaylistItemInput | null {
+  if (r.entry?.locator) {
+    return {
+      locator: r.entry.locator,
+      cue_locator: r.entry.cue_locator,
+      track_id_hint: r.trackId,
+    };
+  }
+  if (r.track?.path) {
+    return {
+      locator: r.track.path,
+      cue_locator: r.track.cue_start_sample != null ? String(r.track.cue_start_sample) : null,
+      track_id_hint: r.track.id,
+    };
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------- view
 
 export class LibraryView {
   readonly el = h("section", "library", { "aria-label": "Library" });
 
-  private playlists: Playlist[] = [];
+  private playlists: PlaylistSummary[] = [];
+  private playlistDetails = new Map<string, PlaylistDetail>();
+  private playlistLoadRunner = createLatestRunner();
   private recentPlays: RecentPlayItem[] = [];
   private smartCrates: SmartCrate[] = smartCratesStore.load().items;
   private activeCrateId: string | null = null;
@@ -226,28 +396,59 @@ export class LibraryView {
   private bpmMax: number | null = null;
   private camelotKey: string | null = null;
   private unplayedOnly = false;
-  private sortKey: ColKey | null = (uiPrefs.load().sortKey as ColKey | null) ?? null;
-  private sortDir: 1 | -1 = uiPrefs.load().sortDir === -1 ? -1 : 1;
-  private selectedId: string | null = null;
-  private rows: Track[] = [];
+
+  // Library sort (persisted) vs Playlist temporary sort (defaults to null = exact stored order).
+  private librarySortKey: ColKey | null = (uiPrefs.load().sortKey as ColKey | null) ?? null;
+  private librarySortDir: 1 | -1 = uiPrefs.load().sortDir === -1 ? -1 : 1;
+  private playlistSortKey: ColKey | null = null;
+  private playlistSortDir: 1 | -1 = 1;
+
+  // Projected-key multi-select state
+  private rows: ProjectedRow[] = [];
+  private keyToIndex = new Map<string, number>();
+  private selectedKeys = new Set<string>();
+  private anchorKey: string | null = null;
+  private focusKey: string | null = null;
+  private projectionRev = 0;
+
   private gemScore = new Map<string, number>();
   private scrollMemory = new ScrollMemory();
   private lastFilterSig = "";
+
+  // Drag-and-drop state
+  private drag: ActiveDragState | null = null;
+  private suppressNextClick = false;
+  private dragInsertLine = h("div", "drag-insert-line", { hidden: "" });
+  private dragGhost = h("div", "drag-ghost", { hidden: "" });
+
+  // Lifecycle & overlays
+  private abortCtrl = new AbortController();
+  private unsubs: (() => void)[] = [];
+  private unbindSplitter?: () => void;
+  private propertiesModal = new PropertiesModal();
 
   private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Library, Smart Crates, and Playlists" });
   private coverCanvas = h("canvas", "rail-cover-canvas", { width: "232", height: "232", "aria-hidden": "true" });
   private coverMeta = h("div", "rail-cover-meta");
   private head = h("table", "lib-head");
   private headRow = h("tr");
-  private viewport = h("div", "lib-viewport", { tabindex: "0", role: "grid", "aria-label": "Tracks" });
+  private viewport = h("div", "lib-viewport", {
+    tabindex: "0",
+    role: "grid",
+    "aria-label": "Tracks",
+    "aria-multiselectable": "true",
+  });
   private status = h("div", "lib-status");
-  private statusCount = h("span", "lib-status-count");
+  private statusCount = h("span", "lib-status-count num-tabular");
   private statusChips = h("div", "lib-status-chips");
+  private statusActions = h("div", "lib-status-actions");
   private saveCrateBtn = h("button", "status-save-crate", { type: "button", title: "Save active filter as a pinned Smart Crate" });
   private cratePopover = h("div", "crate-popover", { role: "dialog", "aria-label": "Save Smart Crate", hidden: "" });
   private cratePopoverTrigger: HTMLElement | null = null;
   private menu = h("div", "ctxmenu", { role: "menu", hidden: "" });
-  private table: VirtualList<Track>;
+  private submenu = h("div", "ctxmenu ctx-submenu", { role: "menu", hidden: "" });
+  private menuRestoreFocus: FocusTarget = null;
+  private table: VirtualList<ProjectedRow>;
   private facetList!: VirtualList<CascadeItem>;
   private artistList!: VirtualList<CascadeItem>;
   private albumList!: VirtualList<CascadeItem>;
@@ -255,17 +456,22 @@ export class LibraryView {
   private drawer: LibraryDrawer;
   private drawerSplitter: HTMLElement;
   private onDrawerOpenChange?: (open: boolean) => void;
+  private onShowInGalaxy?: (trackId: string) => void;
 
   private lastFollowedId: string | null = null;
   private lastPosSec = -1;
 
-  constructor(opts?: { onDrawerOpenChange?: (open: boolean) => void }) {
+  constructor(opts?: {
+    onDrawerOpenChange?: (open: boolean) => void;
+    onShowInGalaxy?: (trackId: string) => void;
+  }) {
     this.onDrawerOpenChange = opts?.onDrawerOpenChange;
+    this.onShowInGalaxy = opts?.onShowInGalaxy;
     const prefs = uiPrefs.load();
     const initDrawerW = Math.max(248, Math.min(460, Math.round(prefs.drawerWidth || 312)));
     this.el.style.setProperty("--drawer-w", `${initDrawerW}px`);
 
-    // Rail (fixed default width)
+    // Rail
     const rail = h("aside", "rail", { "aria-label": "Library, Smart Crates, and cover" });
     const railHead = h("div", "rail-head");
     railHead.textContent = "Browse";
@@ -305,18 +511,26 @@ export class LibraryView {
     const statusLeft = h("div", "lib-status-left");
     statusLeft.append(this.statusCount, this.statusChips);
     this.saveCrateBtn.textContent = "+ Save Crate";
-    this.saveCrateBtn.addEventListener("click", () => this.openCratePopover(this.saveCrateBtn));
-    this.status.append(statusLeft, this.saveCrateBtn);
+    this.saveCrateBtn.addEventListener("click", () => this.openCratePopover(this.saveCrateBtn), { signal: this.abortCtrl.signal });
+    this.statusActions.append(this.saveCrateBtn);
+    this.status.append(statusLeft, this.statusActions);
     tableWrap.append(this.head, this.viewport, this.status);
-    this.table = new VirtualList<Track>(this.viewport, store.rowHeight, () => this.createRow(), (el, t, i) => this.renderRow(el, t, i));
+
+    this.table = new VirtualList<ProjectedRow>(
+      this.viewport,
+      store.rowHeight,
+      () => this.createRow(),
+      (el, r, i) => this.renderRow(el, r, i),
+    );
+    this.viewport.append(this.dragInsertLine);
     this.viewport.addEventListener(
       "scroll",
       () => {
         if (this.lastFilterSig) {
-          this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.selectedId);
+          this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.focusKey);
         }
       },
-      { passive: true },
+      { passive: true, signal: this.abortCtrl.signal },
     );
 
     const main = h("div", "lib-main");
@@ -340,7 +554,7 @@ export class LibraryView {
     let drawerStartX = 0;
     let drawerStartW = initDrawerW;
     let drawerCurW = initDrawerW;
-    bindPointerScrub(this.drawerSplitter, {
+    this.unbindSplitter = bindPointerScrub(this.drawerSplitter, {
       onStart: (cx) => {
         drawerStartX = cx;
         drawerStartW = Math.round(this.drawer.el.getBoundingClientRect().width);
@@ -359,65 +573,152 @@ export class LibraryView {
     });
 
     this.el.append(rail, main, this.drawerSplitter, this.drawer.el);
-    document.body.append(this.menu, this.cratePopover);
+    document.body.append(this.menu, this.submenu, this.cratePopover, this.dragGhost);
 
     this.renderHeader();
     this.renderCascadeHeads();
     this.bindTableEvents();
+    this.bindDragEvents();
     this.bindMenu();
 
-    store.sub("tracks", () => {
-      this.renderRail();
-      this.recompute();
-    });
-    store.sub("tracks-meta", () => {
-      void this.loadRecentPlays();
-      if (this.albumMode === "gems" || this.unplayedOnly) this.recompute(true);
-      else this.table.invalidate();
-    });
-    store.sub("nowplaying", () => {
-      const pid = store.nowPlayingId ?? null;
-      if (pid) void this.loadRecentPlays();
-      if (store.followPlaying && pid && pid !== this.lastFollowedId) {
+    this.unsubs.push(
+      store.sub("tracks", () => {
+        this.renderRail();
+        this.recompute();
+      }),
+      store.sub("tracks-meta", () => {
+        void this.loadRecentPlays();
+        if (this.albumMode === "gems" || this.unplayedOnly) this.recompute(true);
+        else this.table.invalidate();
+      }),
+      store.sub("nowplaying", () => {
+        const pid = store.nowPlayingId ?? null;
+        if (pid) void this.loadRecentPlays();
+        if (store.followPlaying && pid && pid !== this.lastFollowedId) {
+          this.lastFollowedId = pid;
+          this.snapToTrackInView(pid, false);
+        }
+        this.lastPosSec = -1;
+        this.table.invalidate();
+        this.paintCover();
+      }),
+      store.sub("omakase-jump", () => {
+        const pid = store.nowPlayingId;
+        if (!pid) return;
         this.lastFollowedId = pid;
-        this.snapToTrackInView(pid, false);
-      }
-      this.lastPosSec = -1;
-      this.table.invalidate();
-      this.paintCover();
-    });
-    store.sub("omakase-jump", () => {
-      const pid = store.nowPlayingId;
-      if (!pid) return;
-      this.lastFollowedId = pid;
-      if (store.followPlaying) this.snapToTrackInView(pid);
-    });
-    store.sub("density", () => {
-      this.table.setRowHeight(store.rowHeight);
-    });
-    store.sub("position", () => {
-      const sec = Math.floor(store.positionMs / 1000);
-      if (sec === this.lastPosSec) return;
-      this.lastPosSec = sec;
-      const np = store.nowPlaying;
-      if (!np) return;
-      const cell = this.viewport.querySelector<HTMLElement>(".row.is-playing .c-duration");
-      if (cell) {
-        const txt = `${fmtTime(store.positionMs)} / ${fmtTime(np.duration_ms)}`;
-        if (cell.textContent !== txt) cell.textContent = txt;
-      }
-    });
-    store.sub("optional-cols", () => {
-      this.renderHeader();
-      this.table.rebuild();
-    });
-    this.loadPlaylists();
+        if (store.followPlaying) this.snapToTrackInView(pid);
+      }),
+      store.sub("density", () => {
+        this.table.setRowHeight(store.rowHeight);
+      }),
+      store.sub("position", () => {
+        const sec = Math.floor(store.positionMs / 1000);
+        if (sec === this.lastPosSec) return;
+        this.lastPosSec = sec;
+        const np = store.nowPlaying;
+        if (!np) return;
+        const cell = this.viewport.querySelector<HTMLElement>(".row.is-playing .c-duration");
+        if (cell) {
+          const txt = `${fmtTime(store.positionMs)} / ${fmtTime(np.duration_ms)}`;
+          if (cell.textContent !== txt) cell.textContent = txt;
+        }
+      }),
+      store.sub("optional-cols", () => {
+        this.renderHeader();
+        this.table.rebuild();
+      }),
+    );
+
+    void this.loadPlaylists();
     void this.loadRecentPlays();
   }
 
   mount(host: HTMLElement) {
     host.append(this.el);
     this.recompute();
+  }
+
+  /** Explicit lifecycle teardown (P2-1): aborts global listeners, observers, rAFs, overlays, and drawer. */
+  destroy() {
+    this.cancelDrag();
+    this.closeMenu(false);
+    this.closeCratePopover(false);
+    this.propertiesModal.destroy();
+    this.playlistLoadRunner.cancelAll();
+    this.abortCtrl.abort();
+    this.unbindSplitter?.();
+    for (const u of this.unsubs) u();
+    this.unsubs = [];
+    this.table.destroy();
+    this.facetList.destroy();
+    this.artistList.destroy();
+    this.albumList.destroy();
+    this.drawer.destroy();
+    this.menu.remove();
+    this.submenu.remove();
+    this.cratePopover.remove();
+    this.dragGhost.remove();
+    this.el.remove();
+  }
+
+  // -------------------------------------------------------------- helpers
+
+  private isInPlaylist(): boolean {
+    return this.playlistSel !== null && this.playlistSel !== RECENT_PLAYLIST_ID;
+  }
+
+  private activePlaylistSummary(): PlaylistSummary | null {
+    if (!this.isInPlaylist()) return null;
+    return this.playlists.find((p) => p.id === this.playlistSel) ?? null;
+  }
+
+  private activeSortKey(): ColKey | null {
+    return this.isInPlaylist() ? this.playlistSortKey : this.librarySortKey;
+  }
+
+  private activeSortDir(): 1 | -1 {
+    return this.isInPlaylist() ? this.playlistSortDir : this.librarySortDir;
+  }
+
+  private isPlaylistFilteredOrSorted(): boolean {
+    return (
+      this.playlistSortKey !== null ||
+      this.facetSel !== null ||
+      this.artistSel !== null ||
+      this.albumSel !== null ||
+      this.albumMode === "gems" ||
+      this.bpmMin !== null ||
+      this.bpmMax !== null ||
+      this.camelotKey !== null ||
+      this.unplayedOnly
+    );
+  }
+
+  private canReorderInTable(): boolean {
+    const pl = this.activePlaylistSummary();
+    return !!pl && pl.capabilities.can_reorder && !this.isPlaylistFilteredOrSorted();
+  }
+
+  private focusedRow(): ProjectedRow | null {
+    if (!this.focusKey) return null;
+    const idx = this.keyToIndex.get(this.focusKey);
+    return idx != null ? this.rows[idx] ?? null : null;
+  }
+
+  private selectedRowsInProjectedOrder(): ProjectedRow[] {
+    if (!this.selectedKeys.size) return [];
+    return this.rows.filter((r) => this.selectedKeys.has(r.key));
+  }
+
+  private restoreTableFocus(key: string | null) {
+    if (this.el.closest("[hidden]")) return;
+    if (key && this.keyToIndex.has(key)) {
+      this.focusKey = key;
+      const idx = this.keyToIndex.get(key)!;
+      this.table.scrollToIndex(idx);
+      this.table.invalidate();
+    }
+    this.viewport.focus({ preventScroll: true });
   }
 
   // -------------------------------------------------------------- columns / header
@@ -428,37 +729,52 @@ export class LibraryView {
 
   private renderHeader() {
     const cols = this.visibleCols();
+    const sKey = this.activeSortKey();
+    const sDir = this.activeSortDir();
     this.el.style.setProperty("--lib-cols", cols.map((c) => c.width).join(" "));
     this.headRow.textContent = "";
     for (const c of cols) {
       const th = h("th", c.end ? "end" : "", { scope: "col" });
-      th.setAttribute("aria-sort", this.sortKey === c.key ? (this.sortDir === 1 ? "ascending" : "descending") : "none");
+      th.setAttribute("aria-sort", sKey === c.key ? (sDir === 1 ? "ascending" : "descending") : "none");
       if (c.sort) {
         const b = h("button", "th-btn", { type: "button" });
         b.innerHTML = `<span>${c.label}</span><span class="sort-ind" aria-hidden="true">${
-          this.sortKey === c.key ? (this.sortDir === 1 ? "▲" : "▼") : ""
+          sKey === c.key ? (sDir === 1 ? "▲" : "▼") : ""
         }</span>`;
         b.addEventListener("click", () => this.toggleSort(c.key));
         th.append(b);
       } else {
-        th.innerHTML = `<span class="visually-hidden">Now playing</span>`;
+        th.innerHTML = `<span class="visually-hidden">Rating</span>`;
       }
       this.headRow.append(th);
     }
   }
 
   private toggleSort(key: ColKey) {
-    if (this.sortKey === key) {
-      if (this.sortDir === 1) this.sortDir = -1;
-      else {
-        this.sortKey = null;
-        this.sortDir = 1;
+    if (this.isInPlaylist()) {
+      if (this.playlistSortKey === key) {
+        if (this.playlistSortDir === 1) this.playlistSortDir = -1;
+        else {
+          this.playlistSortKey = null;
+          this.playlistSortDir = 1;
+        }
+      } else {
+        this.playlistSortKey = key;
+        this.playlistSortDir = 1;
       }
     } else {
-      this.sortKey = key;
-      this.sortDir = 1;
+      if (this.librarySortKey === key) {
+        if (this.librarySortDir === 1) this.librarySortDir = -1;
+        else {
+          this.librarySortKey = null;
+          this.librarySortDir = 1;
+        }
+      } else {
+        this.librarySortKey = key;
+        this.librarySortDir = 1;
+      }
+      uiPrefs.save({ sortKey: this.librarySortKey, sortDir: this.librarySortDir });
     }
-    uiPrefs.save({ sortKey: this.sortKey, sortDir: this.sortDir });
     this.renderHeader();
     this.recompute(true);
   }
@@ -472,19 +788,28 @@ export class LibraryView {
     return row;
   }
 
-  private renderRow(el: HTMLElement, t: Track, i: number) {
+  private renderRow(el: HTMLElement, r: ProjectedRow, i: number) {
     const cols = this.visibleCols();
     const cells = el.children;
-    const playing = t.id === store.nowPlayingId;
+    const t = r.track;
+    const playing = !!t && t.id === store.nowPlayingId;
+    const selected = this.selectedKeys.has(r.key);
+    const focused = r.key === this.focusKey;
+    const missing = !t || r.entry?.resolution === "missing";
+
     el.classList.toggle("odd", i % 2 === 1);
-    el.classList.toggle("selected", t.id === this.selectedId);
+    el.classList.toggle("selected", selected);
+    el.classList.toggle("is-focused", focused);
     el.classList.toggle("is-playing", playing);
-    el.setAttribute("aria-selected", t.id === this.selectedId ? "true" : "false");
+    el.classList.toggle("is-missing", missing);
+    el.setAttribute("aria-selected", selected ? "true" : "false");
+
     for (let c = 0; c < cols.length; c++) {
       const cell = cells[c] as HTMLElement;
       if (cols[c].key === "rate") {
-        const up = t.rating != null && t.rating >= 4.5;
-        const down = t.rating != null && t.rating <= 0.5;
+        const canRate = !!t && !t.id.startsWith("ext:");
+        const up = canRate && t.rating != null && t.rating >= 4.5;
+        const down = canRate && t.rating != null && t.rating <= 0.5;
         const wrap = cell.firstElementChild as HTMLElement | null;
         if (!wrap) {
           cell.innerHTML = `<div class="row-rate-cell"><button type="button" class="row-thumb" data-rate="5" aria-label="Like"></button><button type="button" class="row-thumb" data-rate="0.5" aria-label="Dislike"></button></div>`;
@@ -492,8 +817,9 @@ export class LibraryView {
             btn.addEventListener("click", (e) => {
               e.stopPropagation();
               const rowEl = btn.closest<HTMLElement>(".row");
-              const tr = rowEl ? this.rows[Number(rowEl.dataset.index)] : null;
-              if (!tr) return;
+              const row = rowEl ? this.rows[Number(rowEl.dataset.index)] : null;
+              const tr = row?.track;
+              if (!tr || tr.id.startsWith("ext:")) return;
               const target = Number(btn.dataset.rate);
               const next = tr.rating === target ? null : target;
               void api.rateTrack(tr.id, next).then(() => {
@@ -505,6 +831,7 @@ export class LibraryView {
           });
         }
         const box = cell.firstElementChild as HTMLElement;
+        box.hidden = !canRate;
         box.classList.toggle("has-rating", up || down);
         const [bUp, bDn] = box.children as unknown as [HTMLButtonElement, HTMLButtonElement];
         bUp.classList.toggle("active", up);
@@ -518,7 +845,7 @@ export class LibraryView {
             cell.innerHTML = `<span class="playing-glyph" aria-hidden="true">${icons.playing}</span>`;
           }
         } else {
-          const txt = cols[c].text(t);
+          const txt = cols[c].text(r);
           if (cell.dataset.playing === "1") {
             cell.dataset.playing = "0";
             cell.textContent = txt;
@@ -527,10 +854,10 @@ export class LibraryView {
           }
         }
       } else if (cols[c].key === "duration") {
-        const txt = playing ? `${fmtTime(store.positionMs)} / ${fmtTime(t.duration_ms)}` : cols[c].text(t);
+        const txt = playing && t ? `${fmtTime(store.positionMs)} / ${fmtTime(t.duration_ms)}` : cols[c].text(r);
         if (cell.textContent !== txt) cell.textContent = txt;
       } else {
-        const txt = cols[c].text(t);
+        const txt = cols[c].text(r);
         if (cell.textContent !== txt) cell.textContent = txt;
       }
     }
@@ -562,33 +889,48 @@ export class LibraryView {
         el.title = item.label;
       },
     );
-    vp.addEventListener("click", (e) => {
-      const r = (e.target as HTMLElement).closest<HTMLElement>(".c-row");
-      if (!r) return;
-      const item = list.items[Number(r.dataset.index)];
-      if (item) onPick(item.key);
-    });
-    vp.addEventListener("dblclick", (e) => {
-      if ((e.target as HTMLElement).closest(".c-row")) {
+    const sig = this.abortCtrl.signal;
+    vp.addEventListener(
+      "click",
+      (e) => {
+        const r = (e.target as HTMLElement).closest<HTMLElement>(".c-row");
+        if (!r) return;
+        const item = list.items[Number(r.dataset.index)];
+        if (item) onPick(item.key);
+      },
+      { signal: sig },
+    );
+    vp.addEventListener(
+      "dblclick",
+      (e) => {
+        if ((e.target as HTMLElement).closest(".c-row")) {
+          e.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          this.playProjectedFrom(0);
+        }
+      },
+      { signal: sig },
+    );
+    vp.addEventListener(
+      "keydown",
+      (e) => {
+        const cur = list.items.findIndex((it) => it.key === this.selOf(id));
+        let nextIdx = cur;
+        if (e.key === "ArrowDown") nextIdx = Math.min(list.items.length - 1, cur + 1);
+        else if (e.key === "ArrowUp") nextIdx = Math.max(0, cur - 1);
+        else if (e.key === "Enter") {
+          this.playProjectedFrom(0);
+          return;
+        } else return;
         e.preventDefault();
-        window.getSelection()?.removeAllRanges();
-        void playFrom(this.rows.map((t) => t.id), 0);
-      }
-    });
-    vp.addEventListener("keydown", (e) => {
-      const cur = list.items.findIndex((it) => it.key === this.selOf(id));
-      let nextIdx = cur;
-      if (e.key === "ArrowDown") nextIdx = Math.min(list.items.length - 1, cur + 1);
-      else if (e.key === "ArrowUp") nextIdx = Math.max(0, cur - 1);
-      else if (e.key === "Enter") return void playFrom(this.rows.map((t) => t.id), 0);
-      else return;
-      e.preventDefault();
-      const it = list.items[nextIdx];
-      if (it) {
-        onPick(it.key);
-        list.scrollToIndex(nextIdx);
-      }
-    });
+        const it = list.items[nextIdx];
+        if (it) {
+          onPick(it.key);
+          list.scrollToIndex(nextIdx);
+        }
+      },
+      { signal: sig },
+    );
     return list;
   }
 
@@ -668,10 +1010,11 @@ export class LibraryView {
     return [(t.moniker ?? t.artist)?.trim() || "—"];
   }
 
-  private group(src: Track[], keysOf: (t: Track) => string[], allLabel: string): CascadeItem[] {
+  private groupRows(src: ProjectedRow[], keysOf: (t: Track) => string[], allLabel: string): CascadeItem[] {
     const m = new Map<string, number>();
-    for (const t of src) {
-      for (const k of keysOf(t)) {
+    for (const r of src) {
+      if (!r.track) continue;
+      for (const k of keysOf(r.track)) {
         m.set(k, (m.get(k) ?? 0) + 1);
       }
     }
@@ -695,8 +1038,8 @@ export class LibraryView {
       this.bpmMax ?? "",
       this.camelotKey ?? "",
       this.unplayedOnly ? "1" : "0",
-      this.sortKey ?? "",
-      this.sortDir,
+      this.activeSortKey() ?? "",
+      this.activeSortDir(),
     ].join("|");
   }
 
@@ -734,12 +1077,17 @@ export class LibraryView {
   }
 
   private countCrateMatches(crate: SmartCrate): number {
-    let base = store.tracks;
+    let base: Track[] = store.tracks;
     if (crate.playlistId === RECENT_PLAYLIST_ID) {
       base = this.recentPlays.map((r) => store.byId.get(r.track_id)).filter((t): t is Track => !!t);
     } else if (crate.playlistId) {
-      const pl = this.playlists.find((p) => p.id === crate.playlistId);
-      base = pl ? pl.track_ids.map((id) => store.byId.get(id)).filter((t): t is Track => !!t) : store.tracks;
+      const detail = this.playlistDetails.get(crate.playlistId);
+      if (detail) {
+        base = detail.entries.map((e) => (e.track_id ? store.byId.get(e.track_id) : undefined)).filter((t): t is Track => !!t);
+      } else {
+        const sum = this.playlists.find((p) => p.id === crate.playlistId);
+        return sum?.item_count ?? 0;
+      }
     }
     let count = 0;
     const unplayedAlbumKeys =
@@ -766,43 +1114,62 @@ export class LibraryView {
   }
 
   private recompute(keepScroll = false) {
+    if (this.drag) this.cancelDrag();
     if (this.lastFilterSig) {
-      this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.selectedId);
+      this.scrollMemory.save(this.lastFilterSig, this.viewport.scrollTop, this.focusKey);
     }
+
     const all = store.tracks;
-    let base = all;
+    let base: ProjectedRow[];
     if (this.playlistSel === RECENT_PLAYLIST_ID) {
-      base = this.recentPlays.map((r) => store.byId.get(r.track_id)).filter((t): t is Track => !!t);
+      base = [];
+      for (let i = 0; i < this.recentPlays.length; i++) {
+        const rp = this.recentPlays[i];
+        const t = store.byId.get(rp.track_id);
+        if (t) base.push({ key: `recent:${i}:${t.id}`, trackId: t.id, track: t, ordinal: i });
+      }
     } else if (this.playlistSel) {
-      const pl = this.playlists.find((p) => p.id === this.playlistSel);
-      base = pl ? pl.track_ids.map((id) => store.byId.get(id)).filter((t): t is Track => !!t) : all;
+      const detail = this.playlistDetails.get(this.playlistSel);
+      if (detail) {
+        base = detail.entries.map((entry) => ({
+          key: entry.entry_id,
+          trackId: entry.track_id,
+          track: entry.track_id ? store.byId.get(entry.track_id) ?? null : null,
+          entry,
+          ordinal: entry.ordinal,
+        }));
+      } else {
+        base = [];
+      }
+    } else {
+      base = all.map((t) => ({ key: t.id, trackId: t.id, track: t }));
     }
 
     // Column 1: Genre | Scene | Label
-    const facetItems = this.group(base, (t) => this.facetsOf(t), `All ${this.facetMode}s`);
+    const facetItems = this.groupRows(base, (t) => this.facetsOf(t), `All ${this.facetMode}s`);
     if (this.facetSel != null && !facetItems.some((i) => i.key === this.facetSel)) this.facetSel = null;
-    const f1 = this.facetSel == null ? base : base.filter((t) => this.facetsOf(t).includes(this.facetSel!));
+    const f1 = this.facetSel == null ? base : base.filter((r) => r.track && this.facetsOf(r.track).includes(this.facetSel!));
 
     // Column 2: Artist (Moniker | Creator)
-    const artistItems = this.group(f1, (t) => this.artistsOf(t), "All artists");
+    const artistItems = this.groupRows(f1, (t) => this.artistsOf(t), "All artists");
     if (this.artistSel != null && !artistItems.some((i) => i.key === this.artistSel)) this.artistSel = null;
-    const f2 = this.artistSel == null ? f1 : f1.filter((t) => this.artistsOf(t).includes(this.artistSel!));
+    const f2 = this.artistSel == null ? f1 : f1.filter((r) => r.track && this.artistsOf(r.track).includes(this.artistSel!));
 
     // Column 3: Album (All | Unheard Gems)
-    const albums = new Map<string, { label: string; sub: string; tracks: Track[] }>();
-    for (const t of f2) {
-      const k = albumKey(t);
+    const albums = new Map<string, { label: string; sub: string; rows: ProjectedRow[] }>();
+    for (const r of f2) {
+      if (!r.track) continue;
+      const k = albumKey(r.track);
       let a = albums.get(k);
-      if (!a) albums.set(k, (a = { label: t.album || "—", sub: t.album_artist ?? t.artist, tracks: [] }));
-      a.tracks.push(t);
+      if (!a) albums.set(k, (a = { label: r.track.album || "—", sub: r.track.album_artist ?? r.track.artist, rows: [] }));
+      a.rows.push(r);
     }
     let albumEntries = [...albums.entries()];
     this.gemScore.clear();
     if (this.albumMode === "gems") {
-      // High-conviction unheard gems: albums with zero plays, ranked by mean taste prior.
-      albumEntries = albumEntries.filter(([, a]) => a.tracks.every((t) => t.play_count === 0));
+      albumEntries = albumEntries.filter(([, a]) => a.rows.every((r) => (r.track?.play_count ?? 0) === 0));
       for (const [k, a] of albumEntries) {
-        const priors = a.tracks.map((t) => t.taste_prior ?? 0);
+        const priors = a.rows.map((r) => r.track?.taste_prior ?? 0);
         this.gemScore.set(k, priors.reduce((s, p) => s + p, 0) / Math.max(1, priors.length));
       }
       albumEntries.sort((x, y) => (this.gemScore.get(y[0]) ?? 0) - (this.gemScore.get(x[0]) ?? 0));
@@ -810,18 +1177,18 @@ export class LibraryView {
       albumEntries.sort((x, y) => collator.compare(x[1].label, y[1].label));
     }
     const albumItems: CascadeItem[] = [
-      { key: null, label: this.albumMode === "gems" ? "All unheard gems" : "All albums", count: albumEntries.reduce((s, [, a]) => s + a.tracks.length, 0) },
+      { key: null, label: this.albumMode === "gems" ? "All unheard gems" : "All albums", count: albumEntries.reduce((s, [, a]) => s + a.rows.length, 0) },
       ...albumEntries.map(([k, a]) => ({
         key: k,
         label: a.label,
         sub: this.albumMode === "gems" ? `${a.sub} · ${(5 * (this.gemScore.get(k) ?? 0)).toFixed(1)}★ prior` : a.sub,
-        count: a.tracks.length,
+        count: a.rows.length,
       })),
     ];
     if (this.albumSel != null && !albums.has(this.albumSel)) this.albumSel = null;
-    let f3: Track[];
-    if (this.albumSel != null) f3 = albums.get(this.albumSel)!.tracks;
-    else if (this.albumMode === "gems") f3 = albumEntries.flatMap(([, a]) => a.tracks);
+    let f3: ProjectedRow[];
+    if (this.albumSel != null) f3 = albums.get(this.albumSel)!.rows;
+    else if (this.albumMode === "gems") f3 = albumEntries.flatMap(([, a]) => a.rows);
     else f3 = f2;
 
     if (this.bpmMin != null || this.bpmMax != null || this.camelotKey || this.unplayedOnly) {
@@ -831,17 +1198,32 @@ export class LibraryView {
         camelotKey: this.camelotKey,
         unplayedOnly: this.unplayedOnly,
       };
-      f3 = f3.filter((t) => this.matchesExtraRules(t, rules));
+      f3 = f3.filter((r) => r.track && this.matchesExtraRules(r.track, rules));
     }
 
-    this.rows = this.sort(f3);
-    store.visibleIds = this.rows.map((t) => t.id);
+    this.rows = this.sortRows(f3);
+    this.projectionRev += 1;
+    this.keyToIndex.clear();
+    for (let i = 0; i < this.rows.length; i++) {
+      this.keyToIndex.set(this.rows[i].key, i);
+    }
+
+    // Intersect selection with current projection so destructive actions never hit hidden rows.
+    for (const k of [...this.selectedKeys]) {
+      if (!this.keyToIndex.has(k)) this.selectedKeys.delete(k);
+    }
+    if (this.anchorKey && !this.keyToIndex.has(this.anchorKey)) this.anchorKey = null;
+    if (this.focusKey && !this.keyToIndex.has(this.focusKey)) {
+      this.focusKey = this.selectedKeys.size ? [...this.selectedKeys][0] : null;
+    }
+
+    store.visibleIds = this.rows.map((r) => r.trackId).filter((id): id is string => !!id);
 
     const filterParts: string[] = [];
     if (this.playlistSel === RECENT_PLAYLIST_ID) {
       filterParts.push("Recently Played");
     } else if (this.playlistSel) {
-      const pl = this.playlists.find((p) => p.id === this.playlistSel);
+      const pl = this.activePlaylistSummary();
       if (pl) filterParts.push(pl.name);
     }
     if (this.facetSel) filterParts.push(this.facetSel);
@@ -867,91 +1249,180 @@ export class LibraryView {
     const saved = !keepScroll && nextSig !== this.lastFilterSig ? this.scrollMemory.restore(nextSig) : undefined;
     this.lastFilterSig = nextSig;
     if (saved) {
-      if (saved.selectedId && this.rows.some((t) => t.id === saved.selectedId)) {
-        this.selectedId = saved.selectedId;
+      if (saved.selectedId && this.keyToIndex.has(saved.selectedId) && !this.selectedKeys.size) {
+        this.selectedKeys.add(saved.selectedId);
+        this.anchorKey = saved.selectedId;
+        this.focusKey = saved.selectedId;
       }
       this.table.setItems(this.rows, true);
       this.viewport.scrollTop = saved.scrollTop;
     } else {
       this.table.setItems(this.rows, keepScroll);
     }
-    this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${all.length.toLocaleString()} tracks`;
-    this.renderStatusChips();
+
+    this.updateStatusBar();
     this.paintCover();
+  }
+
+  private updateStatusBar() {
+    const allCount = store.tracks.length;
+    const pl = this.activePlaylistSummary();
+    const selN = this.selectedKeys.size;
+    const selSuffix = selN > 1 ? ` · ${selN.toLocaleString()} selected` : "";
+    if (pl) {
+      const missingPart = pl.unresolved_count > 0 ? ` · ${pl.unresolved_count} missing` : "";
+      const srcPart =
+        pl.source_status === "source_changed"
+          ? " · source changed"
+          : pl.source_status === "source_missing"
+            ? " · source missing"
+            : "";
+      this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${pl.item_count.toLocaleString()} in "${pl.name}"${missingPart}${srcPart}${selSuffix}`;
+    } else {
+      this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${allCount.toLocaleString()} tracks${selSuffix}`;
+    }
+    this.renderStatusChips();
   }
 
   private renderStatusChips() {
     this.statusChips.textContent = "";
-    const addChip = (label: string, onClear: () => void) => {
-      const b = h("button", "status-rule-chip", { type: "button", title: `Remove ${label}` });
-      b.textContent = `${label} ×`;
-      b.addEventListener("click", () => {
-        this.activeCrateId = null;
-        onClear();
-        this.renderRail();
-        this.recompute();
-      });
+    const addChip = (label: string, onClear: () => void, cls = "status-rule-chip") => {
+      const b = h("button", cls, { type: "button", title: label });
+      b.textContent = label;
+      b.addEventListener("click", onClear);
       this.statusChips.append(b);
     };
+
+    // P1-3: 1-click Reset to stored playlist order (+ optional Save Order) when temporarily sorted inside a playlist.
+    if (this.isInPlaylist() && this.playlistSortKey !== null) {
+      const colLabel = COLS.find((c) => c.key === this.playlistSortKey)?.label ?? this.playlistSortKey;
+      addChip(
+        `Sorted by ${colLabel} ${this.playlistSortDir === 1 ? "▲" : "▼"} · Reset to playlist order`,
+        () => {
+          this.playlistSortKey = null;
+          this.playlistSortDir = 1;
+          this.renderHeader();
+          this.recompute(true);
+        },
+        "status-rule-chip status-sort-reset",
+      );
+      if (this.facetSel === null && this.artistSel === null && this.albumSel === null && this.albumMode === "all" && !this.bpmMin && !this.bpmMax && !this.camelotKey && !this.unplayedOnly) {
+        addChip(
+          "Save as playlist order",
+          () => void this.commitPermanentSort(),
+          "status-rule-chip status-sort-save",
+        );
+      }
+    }
+
     if (this.bpmMin != null || this.bpmMax != null) {
       const bpmLabel =
         this.bpmMin != null && this.bpmMax != null
-          ? `${this.bpmMin}–${this.bpmMax} BPM`
+          ? `${this.bpmMin}–${this.bpmMax} BPM ×`
           : this.bpmMin != null
-            ? `≥${this.bpmMin} BPM`
-            : `≤${this.bpmMax} BPM`;
+            ? `≥${this.bpmMin} BPM ×`
+            : `≤${this.bpmMax} BPM ×`;
       addChip(bpmLabel, () => {
+        this.activeCrateId = null;
         this.bpmMin = null;
         this.bpmMax = null;
+        this.renderRail();
+        this.recompute();
       });
     }
     if (this.camelotKey) {
-      addChip(`Key ${this.camelotKey.toUpperCase()}`, () => {
+      addChip(`Key ${this.camelotKey.toUpperCase()} ×`, () => {
+        this.activeCrateId = null;
         this.camelotKey = null;
+        this.renderRail();
+        this.recompute();
       });
     }
     if (this.unplayedOnly) {
-      addChip("Unplayed", () => {
+      addChip("Unplayed ×", () => {
+        this.activeCrateId = null;
         this.unplayedOnly = false;
+        this.renderRail();
+        this.recompute();
       });
     }
   }
 
-  private sort(src: Track[]): Track[] {
-    const natural = (a: Track, b: Track) =>
-      collator.compare(a.album_artist ?? a.artist, b.album_artist ?? b.artist) ||
-      collator.compare(a.album, b.album) ||
-      (a.track_no ?? 0) - (b.track_no ?? 0) ||
-      collator.compare(a.title, b.title);
-    const col = COLS.find((c) => c.key === this.sortKey);
+  private sortRows(src: ProjectedRow[]): ProjectedRow[] {
+    const natural = (a: ProjectedRow, b: ProjectedRow) => {
+      const ta = a.track;
+      const tb = b.track;
+      if (!ta && !tb) return (a.ordinal ?? 0) - (b.ordinal ?? 0);
+      if (!ta) return 1;
+      if (!tb) return -1;
+      return (
+        collator.compare(ta.album_artist ?? ta.artist, tb.album_artist ?? tb.artist) ||
+        collator.compare(ta.album, tb.album) ||
+        (ta.track_no ?? 0) - (tb.track_no ?? 0) ||
+        collator.compare(ta.title, tb.title)
+      );
+    };
+
+    const sKey = this.activeSortKey();
+    const col = COLS.find((c) => c.key === sKey);
     if (!col?.sort) {
-      if (this.playlistSel === RECENT_PLAYLIST_ID) return src.slice(); // keep reverse-chronological play order
-      if (this.albumMode === "gems" && this.albumSel == null) return src.slice(); // keep gem ranking
+      // P1-3: Preserve exact stored playlist order by default (and reverse-chronological order in Recently Played).
+      if (this.isInPlaylist() || this.playlistSel === RECENT_PLAYLIST_ID) return src.slice();
+      if (this.albumMode === "gems" && this.albumSel == null) return src.slice();
       return src.slice().sort(natural);
     }
     const getter = col.sort;
-    const dir = this.sortDir;
-    const keyed = src.map((t) => ({ t, k: getter(t) }));
+    const dir = this.activeSortDir();
+    const keyed = src.map((r, i) => ({ r, k: getter(r), i }));
     keyed.sort((a, b) => {
       const ka = a.k;
       const kb = b.k;
-      if (ka == null || ka === "") return kb == null || kb === "" ? natural(a.t, b.t) : 1;
+      if (ka == null || ka === "") return kb == null || kb === "" ? a.i - b.i : 1;
       if (kb == null || kb === "") return -1;
       const c = typeof ka === "number" && typeof kb === "number" ? ka - kb : collator.compare(String(ka), String(kb));
-      return c * dir || natural(a.t, b.t);
+      return c * dir || (this.isInPlaylist() ? a.i - b.i : natural(a.r, b.r));
     });
-    return keyed.map((x) => x.t);
+    return keyed.map((x) => x.r);
+  }
+
+  private playProjectedFrom(rowIndex: number) {
+    const playableIds: string[] = [];
+    let targetPlayableIdx = -1;
+    for (let i = 0; i < this.rows.length; i++) {
+      const id = this.rows[i].trackId;
+      if (!id) continue;
+      if (i === rowIndex) targetPlayableIdx = playableIds.length;
+      playableIds.push(id);
+    }
+    if (!playableIds.length) {
+      toast("No playable tracks in this view", "error");
+      return;
+    }
+    if (targetPlayableIdx < 0) {
+      const r = this.rows[rowIndex];
+      if (r && !r.trackId) {
+        toast(`Track is missing on disk: ${r.entry?.display_name ?? ""}`, "error");
+        return;
+      }
+      targetPlayableIdx = 0;
+    }
+    void playFrom(playableIds, targetPlayableIdx);
   }
 
   /** Scrolls `id` into view if present in the current filter (never wipes active filters). */
   private snapToTrackInView(id: string, repaint = true): boolean {
-    const idx = this.rows.findIndex((t) => t.id === id);
+    const idx = this.rows.findIndex((r) => r.trackId === id);
     if (idx < 0) return false;
-    this.selectedId = id;
+    const key = this.rows[idx].key;
+    this.selectedKeys.clear();
+    this.selectedKeys.add(key);
+    this.anchorKey = key;
+    this.focusKey = key;
     this.drawer.setInspectedTrack(id);
     this.table.scrollToIndex(idx, true);
     if (repaint) {
       this.table.invalidate();
+      this.updateStatusBar();
       this.paintCover();
     }
     return true;
@@ -973,6 +1444,7 @@ export class LibraryView {
   applyFilterPill(kind: FilterPillKind, value: string) {
     this.activeCrateId = null;
     this.playlistSel = null;
+    this.playlistSortKey = null;
     this.albumSel = null;
     this.albumMode = "all";
     this.bpmMin = null;
@@ -990,6 +1462,7 @@ export class LibraryView {
       this.facetSel = value;
       uiPrefs.save({ facetMode: kind });
     }
+    this.renderHeader();
     this.renderCascadeHeads();
     this.renderRail();
     this.recompute();
@@ -999,74 +1472,220 @@ export class LibraryView {
   revealTrack(id: string) {
     this.activeCrateId = null;
     this.playlistSel = null;
+    this.playlistSortKey = null;
     this.facetSel = this.artistSel = this.albumSel = null;
     this.albumMode = "all";
     this.bpmMin = null;
     this.bpmMax = null;
     this.camelotKey = null;
     this.unplayedOnly = false;
+    this.renderHeader();
     this.renderCascadeHeads();
     this.renderRail();
     this.recompute();
-    const i = this.rows.findIndex((t) => t.id === id);
+    const i = this.rows.findIndex((r) => r.trackId === id);
     if (i >= 0) {
-      this.select(i);
+      this.selectSingle(i);
       this.table.scrollToIndex(i, true);
       this.viewport.focus({ preventScroll: true });
     }
   }
 
-  // -------------------------------------------------------------- rail
+  // -------------------------------------------------------------- playlists & mutations
 
-  private async loadPlaylists() {
-    try {
-      this.playlists = await api.listPlaylists();
-      for (const pl of this.playlists) {
-        for (const ext of pl.extra_tracks ?? []) {
-          if (!store.byId.has(ext.id)) store.byId.set(ext.id, ext);
-        }
+  private registerExtraTracks(extra: Track[]) {
+    for (const ext of extra) {
+      if (!store.byId.has(ext.id)) store.byId.set(ext.id, ext);
+    }
+  }
+
+  private applyMutationResult(res: PlaylistMutationResult) {
+    this.registerExtraTracks(res.extra_tracks ?? []);
+    if (!res.summary) {
+      // Deleted native playlist
+      this.playlists = this.playlists.filter((p) => p.id !== res.playlist_id);
+      this.playlistDetails.delete(res.playlist_id);
+      if (this.playlistSel === res.playlist_id) {
+        this.playlistSel = null;
+        this.playlistSortKey = null;
+        this.renderHeader();
       }
-    } catch (e) {
-      this.playlists = [];
-      toast(`foobar2000 playlists unavailable: ${e}`, "error");
+    } else {
+      const idx = this.playlists.findIndex((p) => p.id === res.playlist_id);
+      if (idx >= 0) this.playlists[idx] = res.summary;
+      else this.playlists.unshift(res.summary);
+      this.playlistDetails.set(res.playlist_id, {
+        summary: res.summary,
+        entries: res.entries,
+        extra_tracks: res.extra_tracks,
+      });
+      if (res.summary.hidden && this.playlistSel === res.playlist_id) {
+        this.playlistSel = null;
+        this.playlistSortKey = null;
+        this.renderHeader();
+      }
     }
     this.renderRail();
-    if (this.playlistSel && this.playlistSel !== RECENT_PLAYLIST_ID) {
+    if (this.playlistSel === res.playlist_id || !res.summary) {
       this.recompute(true);
     }
   }
 
-  /** Appends track IDs to the currently selected Playlist (foobar2000 enqueue behavior) and persists them. */
-  async appendToCurrentPlaylist(ids: string[]): Promise<string | null> {
-    if (!this.playlistSel || this.playlistSel === RECENT_PLAYLIST_ID) return null;
-    const pl = this.playlists.find((p) => p.id === this.playlistSel);
+  private async runPlaylistMutation(
+    playlistId: string,
+    op: PlaylistMutationOp,
+    opts?: { undoMessage?: string; expectedRevision?: number },
+  ): Promise<PlaylistMutationResult | null> {
+    const sum = this.playlists.find((p) => p.id === playlistId);
+    const rev = opts?.expectedRevision ?? sum?.revision ?? 1;
+    try {
+      const res = await api.mutatePlaylist(playlistId, rev, newRequestId(), op);
+      this.applyMutationResult(res);
+      if (opts?.undoMessage && res.operation_id) {
+        const opId = res.operation_id;
+        const undoRev = res.revision;
+        toastAction({
+          message: opts.undoMessage,
+          durationMs: 5000,
+          onUndo: () => {
+            void api
+              .mutatePlaylist(playlistId, undoRev, newRequestId(), { op: "undo", operation_id: opId })
+              .then((undoRes) => {
+                this.applyMutationResult(undoRes);
+                toast("Undid playlist change");
+              })
+              .catch((err) => {
+                toast(`Cannot undo: ${err}`, "error");
+                void this.loadPlaylists();
+                if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+              });
+          },
+        });
+      }
+      return res;
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("CONFLICT")) {
+        toast(`Playlist changed externally — reloading (${msg})`, "error");
+        void this.loadPlaylists();
+        if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+      } else {
+        toast(`Playlist update failed: ${msg}`, "error");
+      }
+      return null;
+    }
+  }
+
+  private async loadPlaylists() {
+    try {
+      this.playlists = await api.listPlaylists();
+    } catch (e) {
+      this.playlists = [];
+      toast(`Playlists unavailable: ${e}`, "error");
+    }
+    this.renderRail();
+    if (this.isInPlaylist() && this.playlistSel) {
+      void this.loadPlaylistDetail(this.playlistSel);
+    }
+  }
+
+  private async loadPlaylistDetail(id: string) {
+    const run = this.playlistLoadRunner.next();
+    try {
+      const detail = await api.getPlaylist(id);
+      if (!run.isCurrent()) return;
+      this.registerExtraTracks(detail.extra_tracks ?? []);
+      this.playlistDetails.set(id, detail);
+      const idx = this.playlists.findIndex((p) => p.id === id);
+      if (idx >= 0) this.playlists[idx] = detail.summary;
+      this.renderRail();
+      if (this.playlistSel === id) {
+        this.recompute(false);
+      }
+    } catch (e) {
+      if (!run.isCurrent()) return;
+      toast(`Failed to load playlist: ${e}`, "error");
+    }
+  }
+
+  private async promptCreatePlaylist(initialItems?: PlaylistItemInput[]) {
+    const name = window.prompt("New playlist name:", "New Playlist")?.trim();
+    if (!name) return;
+    try {
+      const created = await api.createPlaylist(name);
+      this.playlists.unshift(created);
+      this.playlistDetails.set(created.id, { summary: created, entries: [], extra_tracks: [] });
+      this.renderRail();
+      if (initialItems && initialItems.length) {
+        const res = await this.runPlaylistMutation(
+          created.id,
+          { op: "append", items: initialItems },
+          {
+            expectedRevision: created.revision,
+            undoMessage: `Created "${created.name}" with ${initialItems.length} track${initialItems.length === 1 ? "" : "s"}`,
+          },
+        );
+        if (res && !res.inserted_count) {
+          toast(`Created "${created.name}"`);
+        }
+      } else {
+        toast(`Created playlist "${created.name}"`);
+      }
+    } catch (e) {
+      toast(`Could not create playlist: ${e}`, "error");
+    }
+  }
+
+  private async commitPermanentSort() {
+    const pl = this.activePlaylistSummary();
+    if (!pl || !this.rows.length) return;
+    const ok = window.confirm(`Save the current sorted order permanently to "${pl.name}"?`);
+    if (!ok) return;
+    const orderedIds = this.rows.map((r) => r.key);
+    const res = await this.runPlaylistMutation(
+      pl.id,
+      { op: "permanent_sort", ordered_entry_ids: orderedIds },
+      { undoMessage: `Saved sorted order to "${pl.name}"` },
+    );
+    if (res) {
+      this.playlistSortKey = null;
+      this.playlistSortDir = 1;
+      this.renderHeader();
+      this.recompute(true);
+    }
+  }
+
+  /**
+   * Appends track IDs to the currently selected Playlist (foobar2000 enqueue / Move-to-Library)
+   * using the transactional overlay API and returning canonical committed counts.
+   * Returns `null` if no editable playlist is currently selected.
+   */
+  async appendToCurrentPlaylist(ids: string[]): Promise<AppendPlaylistOutcome | null> {
+    const pl = this.activePlaylistSummary();
     if (!pl || !ids.length) return null;
 
-    const existing = new Set(pl.track_ids);
-    const toAdd: string[] = [];
-    const pairs: [string, string][] = [];
+    const items: PlaylistItemInput[] = [];
     for (const id of ids) {
-      if (!existing.has(id)) {
-        existing.add(id);
-        pl.track_ids.push(id);
-        toAdd.push(id);
-        const t = store.byId.get(id);
-        if (t?.path) pairs.push([id, t.path]);
+      const t = store.byId.get(id);
+      if (t?.path) {
+        items.push({
+          locator: t.path,
+          cue_locator: t.cue_start_sample != null ? String(t.cue_start_sample) : null,
+          track_id_hint: id,
+        });
       }
     }
-    if (pairs.length) {
-      await api.appendPlaylistTracks(pl.id, pairs).catch(() => {});
-    }
-    // Clear sub-filters so the newly added tracks are guaranteed visible in the playlist table.
-    this.facetSel = this.artistSel = this.albumSel = null;
-    this.bpmMin = this.bpmMax = null;
-    this.camelotKey = null;
-    this.unplayedOnly = false;
-    this.renderRail();
-    this.recompute(true);
-    const firstNew = toAdd[0] ?? ids[0];
+    if (!items.length) return { name: pl.name, inserted: 0, skipped: ids.length };
+
+    const res = await api.mutatePlaylist(pl.id, pl.revision, newRequestId(), {
+      op: "append",
+      items,
+      skip_existing: false,
+    });
+    this.applyMutationResult(res);
+    const firstNew = res.entries[res.entries.length - Math.max(1, res.inserted_count)]?.track_id;
     if (firstNew) this.snapToTrackInView(firstNew);
-    return pl.name;
+    return { name: res.summary?.name ?? pl.name, inserted: res.inserted_count, skipped: res.skipped_count };
   }
 
   private async loadRecentPlays() {
@@ -1088,6 +1707,7 @@ export class LibraryView {
   private applySmartCrate(crate: SmartCrate) {
     this.activeCrateId = crate.id;
     this.playlistSel = crate.playlistId;
+    this.playlistSortKey = null;
     this.facetMode = crate.facetMode;
     this.facetSel = crate.facetSel;
     this.artistMode = crate.artistMode;
@@ -1099,9 +1719,14 @@ export class LibraryView {
     this.camelotKey = crate.camelotKey;
     this.unplayedOnly = crate.unplayedOnly;
     uiPrefs.save({ facetMode: crate.facetMode, artistMode: crate.artistMode, albumMode: crate.albumMode });
+    this.renderHeader();
     this.renderCascadeHeads();
     this.renderRail();
-    this.recompute();
+    if (this.isInPlaylist() && this.playlistSel && !this.playlistDetails.has(this.playlistSel)) {
+      void this.loadPlaylistDetail(this.playlistSel);
+    } else {
+      this.recompute();
+    }
   }
 
   private deleteSmartCrate(crateId: string) {
@@ -1125,12 +1750,13 @@ export class LibraryView {
     });
   }
 
-  private closeCratePopover() {
+  private closeCratePopover(restore = true) {
+    escapeStack.remove("smart-crate-popover");
     if (this.cratePopover.hidden) return;
     this.cratePopover.hidden = true;
-    escapeStack.remove("smart-crate-popover");
-    this.cratePopoverTrigger?.focus({ preventScroll: true });
+    const trig = this.cratePopoverTrigger;
     this.cratePopoverTrigger = null;
+    if (restore) trig?.focus({ preventScroll: true });
   }
 
   private openCratePopover(trigger: HTMLElement) {
@@ -1218,7 +1844,7 @@ export class LibraryView {
       toast(`Pinned Smart Crate "${crate.name}"`);
     });
 
-    escapeStack.push("smart-crate-popover", () => this.closeCratePopover(), trigger);
+    escapeStack.push("smart-crate-popover", () => this.closeCratePopover(false), trigger);
   }
 
   private renderRail() {
@@ -1239,23 +1865,51 @@ export class LibraryView {
       }
       this.railList.append(li);
     };
-    const add = (id: string | null, name: string, count: number) => {
+
+    const add = (id: string | null, name: string, count: number, plSummary?: PlaylistSummary) => {
       const selected = this.activeCrateId == null && this.playlistSel === id;
       const li = h("li", "rail-item", { role: "option", "aria-selected": String(selected), tabindex: "-1" });
+      if (plSummary) {
+        li.dataset.playlistId = plSummary.id;
+        li.dataset.playlistName = plSummary.name;
+      }
       li.innerHTML = `<span class="rail-name"></span><span class="rail-count num-tabular"></span>`;
       (li.children[0] as HTMLElement).textContent = name;
       (li.children[1] as HTMLElement).textContent = count.toLocaleString();
+      if (plSummary?.mode === "snapshot") {
+        li.title =
+          plSummary.source_status === "source_changed"
+            ? `${name} (edited copy · imported source changed)`
+            : `${name} (edited playlist)`;
+      }
       li.addEventListener("click", () => {
         this.activeCrateId = null;
         this.playlistSel = id;
+        this.playlistSortKey = null;
+        this.playlistSortDir = 1;
         this.facetSel = this.artistSel = this.albumSel = null;
         this.bpmMin = this.bpmMax = null;
         this.camelotKey = null;
         this.unplayedOnly = false;
+        this.selectedKeys.clear();
+        this.anchorKey = null;
+        this.focusKey = null;
+        this.renderHeader();
         this.renderRail();
-        this.recompute();
+        if (plSummary) {
+          if (this.playlistDetails.has(plSummary.id)) this.recompute();
+          void this.loadPlaylistDetail(plSummary.id);
+        } else {
+          this.recompute();
+        }
       });
-      li.addEventListener("dblclick", () => void playFrom(this.rows.map((t) => t.id), 0));
+      li.addEventListener("dblclick", () => this.playProjectedFrom(0));
+      if (plSummary) {
+        li.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          this.openRailPlaylistMenu(plSummary, e.clientX, e.clientY, li);
+        });
+      }
       this.railList.append(li);
     };
 
@@ -1281,7 +1935,11 @@ export class LibraryView {
         const right = h("span", "rail-right");
         const cntEl = h("span", "rail-count num-tabular");
         cntEl.textContent = this.countCrateMatches(crate).toLocaleString();
-        const delBtn = h("button", "rail-del", { type: "button", title: `Remove "${crate.name}"`, "aria-label": `Remove Smart Crate ${crate.name}` });
+        const delBtn = h("button", "rail-del", {
+          type: "button",
+          title: `Remove "${crate.name}"`,
+          "aria-label": `Remove Smart Crate ${crate.name}`,
+        });
         delBtn.textContent = "×";
         delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -1290,20 +1948,31 @@ export class LibraryView {
         right.append(cntEl, delBtn);
         li.append(nameEl, right);
         li.addEventListener("click", () => this.applySmartCrate(crate));
-        li.addEventListener("dblclick", () => void playFrom(this.rows.map((t) => t.id), 0));
+        li.addEventListener("dblclick", () => this.playProjectedFrom(0));
         this.railList.append(li);
       }
     }
 
-    if (this.playlists.length) {
-      addSection("Playlists");
-      for (const p of this.playlists) add(p.id, p.name, p.track_ids.length);
+    const visiblePlaylists = this.playlists.filter((p) => !p.hidden);
+    addSection("Playlists", {
+      text: "+ New",
+      title: "Create a new native playlist",
+      onClick: () => void this.promptCreatePlaylist(),
+    });
+    if (!visiblePlaylists.length) {
+      const empty = h("li", "rail-empty", { role: "presentation" });
+      empty.textContent = "Click + New or import foobar2000/M3U";
+      this.railList.append(empty);
+    } else {
+      for (const p of visiblePlaylists) {
+        add(p.id, p.name, p.item_count, p);
+      }
     }
   }
 
   private paintCover() {
-    const sel = this.selectedId != null ? store.byId.get(this.selectedId) ?? null : null;
-    const t = sel ?? store.nowPlaying;
+    const focused = this.focusedRow();
+    const t = focused?.track ?? store.nowPlaying;
     const hidden = !!t && t.id === store.nowPlayingId && store.blind;
     void drawCover(this.coverCanvas, t, hidden);
     if (!t) {
@@ -1320,19 +1989,73 @@ export class LibraryView {
     (this.coverMeta.children[2] as HTMLElement).textContent = [t.label, t.scene].filter(Boolean).join(" · ");
   }
 
-  // -------------------------------------------------------------- interaction
+  // -------------------------------------------------------------- projected-key selection
 
-  private select(i: number) {
-    const t = this.rows[i];
-    if (!t) return;
-    this.selectedId = t.id;
-    this.drawer.setInspectedTrack(t.id);
+  private afterSelectionChange() {
+    const focused = this.focusedRow();
+    this.drawer.setInspectedTrack(focused?.trackId ?? null);
     this.table.invalidate();
+    this.updateStatusBar();
     this.paintCover();
   }
 
-  private selectedIndex() {
-    return this.selectedId == null ? -1 : this.rows.findIndex((t) => t.id === this.selectedId);
+  private selectSingle(i: number) {
+    const r = this.rows[i];
+    if (!r) return;
+    this.selectedKeys.clear();
+    this.selectedKeys.add(r.key);
+    this.anchorKey = r.key;
+    this.focusKey = r.key;
+    this.afterSelectionChange();
+  }
+
+  private selectToggle(i: number) {
+    const r = this.rows[i];
+    if (!r) return;
+    if (this.selectedKeys.has(r.key)) this.selectedKeys.delete(r.key);
+    else this.selectedKeys.add(r.key);
+    this.anchorKey = r.key;
+    this.focusKey = r.key;
+    this.afterSelectionChange();
+  }
+
+  private selectRange(toIndex: number, additive: boolean) {
+    const target = this.rows[toIndex];
+    if (!target) return;
+    const anchorIdx =
+      this.anchorKey != null && this.keyToIndex.has(this.anchorKey)
+        ? this.keyToIndex.get(this.anchorKey)!
+        : this.focusKey != null && this.keyToIndex.has(this.focusKey)
+          ? this.keyToIndex.get(this.focusKey)!
+          : toIndex;
+    if (!additive) this.selectedKeys.clear();
+    const lo = Math.min(anchorIdx, toIndex);
+    const hi = Math.max(anchorIdx, toIndex);
+    for (let k = lo; k <= hi; k++) {
+      this.selectedKeys.add(this.rows[k].key);
+    }
+    if (!this.anchorKey || !this.keyToIndex.has(this.anchorKey)) {
+      this.anchorKey = this.rows[anchorIdx].key;
+    }
+    this.focusKey = target.key;
+    this.afterSelectionChange();
+  }
+
+  private selectAll() {
+    if (!this.rows.length) return;
+    this.selectedKeys.clear();
+    for (const r of this.rows) this.selectedKeys.add(r.key);
+    if (!this.focusKey || !this.keyToIndex.has(this.focusKey)) {
+      this.focusKey = this.rows[0].key;
+    }
+    if (!this.anchorKey || !this.keyToIndex.has(this.anchorKey)) {
+      this.anchorKey = this.focusKey;
+    }
+    this.afterSelectionChange();
+  }
+
+  private focusedIndex(): number {
+    return this.focusKey != null ? this.keyToIndex.get(this.focusKey) ?? -1 : -1;
   }
 
   private rowIndexFromEvent(e: Event): number {
@@ -1340,122 +2063,877 @@ export class LibraryView {
     return r ? Number(r.dataset.index) : -1;
   }
 
+  private async removeSelectedFromPlaylist() {
+    const pl = this.activePlaylistSummary();
+    if (!pl || !pl.capabilities.can_remove) return;
+    const sel = this.selectedRowsInProjectedOrder();
+    if (!sel.length) return;
+    const entryIds = sel.map((r) => r.key);
+    await this.runPlaylistMutation(
+      pl.id,
+      { op: "remove", entry_ids: entryIds },
+      {
+        undoMessage: `Removed ${entryIds.length} track${entryIds.length === 1 ? "" : "s"} from "${pl.name}"`,
+      },
+    );
+  }
+
+  private async nudgeSelectedInPlaylist(delta: -1 | 1) {
+    if (!this.canReorderInTable()) return;
+    const pl = this.activePlaylistSummary();
+    if (!pl) return;
+    const selIndices = this.rows
+      .map((r, i) => (this.selectedKeys.has(r.key) ? i : -1))
+      .filter((i) => i >= 0);
+    if (!selIndices.length) return;
+    const entryIds = selIndices.map((i) => this.rows[i].key);
+    const selSet = new Set(selIndices);
+
+    let beforeEntryId: string | null = null;
+    if (delta === -1) {
+      const first = selIndices[0];
+      if (first <= 0) return;
+      let target = first - 1;
+      while (target >= 0 && selSet.has(target)) target--;
+      if (target < 0) return;
+      beforeEntryId = this.rows[target].key;
+    } else {
+      const last = selIndices[selIndices.length - 1];
+      if (last >= this.rows.length - 1) return;
+      // Place after the next unselected row -> before the row after that (or null for end).
+      let afterNext = last + 2;
+      while (afterNext < this.rows.length && selSet.has(afterNext)) afterNext++;
+      beforeEntryId = afterNext < this.rows.length ? this.rows[afterNext].key : null;
+    }
+
+    await this.runPlaylistMutation(
+      pl.id,
+      { op: "move", entry_ids: entryIds, before_entry_id: beforeEntryId },
+      { undoMessage: `Moved ${entryIds.length} track${entryIds.length === 1 ? "" : "s"} in "${pl.name}"` },
+    );
+  }
+
   private bindTableEvents() {
-    this.viewport.addEventListener("click", (e) => {
-      const i = this.rowIndexFromEvent(e);
-      if (i >= 0) this.select(i);
-    });
-    this.viewport.addEventListener("dblclick", (e) => {
-      const i = this.rowIndexFromEvent(e);
-      if (i >= 0) {
-        e.preventDefault();
-        window.getSelection()?.removeAllRanges();
-        void playFrom(this.rows.map((t) => t.id), i);
-      }
-    });
-    this.viewport.addEventListener("contextmenu", (e) => {
-      const i = this.rowIndexFromEvent(e);
-      if (i < 0) return;
-      e.preventDefault();
-      this.select(i);
-      this.openMenu(this.rows[i], e.clientX, e.clientY);
-    });
-    this.viewport.addEventListener("keydown", (e) => {
-      const cur = this.selectedIndex();
-      let n = cur;
-      switch (e.key) {
-        case "ArrowDown":
-          n = Math.min(this.rows.length - 1, cur + 1);
-          break;
-        case "ArrowUp":
-          n = Math.max(0, cur - 1);
-          break;
-        case "PageDown":
-          n = Math.min(this.rows.length - 1, cur + this.table.pageSize());
-          break;
-        case "PageUp":
-          n = Math.max(0, cur - this.table.pageSize());
-          break;
-        case "Home":
-          n = 0;
-          break;
-        case "End":
-          n = this.rows.length - 1;
-          break;
-        case "Enter":
-          if (cur >= 0) void playFrom(this.rows.map((t) => t.id), cur);
-          e.preventDefault();
-          return;
-        case "ContextMenu": {
-          if (cur < 0) return;
-          const r = this.viewport.getBoundingClientRect();
-          this.openMenu(this.rows[cur], r.left + 80, r.top + (cur * store.rowHeight - this.viewport.scrollTop) + store.rowHeight);
-          e.preventDefault();
+    const sig = this.abortCtrl.signal;
+    this.viewport.addEventListener(
+      "click",
+      (e) => {
+        if (this.suppressNextClick) {
+          this.suppressNextClick = false;
           return;
         }
-        default:
+        const i = this.rowIndexFromEvent(e);
+        if (i < 0) return;
+        const ctrl = e.ctrlKey || e.metaKey;
+        if (e.shiftKey) this.selectRange(i, ctrl);
+        else if (ctrl) this.selectToggle(i);
+        else this.selectSingle(i);
+      },
+      { signal: sig },
+    );
+
+    this.viewport.addEventListener(
+      "dblclick",
+      (e) => {
+        const i = this.rowIndexFromEvent(e);
+        if (i >= 0) {
+          e.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          this.playProjectedFrom(i);
+        }
+      },
+      { signal: sig },
+    );
+
+    this.viewport.addEventListener(
+      "contextmenu",
+      (e) => {
+        const i = this.rowIndexFromEvent(e);
+        if (i < 0) return;
+        e.preventDefault();
+        const row = this.rows[i];
+        if (!this.selectedKeys.has(row.key)) {
+          this.selectSingle(i);
+        } else {
+          this.focusKey = row.key;
+          this.afterSelectionChange();
+        }
+        this.openRowContextMenu(e.clientX, e.clientY);
+      },
+      { signal: sig },
+    );
+
+    this.viewport.addEventListener(
+      "keydown",
+      (e) => {
+        if (isEditableTarget(e.target)) return;
+        const ctrl = e.ctrlKey || e.metaKey;
+
+        if (ctrl && e.key.toLowerCase() === "a") {
+          e.preventDefault();
+          this.selectAll();
           return;
-      }
-      e.preventDefault();
-      if (n >= 0) {
-        this.select(n);
-        this.table.scrollToIndex(n);
-      }
-    });
+        }
+        if (e.key === "Delete" && this.activePlaylistSummary()?.capabilities.can_remove && this.selectedKeys.size > 0) {
+          e.preventDefault();
+          void this.removeSelectedFromPlaylist();
+          return;
+        }
+        if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && this.canReorderInTable()) {
+          e.preventDefault();
+          void this.nudgeSelectedInPlaylist(e.key === "ArrowUp" ? -1 : 1);
+          return;
+        }
+
+        const cur = this.focusedIndex();
+        let n = cur;
+        switch (e.key) {
+          case "ArrowDown":
+            n = Math.min(this.rows.length - 1, cur + 1);
+            break;
+          case "ArrowUp":
+            n = Math.max(0, cur <= 0 ? 0 : cur - 1);
+            break;
+          case "PageDown":
+            n = Math.min(this.rows.length - 1, Math.max(0, cur) + this.table.pageSize());
+            break;
+          case "PageUp":
+            n = Math.max(0, Math.max(0, cur) - this.table.pageSize());
+            break;
+          case "Home":
+            n = 0;
+            break;
+          case "End":
+            n = this.rows.length - 1;
+            break;
+          case "Enter":
+            if (cur >= 0) this.playProjectedFrom(cur);
+            e.preventDefault();
+            return;
+          case "ContextMenu":
+          case "F10": {
+            if (e.key === "F10" && !e.shiftKey) return;
+            if (cur < 0) return;
+            e.preventDefault();
+            const r = this.viewport.getBoundingClientRect();
+            this.openRowContextMenu(
+              r.left + 80,
+              r.top + (cur * store.rowHeight - this.viewport.scrollTop) + store.rowHeight,
+            );
+            return;
+          }
+          default:
+            return;
+        }
+        e.preventDefault();
+        if (n >= 0 && n < this.rows.length) {
+          if (e.shiftKey) this.selectRange(n, ctrl);
+          else this.selectSingle(n);
+          this.table.scrollToIndex(n);
+        }
+      },
+      { signal: sig },
+    );
   }
 
-  // -------------------------------------------------------------- context menu
+  // -------------------------------------------------------------- pointer-capture drag-and-drop
+
+  private bindDragEvents() {
+    const sig = this.abortCtrl.signal;
+
+    this.viewport.addEventListener(
+      "pointerdown",
+      (e) => {
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement).closest(".row-thumb, button")) return;
+        const i = this.rowIndexFromEvent(e);
+        if (i < 0 || !this.rows[i]) return;
+        const clickedRow = this.rows[i];
+
+        const draggedRows = this.selectedKeys.has(clickedRow.key)
+          ? this.selectedRowsInProjectedOrder()
+          : [clickedRow];
+        const pl = this.activePlaylistSummary();
+
+        this.drag = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+          active: false,
+          draggedRows,
+          canReorderSelf: this.canReorderInTable(),
+          sourcePlaylistId: pl?.id ?? null,
+          sourcePlaylistRev: pl?.revision ?? 1,
+          viewportRect: this.viewport.getBoundingClientRect(),
+          railTargets: [],
+          queueRect: null,
+          hoverRailId: null,
+          hoverQueueIndex: null,
+          hoverSelfInsertIndex: null,
+          scrollRaf: 0,
+        };
+      },
+      { signal: sig },
+    );
+
+    this.viewport.addEventListener(
+      "pointermove",
+      (e) => {
+        const d = this.drag;
+        if (!d || e.pointerId !== d.pointerId) return;
+        d.lastX = e.clientX;
+        d.lastY = e.clientY;
+
+        if (!d.active) {
+          if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < DRAG_THRESHOLD_PX) return;
+          d.active = true;
+          this.suppressNextClick = true;
+          this.viewport.setPointerCapture(d.pointerId);
+          // Snapshot cached target rectangles once at drag start (zero DOM layout walk per pointermove).
+          d.viewportRect = this.viewport.getBoundingClientRect();
+          d.railTargets = [...this.railList.querySelectorAll<HTMLElement>(".rail-item[data-playlist-id]")].map((el) => ({
+            id: el.dataset.playlistId!,
+            name: el.dataset.playlistName ?? "Playlist",
+            rect: el.getBoundingClientRect(),
+            el,
+          }));
+          d.queueRect = this.drawer.getQueueDropRect();
+          this.dragGhost.textContent =
+            d.draggedRows.length === 1
+              ? d.draggedRows[0].track?.title ?? d.draggedRows[0].entry?.display_name ?? "1 track"
+              : `${d.draggedRows.length.toLocaleString()} tracks`;
+          this.dragGhost.hidden = false;
+          this.el.classList.add("is-row-dragging");
+          // Push Escape cancel at top of LIFO stack so Escape cancels drag BEFORE underlying overlays.
+          escapeStack.push("table-drag", () => this.cancelDrag());
+          this.startDragLoop();
+        }
+
+        this.updateDragVisuals(d);
+      },
+      { signal: sig },
+    );
+
+    this.viewport.addEventListener(
+      "pointerup",
+      (e) => {
+        const d = this.drag;
+        if (!d || e.pointerId !== d.pointerId) return;
+        const wasActive = d.active;
+        const snapshot = d;
+        this.cleanupDragVisuals(d);
+        this.drag = null;
+        if (wasActive) {
+          void this.commitDragDrop(snapshot);
+        }
+      },
+      { signal: sig },
+    );
+
+    const onAbort = (e: PointerEvent) => {
+      if (this.drag && e.pointerId === this.drag.pointerId) {
+        this.cancelDrag();
+      }
+    };
+    this.viewport.addEventListener("pointercancel", onAbort, { signal: sig });
+    this.viewport.addEventListener("lostpointercapture", onAbort, { signal: sig });
+    window.addEventListener("blur", () => this.cancelDrag(), { signal: sig });
+  }
+
+  private startDragLoop() {
+    const tick = () => {
+      const d = this.drag;
+      if (!d || !d.active) return;
+      const r = d.viewportRect;
+      if (d.lastX >= r.left && d.lastX <= r.right && d.lastY >= r.top && d.lastY <= r.bottom) {
+        const distTop = d.lastY - r.top;
+        const distBot = r.bottom - d.lastY;
+        if (distTop < EDGE_SCROLL_PX) {
+          this.viewport.scrollTop -= Math.ceil(((EDGE_SCROLL_PX - distTop) / EDGE_SCROLL_PX) * 14);
+          this.updateDragVisuals(d);
+        } else if (distBot < EDGE_SCROLL_PX) {
+          this.viewport.scrollTop += Math.ceil(((EDGE_SCROLL_PX - distBot) / EDGE_SCROLL_PX) * 14);
+          this.updateDragVisuals(d);
+        }
+      }
+      d.scrollRaf = requestAnimationFrame(tick);
+    };
+    if (this.drag) this.drag.scrollRaf = requestAnimationFrame(tick);
+  }
+
+  private updateDragVisuals(d: ActiveDragState) {
+    this.dragGhost.style.transform = `translate3d(${Math.round(d.lastX + 14)}px, ${Math.round(d.lastY + 12)}px, 0)`;
+
+    // Clear previous hover targets
+    for (const rt of d.railTargets) rt.el.classList.remove("is-drop-target");
+    d.hoverRailId = null;
+    d.hoverQueueIndex = null;
+    d.hoverSelfInsertIndex = null;
+    this.dragInsertLine.hidden = true;
+    this.drawer.setQueueDropIndicator(null);
+
+    // 1. Check rail playlist targets
+    for (const rt of d.railTargets) {
+      if (
+        d.lastX >= rt.rect.left &&
+        d.lastX <= rt.rect.right &&
+        d.lastY >= rt.rect.top &&
+        d.lastY <= rt.rect.bottom &&
+        rt.id !== d.sourcePlaylistId
+      ) {
+        d.hoverRailId = rt.id;
+        rt.el.classList.add("is-drop-target");
+        return;
+      }
+    }
+
+    // 2. Check Queue drawer drop target
+    if (
+      d.queueRect &&
+      d.lastX >= d.queueRect.left &&
+      d.lastX <= d.queueRect.right &&
+      d.lastY >= d.queueRect.top &&
+      d.lastY <= d.queueRect.bottom
+    ) {
+      const idx = this.drawer.queueInsertIndexAt(d.lastY, d.queueRect);
+      d.hoverQueueIndex = idx;
+      this.drawer.setQueueDropIndicator(idx);
+      return;
+    }
+
+    // 3. Check same-playlist reorder inside viewport (disabled in sorted/filtered projections)
+    if (
+      d.canReorderSelf &&
+      d.lastX >= d.viewportRect.left &&
+      d.lastX <= d.viewportRect.right &&
+      d.lastY >= d.viewportRect.top &&
+      d.lastY <= d.viewportRect.bottom
+    ) {
+      const relY = d.lastY - d.viewportRect.top + this.viewport.scrollTop;
+      const insertIdx = Math.max(0, Math.min(this.rows.length, Math.round(relY / store.rowHeight)));
+      d.hoverSelfInsertIndex = insertIdx;
+      this.dragInsertLine.hidden = false;
+      this.dragInsertLine.style.transform = `translateY(${insertIdx * store.rowHeight}px)`;
+    }
+  }
+
+  private cleanupDragVisuals(d: ActiveDragState) {
+    escapeStack.remove("table-drag");
+    if (d.scrollRaf) {
+      cancelAnimationFrame(d.scrollRaf);
+      d.scrollRaf = 0;
+    }
+    if (d.active && this.viewport.hasPointerCapture(d.pointerId)) {
+      this.viewport.releasePointerCapture(d.pointerId);
+    }
+    for (const rt of d.railTargets) rt.el.classList.remove("is-drop-target");
+    this.dragInsertLine.hidden = true;
+    this.dragGhost.hidden = true;
+    this.drawer.setQueueDropIndicator(null);
+    this.el.classList.remove("is-row-dragging");
+  }
+
+  private cancelDrag() {
+    if (!this.drag) return;
+    this.cleanupDragVisuals(this.drag);
+    this.drag = null;
+  }
+
+  private async commitDragDrop(d: ActiveDragState) {
+    // 1. Drop onto rail playlist -> Append in projected order
+    if (d.hoverRailId) {
+      const target = this.playlists.find((p) => p.id === d.hoverRailId);
+      if (!target) return;
+      const items = d.draggedRows.map(toPlaylistItemInput).filter((x): x is PlaylistItemInput => !!x);
+      if (!items.length) return;
+      const res = await this.runPlaylistMutation(
+        target.id,
+        { op: "append", items },
+        {
+          undoMessage: `Added ${items.length} track${items.length === 1 ? "" : "s"} to "${target.name}"`,
+        },
+      );
+      if (res && res.inserted_count === 0) toast(`No tracks added to "${target.name}"`);
+      return;
+    }
+
+    // 2. Drop onto Queue drawer -> Insert at anchor (never moves currently playing item)
+    if (d.hoverQueueIndex != null) {
+      const ids = d.draggedRows.map((r) => r.trackId).filter((id): id is string => !!id);
+      if (!ids.length) {
+        toast("Selected items are not playable", "error");
+        return;
+      }
+      insertIntoQueueAt(ids, d.hoverQueueIndex);
+      toast(`Inserted ${ids.length} track${ids.length === 1 ? "" : "s"} into Queue`);
+      return;
+    }
+
+    // 3. Same-playlist reorder
+    if (d.canReorderSelf && d.sourcePlaylistId && d.hoverSelfInsertIndex != null) {
+      const movedSet = new Set(d.draggedRows.map((r) => r.key));
+      // Preserve stored relative order of moved entries.
+      const movedEntryIds = this.rows.filter((r) => movedSet.has(r.key)).map((r) => r.key);
+      if (!movedEntryIds.length) return;
+
+      // Resolve anchor `before_entry_id` skipping moved rows so anchor is never inside moved set.
+      let anchorIdx = d.hoverSelfInsertIndex;
+      while (anchorIdx < this.rows.length && movedSet.has(this.rows[anchorIdx].key)) {
+        anchorIdx++;
+      }
+      const beforeEntryId = anchorIdx < this.rows.length ? this.rows[anchorIdx].key : null;
+
+      // Skip pure no-op drops
+      const currentNonMovedBeforeAnchor = this.rows
+        .slice(0, anchorIdx)
+        .filter((r) => !movedSet.has(r.key)).length;
+      const currentOrder = this.rows.map((r) => r.key);
+      const nextOrder: string[] = [];
+      let inserted = false;
+      for (const r of this.rows) {
+        if (movedSet.has(r.key)) continue;
+        if (beforeEntryId === r.key) {
+          nextOrder.push(...movedEntryIds);
+          inserted = true;
+        }
+        nextOrder.push(r.key);
+      }
+      if (!inserted) nextOrder.push(...movedEntryIds);
+      const unchanged = nextOrder.length === currentOrder.length && nextOrder.every((k, idx) => k === currentOrder[idx]);
+      if (unchanged && currentNonMovedBeforeAnchor >= 0) return;
+
+      await this.runPlaylistMutation(
+        d.sourcePlaylistId,
+        { op: "move", entry_ids: movedEntryIds, before_entry_id: beforeEntryId },
+        {
+          expectedRevision: d.sourcePlaylistRev,
+          undoMessage: `Reordered ${movedEntryIds.length} track${movedEntryIds.length === 1 ? "" : "s"}`,
+        },
+      );
+    }
+  }
+
+  // -------------------------------------------------------------- context menu & submenu
 
   private bindMenu() {
-    const close = () => this.closeMenu();
-    document.addEventListener("pointerdown", (e) => {
-      if (!this.menu.hidden && !this.menu.contains(e.target as Node)) close();
-    });
-    this.viewport.addEventListener("scroll", close, { passive: true });
-    window.addEventListener("blur", close);
-    this.menu.addEventListener("keydown", (e) => {
-      const items = [...this.menu.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
-      const i = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (e.key === "ArrowDown") items[(i + 1) % items.length]?.focus();
-      else if (e.key === "ArrowUp") items[(i - 1 + items.length) % items.length]?.focus();
-      else return;
-      e.preventDefault();
-    });
+    const sig = this.abortCtrl.signal;
+    const close = () => this.closeMenu(false);
+    document.addEventListener(
+      "pointerdown",
+      (e) => {
+        const target = e.target as Node;
+        if (!this.menu.hidden && !this.menu.contains(target) && !this.submenu.contains(target)) {
+          this.closeMenu(false);
+        }
+      },
+      { signal: sig },
+    );
+    this.viewport.addEventListener("scroll", close, { passive: true, signal: sig });
+    window.addEventListener("blur", close, { signal: sig });
+
+    const bindMenuKeys = (el: HTMLElement, isSub: boolean) => {
+      el.addEventListener(
+        "keydown",
+        (e) => {
+          const items = [...el.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
+          const i = items.indexOf(document.activeElement as HTMLButtonElement);
+          if (e.key === "ArrowDown") {
+            items[(i + 1) % items.length]?.focus();
+            e.preventDefault();
+          } else if (e.key === "ArrowUp") {
+            items[(i - 1 + items.length) % items.length]?.focus();
+            e.preventDefault();
+          } else if (isSub && e.key === "ArrowLeft") {
+            this.closeSubmenu(true);
+            e.preventDefault();
+          }
+        },
+        { signal: sig },
+      );
+    };
+    bindMenuKeys(this.menu, false);
+    bindMenuKeys(this.submenu, true);
   }
 
-  openMenu(t: Track, x: number, y: number, trigger?: HTMLElement | null) {
-    const restoreEl = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : this.viewport);
-    const cur = store.nowPlaying;
-    const canBridge = !!cur && cur.id !== t.id;
-    this.menu.innerHTML = "";
-    const item = (label: string, run: () => void, opts: { disabled?: boolean; hint?: string; checked?: boolean } = {}) => {
-      const b = h("button", "ctx-item", { type: "button", role: opts.checked == null ? "menuitem" : "menuitemcheckbox" });
+  private closeSubmenu(restoreParentFocus = false) {
+    escapeStack.remove("ctx-submenu");
+    if (this.submenu.hidden) return;
+    this.submenu.hidden = true;
+    if (restoreParentFocus) {
+      this.menu.querySelector<HTMLButtonElement>("[data-submenu='add-to-playlist']")?.focus({ preventScroll: true });
+    }
+  }
+
+  private openAddToPlaylistSubmenu(anchorBtn: HTMLButtonElement, itemsToAdd: PlaylistItemInput[]) {
+    this.submenu.textContent = "";
+    const addBtn = (label: string, onClick: () => void, opts: { hint?: string; primary?: boolean } = {}) => {
+      const b = h("button", `ctx-item${opts.primary ? " ctx-item-accent" : ""}`, { type: "button", role: "menuitem" });
+      b.innerHTML = `<span class="ctx-label"></span><span class="ctx-hint"></span>`;
+      (b.children[0] as HTMLElement).textContent = label;
+      (b.children[1] as HTMLElement).textContent = opts.hint ?? "";
+      b.addEventListener("click", () => {
+        this.closeMenu(false);
+        onClick();
+      });
+      this.submenu.append(b);
+    };
+
+    addBtn(
+      "+ New Playlist…",
+      () => void this.promptCreatePlaylist(itemsToAdd),
+      { primary: true },
+    );
+
+    const editable = this.playlists.filter((p) => !p.hidden && p.capabilities.can_append);
+    if (editable.length) {
+      this.submenu.append(h("div", "ctx-sep", { role: "separator" }));
+      for (const pl of editable) {
+        addBtn(
+          pl.name,
+          () => {
+            void this.runPlaylistMutation(
+              pl.id,
+              { op: "append", items: itemsToAdd },
+              {
+                undoMessage: `Added ${itemsToAdd.length} track${itemsToAdd.length === 1 ? "" : "s"} to "${pl.name}"`,
+              },
+            );
+          },
+          { hint: pl.item_count.toLocaleString() },
+        );
+      }
+    }
+
+    this.submenu.hidden = false;
+    const ar = anchorBtn.getBoundingClientRect();
+    const sr = this.submenu.getBoundingClientRect();
+    const fitsRight = ar.right + sr.width + 8 <= window.innerWidth;
+    const left = fitsRight ? ar.right + 2 : Math.max(8, ar.left - sr.width - 2);
+    const top = Math.max(8, Math.min(window.innerHeight - sr.height - 8, ar.top));
+    this.submenu.style.left = `${Math.round(left)}px`;
+    this.submenu.style.top = `${Math.round(top)}px`;
+    escapeStack.push("ctx-submenu", () => this.closeSubmenu(true));
+  }
+
+  private openRowContextMenu(x: number, y: number, trigger?: HTMLElement | null) {
+    const selRows = this.selectedRowsInProjectedOrder();
+    const focused = this.focusedRow() ?? selRows[0] ?? null;
+    if (!focused) return;
+    const targetRows = selRows.length ? selRows : [focused];
+    const savedFocusKey = focused.key;
+    const restoreFocus: FocusTarget = trigger ?? (() => this.restoreTableFocus(savedFocusKey));
+    this.openCapabilityMenu(targetRows, focused, x, y, restoreFocus);
+  }
+
+  private openCapabilityMenu(
+    targetRows: ProjectedRow[],
+    focused: ProjectedRow,
+    x: number,
+    y: number,
+    restoreFocus: FocusTarget,
+  ) {
+    this.closeSubmenu(false);
+    this.menuRestoreFocus = restoreFocus;
+    this.menu.textContent = "";
+
+    const count = targetRows.length;
+    const multi = count > 1;
+    const playableIds = targetRows.map((r) => r.trackId).filter((id): id is string => !!id);
+    const catalogTracks = targetRows
+      .map((r) => r.track)
+      .filter((t): t is Track => !!t && !t.id.startsWith("ext:"));
+    const focusTrack = focused.track;
+    const focusIsCatalog = !!focusTrack && !focusTrack.id.startsWith("ext:");
+    const playlistInputs = targetRows.map(toPlaylistItemInput).filter((x): x is PlaylistItemInput => !!x);
+    const activePl = this.activePlaylistSummary();
+
+    // Deduplicated physical paths for file operations
+    const physicalPaths = Array.from(
+      new Set(
+        targetRows
+          .map((r) => r.track?.path ?? r.entry?.locator ?? "")
+          .map((p) => p.trim())
+          .filter(Boolean),
+      ),
+    );
+
+    const addHeader = (text: string) => {
+      const hdr = h("div", "ctx-header", { role: "presentation" });
+      hdr.textContent = text;
+      this.menu.append(hdr);
+    };
+    const item = (
+      label: string,
+      run: () => void,
+      opts: { disabled?: boolean; hint?: string; checked?: boolean; danger?: boolean; keepFocus?: boolean } = {},
+    ) => {
+      const b = h("button", `ctx-item${opts.danger ? " ctx-item-danger" : ""}`, {
+        type: "button",
+        role: opts.checked == null ? "menuitem" : "menuitemcheckbox",
+      });
       if (opts.checked != null) b.setAttribute("aria-checked", String(opts.checked));
       b.disabled = !!opts.disabled;
       b.innerHTML = `<span class="ctx-label"></span><span class="ctx-hint"></span>`;
       (b.children[0] as HTMLElement).textContent = label;
       (b.children[1] as HTMLElement).textContent = opts.hint ?? "";
+      b.addEventListener("mouseenter", () => this.closeSubmenu(false));
       b.addEventListener("click", () => {
-        this.closeMenu();
+        // For atomic menu->modal transitions, close menu without bouncing focus back to the table.
+        this.closeMenu(!opts.keepFocus);
         run();
       });
       this.menu.append(b);
+      return b;
     };
     const sep = () => this.menu.append(h("div", "ctx-sep", { role: "separator" }));
 
-    item("Play", () => void playFrom(this.rows.map((r) => r.id), this.rows.indexOf(t)), { hint: "Enter" });
-    item("Play next", () => {
-      enqueueAfterCurrent([t.id]);
-      toast(`Queued next: ${t.title}`);
-    });
+    if (multi) {
+      addHeader(`${count.toLocaleString()} tracks selected`);
+    }
+
+    // Playback group
+    item(
+      multi ? `Play ${playableIds.length.toLocaleString()} Selected` : "Play Now",
+      () => {
+        if (multi) {
+          void playFrom(playableIds, 0);
+        } else {
+          const idx = this.keyToIndex.get(focused.key);
+          if (idx != null) this.playProjectedFrom(idx);
+          else if (focused.trackId) void playFrom([focused.trackId], 0);
+        }
+      },
+      { disabled: !playableIds.length, hint: multi ? "" : "Enter" },
+    );
+    item(
+      "Play Next",
+      () => {
+        enqueueAfterCurrent(playableIds);
+        toast(multi ? `Queued ${playableIds.length} tracks up next` : `Queued next: ${focusTrack?.title ?? ""}`);
+      },
+      { disabled: !playableIds.length },
+    );
+    item(
+      "Add to Queue",
+      () => {
+        appendToQueue(playableIds);
+        toast(multi ? `Added ${playableIds.length} tracks to Queue` : `Added to Queue: ${focusTrack?.title ?? ""}`);
+      },
+      { disabled: !playableIds.length },
+    );
+
     sep();
-    item("Bridge here from current song (8 tracks)", () => void this.bridgeTo(t), {
-      disabled: !canBridge,
-      hint: canBridge ? "geodesic" : cur ? "current track" : "nothing playing",
+
+    // Playlist group
+    const subTrigger = h("button", "ctx-item ctx-has-sub", {
+      type: "button",
+      role: "menuitem",
+      "aria-haspopup": "menu",
+      "data-submenu": "add-to-playlist",
     });
-    item("Save to Sample Jar (Ableton)", () => void this.stageToJar(t), { hint: "roulette" });
-    item("Start Auto DJ from track", () => void startRadioFromTrack(t.id), { hint: "dj" });
+    subTrigger.disabled = !playlistInputs.length;
+    subTrigger.innerHTML = `<span class="ctx-label">Add to Playlist</span><span class="ctx-hint">▸</span>`;
+    subTrigger.addEventListener("mouseenter", () => {
+      if (!subTrigger.disabled) this.openAddToPlaylistSubmenu(subTrigger, playlistInputs);
+    });
+    subTrigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!subTrigger.disabled) {
+        this.openAddToPlaylistSubmenu(subTrigger, playlistInputs);
+        this.submenu.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
+      }
+    });
+    subTrigger.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" && !subTrigger.disabled) {
+        e.preventDefault();
+        this.openAddToPlaylistSubmenu(subTrigger, playlistInputs);
+        this.submenu.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
+      }
+    });
+    this.menu.append(subTrigger);
+
+    if (activePl) {
+      if (this.canReorderInTable()) {
+        item("Move Up in Playlist", () => void this.nudgeSelectedInPlaylist(-1), { hint: "Alt+↑" });
+        item("Move Down in Playlist", () => void this.nudgeSelectedInPlaylist(1), { hint: "Alt+↓" });
+      }
+      item(
+        multi ? `Remove ${count.toLocaleString()} from "${activePl.name}"` : `Remove from "${activePl.name}"`,
+        () => void this.removeSelectedFromPlaylist(),
+        { disabled: !activePl.capabilities.can_remove, hint: "Del", danger: true },
+      );
+    }
+
     sep();
+
+    // File & Inspection group (foobar2000 essentials)
+    item(
+      "Open Containing Folder",
+      () => {
+        if (!physicalPaths.length) return;
+        const parentFolders = new Set(
+          physicalPaths.map((p) => {
+            const norm = p.replace(/^file:\/\//i, "").replace(/\//g, "\\");
+            const idx = norm.lastIndexOf("\\");
+            return idx > 0 ? norm.slice(0, idx).toLowerCase() : norm.toLowerCase();
+          }),
+        );
+        if (parentFolders.size > 5) {
+          const ok = window.confirm(`Open ${parentFolders.size} separate Explorer windows?`);
+          if (!ok) return;
+        }
+        void api
+          .revealInFileManager(physicalPaths)
+          .then((res) => {
+            if (res.errors.length) toast(res.errors[0], "error");
+          })
+          .catch((e) => toast(`Reveal failed: ${e}`, "error"));
+      },
+      { disabled: !physicalPaths.length, hint: physicalPaths.length > 1 ? `${physicalPaths.length} files` : "" },
+    );
+
+    item(
+      "Copy Artist – Title",
+      () => {
+        const lines = targetRows.map((r) =>
+          r.track ? `${r.track.artist} – ${r.track.title}` : r.entry?.display_name ?? r.key,
+        );
+        void navigator.clipboard
+          ?.writeText(lines.join("\n"))
+          .then(() => toast(`Copied ${lines.length === 1 ? lines[0] : `${lines.length} titles`}`))
+          .catch(() => toast("Clipboard unavailable", "error"));
+      },
+    );
+
+    item(
+      physicalPaths.length > 1 ? `Copy ${physicalPaths.length} File Paths` : "Copy File Path",
+      () => {
+        void navigator.clipboard
+          ?.writeText(physicalPaths.join("\n"))
+          .then(() => toast(`Copied ${physicalPaths.length === 1 ? "file path" : `${physicalPaths.length} paths`}`))
+          .catch(() => toast("Clipboard unavailable", "error"));
+      },
+      { disabled: !physicalPaths.length },
+    );
+
+    item(
+      "Properties…",
+      () => {
+        // Inspect from focused entry first, followed by rest of selection for mixed-selection summary.
+        const ordered: ProjectedRow[] = [focused, ...targetRows.filter((r) => r.key !== focused.key)];
+        const inspectInputs: InspectTrackInput[] = ordered.map((r) => ({
+          track_id: r.trackId,
+          locator: r.track?.path ?? r.entry?.locator ?? null,
+          cue_locator: r.entry?.cue_locator ?? null,
+        }));
+        const heading = multi
+          ? `Properties — ${count.toLocaleString()} tracks selected`
+          : `Properties — ${focusTrack ? `${focusTrack.artist} – ${focusTrack.title}` : focused.entry?.display_name ?? "Track"}`;
+        this.propertiesModal.open(inspectInputs, heading, restoreFocus);
+      },
+      { keepFocus: true },
+    );
+
+    sep();
+
+    // Sonic / Catalog capability group
+    const cur = store.nowPlaying;
+    const canBridge = !multi && focusIsCatalog && !!cur && cur.id !== focusTrack.id;
+    item(
+      "Bridge here from current song (8 tracks)",
+      () => {
+        if (focusTrack) void this.bridgeTo(focusTrack);
+      },
+      {
+        disabled: !canBridge,
+        hint: multi
+          ? "single track"
+          : !focusIsCatalog
+            ? "catalog only"
+            : cur
+              ? cur.id === focusTrack?.id
+                ? "current track"
+                : "geodesic"
+              : "nothing playing",
+      },
+    );
+
+    if (this.onShowInGalaxy) {
+      item(
+        "Show in 3D Galaxy",
+        () => {
+          if (focusTrack) this.onShowInGalaxy?.(focusTrack.id);
+        },
+        {
+          disabled: multi || !focusIsCatalog,
+          hint: multi ? "single track" : focusIsCatalog ? "galaxy" : "catalog only",
+        },
+      );
+    }
+
+    item(
+      "Start Auto DJ from track",
+      () => {
+        if (focusTrack) void startRadioFromTrack(focusTrack.id);
+      },
+      {
+        disabled: multi || !focusIsCatalog,
+        hint: multi ? "single track" : focusIsCatalog ? "dj" : "catalog only",
+      },
+    );
+
+    item(
+      multi ? `Save ${catalogTracks.length} to Sample Jar` : "Save to Sample Jar (Ableton)",
+      () => {
+        void Promise.all(catalogTracks.map((t) => api.stageRoulette(t.id, "track")))
+          .then(() =>
+            toast(
+              catalogTracks.length === 1
+                ? `Saved to Sample Jar: ${catalogTracks[0].title}`
+                : `Saved ${catalogTracks.length} tracks to Sample Jar`,
+            ),
+          )
+          .catch((e) => toast(`Sample Jar failed: ${e}`, "error"));
+      },
+      {
+        disabled: !catalogTracks.length,
+        hint: catalogTracks.length ? "roulette" : "catalog only",
+      },
+    );
+
+    // Rating group (catalog tracks only)
+    const applyRating = (stars: number | null) => {
+      void Promise.all(
+        catalogTracks.map(async (t) => {
+          await api.rateTrack(t.id, stars);
+          t.rating = stars;
+        }),
+      )
+        .then(() => {
+          this.table.invalidate();
+          store.emit("nowplaying");
+          const label = stars === 5 ? "Liked (5★)" : stars === 0.5 ? "Disliked (0.5★)" : "Cleared rating";
+          toast(`${label}${catalogTracks.length > 1 ? ` · ${catalogTracks.length} tracks` : ""}`);
+        })
+        .catch((e) => toast(`Rating failed: ${e}`, "error"));
+    };
+    item("Rate: Like (5★)", () => applyRating(5), {
+      disabled: !catalogTracks.length,
+      checked: !multi && focusTrack?.rating != null && focusTrack.rating >= 4.5,
+      hint: catalogTracks.length ? "" : "catalog only",
+    });
+    item("Rate: Dislike (0.5★)", () => applyRating(0.5), {
+      disabled: !catalogTracks.length,
+      checked: !multi && focusTrack?.rating != null && focusTrack.rating <= 0.5,
+    });
+    if (catalogTracks.some((t) => t.rating != null)) {
+      item("Clear Rating", () => applyRating(null));
+    }
+
+    sep();
+
     item(
       "Toggle optional columns: BPM · Key · DR",
       () => {
@@ -1466,6 +2944,74 @@ export class LibraryView {
       { checked: store.optionalCols },
     );
 
+    this.positionAndShowMenu(x, y, restoreFocus);
+  }
+
+  private openRailPlaylistMenu(pl: PlaylistSummary, x: number, y: number, trigger: HTMLElement) {
+    this.closeSubmenu(false);
+    this.menuRestoreFocus = trigger;
+    this.menu.textContent = "";
+
+    const item = (label: string, run: () => void, opts: { disabled?: boolean; danger?: boolean; hint?: string } = {}) => {
+      const b = h("button", `ctx-item${opts.danger ? " ctx-item-danger" : ""}`, { type: "button", role: "menuitem" });
+      b.disabled = !!opts.disabled;
+      b.innerHTML = `<span class="ctx-label"></span><span class="ctx-hint"></span>`;
+      (b.children[0] as HTMLElement).textContent = label;
+      (b.children[1] as HTMLElement).textContent = opts.hint ?? "";
+      b.addEventListener("click", () => {
+        this.closeMenu(false);
+        run();
+      });
+      this.menu.append(b);
+    };
+
+    item("+ New Playlist…", () => void this.promptCreatePlaylist());
+    this.menu.append(h("div", "ctx-sep", { role: "separator" }));
+    item("Rename…", () => {
+      const next = window.prompt("Rename playlist:", pl.name)?.trim();
+      if (!next || next === pl.name) return;
+      void this.runPlaylistMutation(pl.id, { op: "rename", name: next }, { undoMessage: `Renamed to "${next}"` });
+    });
+    if (pl.capabilities.can_reset) {
+      item(
+        "Reset to Imported Source",
+        () => {
+          const ok = window.confirm(
+            `Discard local edits to "${pl.name}" and revert to the live imported file? (Your foobar2000/M3U file is never modified.)`,
+          );
+          if (!ok) return;
+          void this.runPlaylistMutation(pl.id, { op: "reset" }, { undoMessage: `Reset "${pl.name}" to imported source` });
+        },
+        { hint: pl.source_kind },
+      );
+    }
+    if (pl.capabilities.can_hide) {
+      item(
+        "Hide Imported Playlist",
+        () => {
+          void this.runPlaylistMutation(pl.id, { op: "set_hidden", hidden: true }, { undoMessage: `Hid "${pl.name}"` });
+        },
+        { danger: true },
+      );
+    }
+    if (pl.capabilities.can_delete) {
+      item(
+        "Delete Playlist",
+        () => {
+          const ok = window.confirm(`Permanently delete native playlist "${pl.name}"?`);
+          if (!ok) return;
+          void this.runPlaylistMutation(pl.id, { op: "delete" }).then((res) => {
+            if (res) toast(`Deleted playlist "${pl.name}"`);
+          });
+        },
+        { danger: true },
+      );
+    }
+
+    this.positionAndShowMenu(x, y, trigger);
+  }
+
+  private positionAndShowMenu(x: number, y: number, restoreFocus: FocusTarget) {
     this.menu.hidden = false;
     const r = this.menu.getBoundingClientRect();
     const px = Math.min(x, window.innerWidth - r.width - 8);
@@ -1473,16 +3019,20 @@ export class LibraryView {
     this.menu.style.left = `${Math.max(8, px)}px`;
     this.menu.style.top = `${Math.max(8, py)}px`;
     this.menu.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
-    escapeStack.push("ctxmenu", () => this.closeMenu(), restoreEl);
+    escapeStack.push("ctxmenu", () => this.closeMenu(false), restoreFocus);
   }
 
-  private closeMenu() {
+  private closeMenu(restore = true) {
+    this.closeSubmenu(false);
     escapeStack.remove("ctxmenu");
     if (this.menu.hidden) return;
-    const focusInside = this.menu.contains(document.activeElement);
+    const focusInside = this.menu.contains(document.activeElement) || this.submenu.contains(document.activeElement);
     this.menu.hidden = true;
-    if ((focusInside || this.el.contains(document.activeElement)) && !this.el.closest("[hidden]")) {
-      this.viewport.focus({ preventScroll: true });
+    const target = this.menuRestoreFocus;
+    this.menuRestoreFocus = null;
+    if (restore && focusInside) {
+      if (typeof target === "function") target();
+      else if (target && target.isConnected) target.focus({ preventScroll: true });
     }
   }
 
@@ -1500,20 +3050,12 @@ export class LibraryView {
     }
   }
 
-  private async stageToJar(t: Track) {
-    try {
-      await api.stageRoulette(t.id, "track");
-      toast(`Saved to Sample Jar: ${t.title}`);
-    } catch (e) {
-      toast(`Sample Jar failed: ${e}`, "error");
-    }
-  }
-
   /** Opens the context menu for the now-playing track (bottom-bar ⋮). */
   openMenuForNowPlaying(anchor: HTMLElement) {
     const t = store.nowPlaying;
     if (!t) return;
+    const row: ProjectedRow = { key: t.id, trackId: t.id, track: t };
     const r = anchor.getBoundingClientRect();
-    this.openMenu(t, r.left, r.top - 8 - 190, anchor);
+    this.openCapabilityMenu([row], row, r.left, r.top - 8 - 280, anchor);
   }
 }

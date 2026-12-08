@@ -516,12 +516,129 @@ export interface PreviewResolved {
   cover_url: string | null;
 }
 
-export interface Playlist {
+export interface PlaylistCapabilities {
+  can_reorder: boolean;
+  can_append: boolean;
+  can_remove: boolean;
+  can_rename: boolean;
+  can_delete: boolean;
+  can_hide: boolean;
+  can_reset: boolean;
+}
+
+export interface PlaylistSummary {
   id: string;
   name: string;
-  track_ids: string[];
-  unresolved: number;
-  extra_tracks?: Track[];
+  source_kind: "native" | "fb2k" | "m3u" | string;
+  mode: "live_import" | "snapshot" | "native" | string;
+  source_status: "native" | "live" | "unchanged" | "source_changed" | "source_missing" | string;
+  hidden: boolean;
+  revision: number;
+  item_count: number;
+  unresolved_count: number;
+  capabilities: PlaylistCapabilities;
+}
+
+export interface PlaylistEntry {
+  entry_id: string;
+  ordinal: number;
+  locator: string;
+  cue_locator: string | null;
+  track_id: string | null;
+  resolution: "catalog" | "external" | "missing" | string;
+  display_name: string;
+  added_at: string;
+}
+
+export interface PlaylistDetail {
+  summary: PlaylistSummary;
+  entries: PlaylistEntry[];
+  extra_tracks: Track[];
+}
+
+export interface PlaylistItemInput {
+  locator: string;
+  cue_locator?: string | null;
+  track_id_hint?: string | null;
+}
+
+export type PlaylistMutationOp =
+  | { op: "append"; items: PlaylistItemInput[]; skip_existing?: boolean }
+  | { op: "remove"; entry_ids: string[] }
+  | { op: "move"; entry_ids: string[]; before_entry_id: string | null }
+  | { op: "permanent_sort"; ordered_entry_ids: string[] }
+  | { op: "rename"; name: string }
+  | { op: "set_hidden"; hidden: boolean }
+  | { op: "delete" }
+  | { op: "reset" }
+  | { op: "undo"; operation_id: string };
+
+export interface PlaylistMutationResult {
+  playlist_id: string;
+  revision: number;
+  operation_id: string | null;
+  inserted_count: number;
+  skipped_count: number;
+  removed_count: number;
+  moved_count: number;
+  summary: PlaylistSummary | null;
+  entries: PlaylistEntry[];
+  extra_tracks: Track[];
+}
+
+export interface RevealResult {
+  revealed: number;
+  errors: string[];
+}
+
+export interface InspectTrackInput {
+  track_id?: string | null;
+  locator?: string | null;
+  cue_locator?: string | null;
+}
+
+export interface InspectedTrackProperties {
+  track_id: string | null;
+  display_path: string;
+  exists: boolean;
+  resolution: "catalog" | "external" | "missing" | string;
+  file_size_bytes: number | null;
+  modified_at: string | null;
+  codec: string | null;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  channels: number | null;
+  bitrate_kbps: number | null;
+  duration_ms: number | null;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  album_artist: string | null;
+  track_no: number | null;
+  disc_no: number | null;
+  year: number | null;
+  genre: string | null;
+  comment: string | null;
+  cue_locator: string | null;
+  cue_start_sample: number | null;
+  cue_end_sample: number | null;
+  error: string | null;
+}
+
+export interface TrackPropertiesSummary {
+  total_entries: number;
+  unique_files: number;
+  existing_files: number;
+  missing_files: number;
+  total_size_bytes: number;
+  total_duration_ms: number;
+  unique_folders: number;
+  codecs: Record<string, number>;
+}
+
+export interface TrackPropertiesReport {
+  items: InspectedTrackProperties[];
+  summary: TrackPropertiesSummary;
 }
 
 export interface SearchHit {
@@ -619,9 +736,14 @@ export const on = backend.on;
 export const api = {
   listTracks: () => backend.call<Track[]>("list_tracks"),
   listScenes: () => backend.call<Record<string, unknown>[]>("list_scenes"),
-  listPlaylists: () => backend.call<Playlist[]>("list_playlists"),
-  appendPlaylistTracks: (playlistId: string, items: [string, string][]) =>
-    backend.call<number>("append_playlist_tracks", { playlistId, items }),
+  listPlaylists: () => backend.call<PlaylistSummary[]>("list_playlists"),
+  getPlaylist: (id: string) => backend.call<PlaylistDetail>("get_playlist", { id }),
+  createPlaylist: (name: string) => backend.call<PlaylistSummary>("create_playlist", { name }),
+  mutatePlaylist: (id: string, expectedRevision: number, requestId: string, op: PlaylistMutationOp) =>
+    backend.call<PlaylistMutationResult>("mutate_playlist", { id, expectedRevision, requestId, op }),
+  revealInFileManager: (paths: string[]) => backend.call<RevealResult>("reveal_in_file_manager", { paths }),
+  inspectTrackProperties: (items: InspectTrackInput[]) =>
+    backend.call<TrackPropertiesReport>("inspect_track_properties", { items }),
   listRecentlyPlayed: (limit = 250) => backend.call<RecentPlayItem[]>("list_recently_played", { limit }),
   loadCoverAtlas: (atlasId: number, mip?: 0 | 1 | 2) =>
     backend.call<ArrayBuffer>("load_cover_atlas", { atlasId, mip: mip ?? null }),
@@ -841,7 +963,13 @@ function createPreviewBackend(): Backend {
   }
   const byId = new Map(tracks.map((t) => [t.id, t]));
   const previewStaged: StagedRouletteItem[] = [];
-  const playlists: Playlist[] = ["Late Night Screw", "Sample Diggin'", "Rainy Bristol", "Gym Phonk", "Ableton Jar"].map((name, i) => ({
+  const playlists: { id: string; name: string; track_ids: string[]; unresolved: number }[] = [
+    "Late Night Screw",
+    "Sample Diggin'",
+    "Rainy Bristol",
+    "Gym Phonk",
+    "Ableton Jar",
+  ].map((name, i) => ({
     id: `preview-${i}`,
     name,
     track_ids: Array.from({ length: 30 + Math.floor(rand() * 200) }, () => String(1 + Math.floor(rand() * tracks.length))),
@@ -1245,7 +1373,110 @@ function createPreviewBackend(): Backend {
   const handlers: Record<string, (a: Record<string, any>) => unknown> = {
     list_tracks: () => tracks.map((t) => ({ ...t })),
     list_scenes: () => scenes.map((name, i) => ({ id: i + 1, name })),
-    list_playlists: () => playlists,
+    list_playlists: () =>
+      playlists.map((p) => ({
+        id: p.id,
+        name: p.name,
+        source_kind: "fb2k",
+        mode: "live_import",
+        source_status: "live",
+        hidden: false,
+        revision: 1,
+        item_count: p.track_ids.length,
+        unresolved_count: p.unresolved,
+        capabilities: {
+          can_reorder: true,
+          can_append: true,
+          can_remove: true,
+          can_rename: true,
+          can_delete: false,
+          can_hide: true,
+          can_reset: false,
+        },
+      })),
+    get_playlist: ({ id }) => {
+      const p = playlists.find((x) => x.id === id);
+      if (!p) throw new Error(`NOT_FOUND: ${id}`);
+      return {
+        summary: {
+          id: p.id,
+          name: p.name,
+          source_kind: "fb2k",
+          mode: "live_import",
+          source_status: "live",
+          hidden: false,
+          revision: 1,
+          item_count: p.track_ids.length,
+          unresolved_count: p.unresolved,
+          capabilities: {
+            can_reorder: true,
+            can_append: true,
+            can_remove: true,
+            can_rename: true,
+            can_delete: false,
+            can_hide: true,
+            can_reset: false,
+          },
+        },
+        entries: p.track_ids.map((tid, idx) => ({
+          entry_id: `live:${p.id}:${idx}`,
+          ordinal: idx,
+          locator: tracks.find((t) => t.id === tid)?.path ?? "",
+          cue_locator: null,
+          track_id: tid,
+          resolution: "catalog",
+          display_name: tracks.find((t) => t.id === tid)?.title ?? tid,
+          added_at: "",
+        })),
+        extra_tracks: [],
+      };
+    },
+    create_playlist: ({ name }) => ({
+      id: `pl:${Date.now()}`,
+      name: String(name || "New Playlist"),
+      source_kind: "native",
+      mode: "native",
+      source_status: "native",
+      hidden: false,
+      revision: 1,
+      item_count: 0,
+      unresolved_count: 0,
+      capabilities: {
+        can_reorder: true,
+        can_append: true,
+        can_remove: true,
+        can_rename: true,
+        can_delete: true,
+        can_hide: false,
+        can_reset: false,
+      },
+    }),
+    mutate_playlist: ({ id, expectedRevision }) => ({
+      playlist_id: id,
+      revision: Number(expectedRevision ?? 1) + 1,
+      operation_id: null,
+      inserted_count: 0,
+      skipped_count: 0,
+      removed_count: 0,
+      moved_count: 0,
+      summary: null,
+      entries: [],
+      extra_tracks: [],
+    }),
+    reveal_in_file_manager: () => ({ revealed: 0, errors: ["Browser preview cannot open file manager"] }),
+    inspect_track_properties: () => ({
+      items: [],
+      summary: {
+        total_entries: 0,
+        unique_files: 0,
+        existing_files: 0,
+        missing_files: 0,
+        total_size_bytes: 0,
+        total_duration_ms: 0,
+        unique_folders: 0,
+        codecs: {},
+      },
+    }),
     list_recently_played: () =>
       tracks.slice(0, 12).map((t, idx) => ({
         track_id: t.id,
@@ -1759,7 +1990,6 @@ function createPreviewBackend(): Backend {
     take_pending_shell_open: () => null,
     drain_shell_ingress: () => [],
     ack_shell_ingress: () => undefined,
-    append_playlist_tracks: () => 0,
   };
 
   return {

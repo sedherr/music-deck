@@ -26,7 +26,6 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
 }
 
 /// Reveals a local file or directory in the OS file manager (selecting the item on Windows/macOS).
-#[allow(dead_code)]
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("path does not exist: {}", path.display()));
