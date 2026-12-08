@@ -569,7 +569,11 @@ export class LibraryView {
       if (item) onPick(item.key);
     });
     vp.addEventListener("dblclick", (e) => {
-      if ((e.target as HTMLElement).closest(".c-row")) void playFrom(this.rows.map((t) => t.id), 0);
+      if ((e.target as HTMLElement).closest(".c-row")) {
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        void playFrom(this.rows.map((t) => t.id), 0);
+      }
     });
     vp.addEventListener("keydown", (e) => {
       const cur = list.items.findIndex((it) => it.key === this.selOf(id));
@@ -1302,7 +1306,11 @@ export class LibraryView {
     });
     this.viewport.addEventListener("dblclick", (e) => {
       const i = this.rowIndexFromEvent(e);
-      if (i >= 0) void playFrom(this.rows.map((t) => t.id), i);
+      if (i >= 0) {
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        void playFrom(this.rows.map((t) => t.id), i);
+      }
     });
     this.viewport.addEventListener("contextmenu", (e) => {
       const i = this.rowIndexFromEvent(e);

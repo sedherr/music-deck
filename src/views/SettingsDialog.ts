@@ -8,6 +8,7 @@ import {
   type AppConfig,
   type AudioDeviceInfo,
   type Diagnostics,
+  type MovedPair,
   type MovePreviewResult,
   type ShellMenuStatus,
   type StemCacheStats,
@@ -33,6 +34,7 @@ import {
   setSurpriseScope,
   store,
   toast,
+  toastAction,
 } from "../store";
 
 export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
@@ -65,6 +67,8 @@ export class SettingsController {
   private moveDestRoot = "";
   private moveTemplate = "";
   private movePreview: MovePreviewResult | null = null;
+  private moveConfirming = false;
+  private lastMovedPairs: MovedPair[] = [];
   private moveBusy = false;
   private tailscaleStatus: TailscaleStatus | null = null;
   private showCoreToken = false;
@@ -525,6 +529,7 @@ export class SettingsController {
     ];
     const sm = this.shellMenuStatus;
     const mp = this.movePreview;
+    const moveEnabled = Boolean(cfg?.move_to_library_enabled);
 
     body.innerHTML = `
       <div class="settings-section">
@@ -550,7 +555,16 @@ export class SettingsController {
         </div>
 
         <h3>Move Files to Library</h3>
-        <div class="settings-info-card">
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Enable Move Files to Library (File Operations)</div>
+            <div class="settings-hint">Off by default so music-deck never moves files unless you opt in. Includes dry-run preview, confirmation, and Undo.</div>
+          </div>
+          <input type="checkbox" id="set-move-enabled" ${moveEnabled ? "checked" : ""} />
+        </label>
+        ${
+          moveEnabled
+            ? `<div class="settings-info-card" style="margin-top:8px">
           <div class="settings-hint" style="margin-bottom:8px">Cleanly move new downloads (e.g. Soulseek or Bandcamp) into your library without Explorer. Copies, verifies byte size, removes source &amp; empty folders, never overwrites existing files, and auto-syncs your catalog.</div>
           <div class="settings-field">
             <span class="settings-label">Destination Library Folder</span>
@@ -601,15 +615,35 @@ export class SettingsController {
                        .join("")}
                      ${mp.items.length > 60 ? `<div class="muted" style="font-size:11px;padding:4px">…and ${mp.items.length - 60} more files</div>` : ""}
                    </div>
-                   <div class="settings-row-inline" style="margin-top:8px">
-                     <button type="button" id="set-move-exec" class="settings-btn settings-btn-primary" ${this.moveBusy || mp.ready_count === 0 ? "disabled" : ""}>
-                       ${this.moveBusy ? "Moving files…" : `Move ${mp.ready_count} File${mp.ready_count === 1 ? "" : "s"} to Library`}
-                     </button>
-                   </div>
+                   ${
+                     this.moveConfirming
+                       ? `<div class="move-confirm-bar">
+                            <div class="move-confirm-text">Move <strong>${mp.ready_count}</strong> file${mp.ready_count === 1 ? "" : "s"} (${fmtBytes(mp.total_bytes)}) into <code>${esc(mp.destination_root)}</code> and remove empty source folders? Existing library files will never be overwritten.</div>
+                            <div class="settings-row-inline">
+                              <button type="button" id="set-move-confirm" class="settings-btn settings-btn-primary" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Moving files…" : "Confirm Move"}</button>
+                              <button type="button" id="set-move-cancel" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Cancel</button>
+                            </div>
+                          </div>`
+                       : `<div class="settings-row-inline" style="margin-top:8px">
+                            <button type="button" id="set-move-review" class="settings-btn settings-btn-primary" ${this.moveBusy || mp.ready_count === 0 ? "disabled" : ""}>
+                              Review &amp; Move ${mp.ready_count} File${mp.ready_count === 1 ? "" : "s"}…
+                            </button>
+                          </div>`
+                   }
                  </div>`
               : ""
           }
-        </div>
+          ${
+            this.lastMovedPairs.length
+              ? `<div class="move-undo-bar">
+                   <span>Last move: <strong>${this.lastMovedPairs.length}</strong> file${this.lastMovedPairs.length === 1 ? "" : "s"} moved into library.</span>
+                   <button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>
+                 </div>`
+              : ""
+          }
+        </div>`
+            : ""
+        }
 
         <h3>OS File Manager Context Menu</h3>
         <label class="settings-toggle-card">
@@ -693,11 +727,40 @@ export class SettingsController {
       store.emit("optional-cols");
     });
 
+    body.querySelector<HTMLInputElement>("#set-move-enabled")?.addEventListener("change", async (e) => {
+      const enabled = (e.target as HTMLInputElement).checked;
+      this.moveConfirming = false;
+      const ok = await this.saveConfigPatch({ move_to_library_enabled: enabled });
+      if (!ok) (e.target as HTMLInputElement).checked = !enabled;
+    });
+
+    const runUndoLastMove = async (pairs: MovedPair[]) => {
+      if (!pairs.length || this.moveBusy) return;
+      this.moveBusy = true;
+      this.renderBody();
+      try {
+        const res = await api.undoMoveToLibrary(pairs);
+        this.moveBusy = false;
+        this.lastMovedPairs = [];
+        if (res.failed > 0) {
+          toast(`Undo restored ${res.moved}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
+        } else {
+          toast(`Restored ${res.moved} file${res.moved === 1 ? "" : "s"} back to original location`);
+        }
+        this.renderBody();
+      } catch (err) {
+        this.moveBusy = false;
+        toast(`Undo failed: ${err}`, "error");
+        this.renderBody();
+      }
+    };
+
     const refreshMovePreview = async () => {
       const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
       const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
       this.moveDestRoot = dest;
       this.moveTemplate = tpl;
+      this.moveConfirming = false;
       if (!this.moveSources.length || !dest) {
         this.movePreview = null;
         this.renderBody();
@@ -757,10 +820,23 @@ export class SettingsController {
     body.querySelector("#set-move-clear")?.addEventListener("click", () => {
       this.moveSources = [];
       this.movePreview = null;
+      this.moveConfirming = false;
       this.renderBody();
     });
 
-    body.querySelector("#set-move-exec")?.addEventListener("click", async () => {
+    body.querySelector("#set-move-review")?.addEventListener("click", () => {
+      this.moveConfirming = true;
+      this.renderBody();
+    });
+    body.querySelector("#set-move-cancel")?.addEventListener("click", () => {
+      this.moveConfirming = false;
+      this.renderBody();
+    });
+    body.querySelector("#set-move-undo")?.addEventListener("click", () => {
+      void runUndoLastMove(this.lastMovedPairs);
+    });
+
+    body.querySelector("#set-move-confirm")?.addEventListener("click", async () => {
       if (this.moveBusy || !this.moveSources.length) return;
       const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
       const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
@@ -769,16 +845,25 @@ export class SettingsController {
       try {
         const res = await api.executeMoveToLibrary(this.moveSources, dest, tpl);
         this.moveBusy = false;
+        this.moveConfirming = false;
         this.moveSources = [];
         this.movePreview = null;
+        this.lastMovedPairs = res.moved_pairs ?? [];
         if (res.failed > 0) {
           toast(`Moved ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
+        } else if (this.lastMovedPairs.length) {
+          const snapshot = this.lastMovedPairs.slice();
+          toastAction({
+            message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${res.pruned_dirs ? ` & cleaned ${res.pruned_dirs} empty folder${res.pruned_dirs === 1 ? "" : "s"}` : ""}`,
+            onUndo: () => void runUndoLastMove(snapshot),
+          });
         } else {
-          toast(`Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${res.pruned_dirs ? ` & cleaned ${res.pruned_dirs} empty folder${res.pruned_dirs === 1 ? "" : "s"}` : ""} — syncing library…`);
+          toast(`Moved ${res.moved} file${res.moved === 1 ? "" : "s"}`);
         }
         this.renderBody();
       } catch (e) {
         this.moveBusy = false;
+        this.moveConfirming = false;
         toast(`Move failed: ${e}`, "error");
         this.renderBody();
       }
@@ -1205,7 +1290,7 @@ export class SettingsController {
         <section>
           <h3>App Version &amp; Updates</h3>
           <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.0")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.1")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
             <div class="settings-kv-row"><span class="muted">Update status</span><span>${
               updStageLabel
                 ? esc(updStageLabel)

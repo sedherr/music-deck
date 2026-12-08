@@ -174,6 +174,7 @@ fn main() {
             commands::pick_move_sources,
             commands::preview_move_to_library,
             commands::execute_move_to_library,
+            commands::undo_move_to_library,
             commands::get_shell_menu_status,
             commands::set_shell_menu_enabled,
             commands::take_pending_shell_open,

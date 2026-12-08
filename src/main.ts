@@ -67,7 +67,6 @@ app.innerHTML = `
     <button type="button" class="daemon-pill" id="daemon-pill" data-state="connecting" title="music-core local engine status">
       <span class="daemon-dot" aria-hidden="true"></span><span id="daemon-label">Core…</span>
     </button>
-    <button type="button" class="topbar-icon-btn" id="drawer-btn" aria-label="Toggle Queue and Inspector drawer" aria-pressed="false" title="Queue &amp; Inspector (Ctrl+])">${icons.drawer}</button>
     <button type="button" class="topbar-icon-btn" id="settings-btn" aria-label="Settings" title="Settings &amp; Diagnostics (Ctrl+,)">${icons.settings}<span class="settings-dot" id="settings-dot" hidden></span></button>
     <div class="mini-spectrum" id="mini-spectrum" aria-hidden="true">${"<span></span>".repeat(12)}</div>
   </div>
@@ -129,15 +128,13 @@ app.innerHTML = `
       <input type="range" id="pitch" min="-16" max="8" step="0.1" value="0" aria-label="Pitch percent" />
       <output id="pitch-out" for="pitch">0.0%</output>
     </label>
-    <button type="button" role="switch" aria-checked="false" class="dac-switch" id="dac-switch" title="Lock the DAC: WASAPI Exclusive bit-perfect output">
-      <span class="dac-lock">${icons.unlock}</span><span class="dac-text">DAC</span><span class="switch-pill" aria-hidden="true"><span class="switch-knob"></span></span>
-    </button>
     <div class="volume" id="volume" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" aria-valuenow="80">
       <svg viewBox="0 0 64 20" width="64" height="20" aria-hidden="true">
         <polygon class="vol-bg" points="1,19 63,19 63,1"></polygon>
         <polygon class="vol-fill" id="vol-fill" points="1,19 50.6,19 50.6,4.2"></polygon>
       </svg>
     </div>
+    <button type="button" class="topbar-icon-btn" id="drawer-btn" aria-label="Toggle Queue and Inspector drawer" aria-pressed="false" title="Queue &amp; Inspector (Ctrl+])">${icons.drawer}</button>
   </div>
 </footer>
 `;
@@ -607,7 +604,6 @@ const clipSendBtn = $<HTMLButtonElement>("#clip-send");
 const clipClearBtn = $<HTMLButtonElement>("#clip-clear");
 const pitch = $<HTMLInputElement>("#pitch");
 const pitchOut = $<HTMLOutputElement>("#pitch-out");
-const dacSwitch = $<HTMLButtonElement>("#dac-switch");
 const volume = $("#volume");
 const volFill = $("#vol-fill");
 const npCover = $<HTMLCanvasElement>("#pb-cover");
@@ -839,14 +835,8 @@ function renderFormat() {
     : "";
   const locked = !!s?.dac_locked;
   const djActive = mode === "32f DJ";
-  dacSwitch.setAttribute("aria-checked", String(locked));
-  dacSwitch.disabled = djActive;
-  dacSwitch.title = djActive
-    ? "Bit-perfect DAC lock unavailable during DJ Mode (32f DSP bus)"
-    : "Lock the DAC: WASAPI Exclusive bit-perfect output";
-  $(".dac-lock", dacSwitch).innerHTML = locked ? icons.lock : icons.unlock;
   pitch.disabled = locked || djActive;
-  pitch.title = djActive ? "Use Deck A/B ultra-pitch sliders in DJ Mode" : "";
+  pitch.title = djActive ? "Use Deck A/B ultra-pitch sliders in Auto DJ" : "";
   if (s && document.activeElement !== pitch) {
     pitch.value = String(s.pitch);
     pitchOut.value = `${s.pitch > 0 ? "+" : ""}${s.pitch.toFixed(1)}%`;
@@ -1121,16 +1111,6 @@ pitch.addEventListener("dblclick", () => {
   void api.setPitch(0).catch((err) => toast(String(err), "error"));
 });
 
-// DAC lock switch.
-dacSwitch.addEventListener("click", () => {
-  const locked = dacSwitch.getAttribute("aria-checked") !== "true";
-  dacSwitch.setAttribute("aria-checked", String(locked));
-  void api.setDacLock(locked).catch((e) => {
-    toast(String(e), "error");
-    renderFormat();
-  });
-});
-
 // Volume wedge (pointer capture + rollback on cancel/lostpointercapture; bypassed when DAC locked).
 function setVolumeUi(v: number) {
   currentVolume = Math.min(1, Math.max(0, v));
@@ -1401,27 +1381,42 @@ async function boot() {
       }
     }
   }
+  let shellBatchTimer = 0;
+  let shellBatchAction: string | null = null;
+  let shellBatchIds: string[] = [];
+
+  const flushShellOpenBatch = () => {
+    const action = shellBatchAction;
+    const ids = shellBatchIds;
+    shellBatchAction = null;
+    shellBatchIds = [];
+    shellBatchTimer = 0;
+    if (!action || !ids.length) return;
+    if (action === "play") {
+      void playFrom(ids, 0);
+      toast(`Playing ${ids.length} track${ids.length === 1 ? "" : "s"}`);
+    } else if (action === "enqueue") {
+      store.queue = [...store.queue, ...ids];
+      store.emit("queue");
+      toast(`Added ${ids.length} track${ids.length === 1 ? "" : "s"} to current playlist`);
+    }
+  };
+
   const handleShellOpen = (ev: ResolvedShellOpen) => {
     if (!ev) return;
-    if (ev.action === "play") {
-      if (ev.track_ids.length) {
-        void playFrom(ev.track_ids, 0);
-        toast(`Playing ${ev.track_ids.length} track${ev.track_ids.length === 1 ? "" : "s"}`);
-      } else if (ev.unmatched_paths.length) {
-        const first = ev.unmatched_paths[0];
-        const name = first.split(/[\\/]/).pop() ?? first;
-        store.ephemeralTrack = { id: `pack:${first}`, title: name, artist: "External file", album: "" };
-        void api.playLocalPackAudio(first).catch((err) => toast(`Could not play file: ${err}`, "error"));
-      }
-    } else if (ev.action === "enqueue") {
-      if (ev.track_ids.length) {
-        store.queue = [...store.queue, ...ev.track_ids];
-        store.emit("queue");
-        toast(`Added ${ev.track_ids.length} track${ev.track_ids.length === 1 ? "" : "s"} to current playlist`);
-      } else if (ev.unmatched_paths.length) {
-        toast(`${ev.unmatched_paths.length} file(s) not in library yet — use Settings → Library → Move Files to Library`);
-      }
+    for (const ext of ev.external_tracks ?? []) {
+      store.byId.set(ext.id, ext);
     }
+    if (!ev.track_ids.length) return;
+    // Windows Explorer invokes once per selected file — coalesce rapid events into one batch.
+    if (shellBatchAction && shellBatchAction !== ev.action) {
+      clearTimeout(shellBatchTimer);
+      flushShellOpenBatch();
+    }
+    shellBatchAction = ev.action;
+    shellBatchIds.push(...ev.track_ids);
+    clearTimeout(shellBatchTimer);
+    shellBatchTimer = window.setTimeout(flushShellOpenBatch, 180);
   };
   void on("shell://open-paths", handleShellOpen);
   void api.takePendingShellOpen().then((pending) => {

@@ -324,7 +324,13 @@ export interface AppConfig {
   check_updates: boolean;
   onboarding_completed: boolean;
   move_template?: string;
+  move_to_library_enabled?: boolean;
   context_menu_enabled?: boolean;
+}
+
+export interface MovedPair {
+  from: string;
+  to: string;
 }
 
 export interface MovePreviewItem {
@@ -351,6 +357,7 @@ export interface MoveExecuteResult {
   skipped: number;
   failed: number;
   pruned_dirs: number;
+  moved_pairs: MovedPair[];
   errors: string[];
 }
 
@@ -364,6 +371,7 @@ export interface ShellMenuStatus {
 export interface ResolvedShellOpen {
   action: "play" | "enqueue" | string;
   track_ids: string[];
+  external_tracks: Track[];
   unmatched_paths: string[];
 }
 
@@ -724,6 +732,8 @@ export const api = {
     backend.call<MovePreviewResult>("preview_move_to_library", { sources, destinationRoot, template }),
   executeMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
     backend.call<MoveExecuteResult>("execute_move_to_library", { sources, destinationRoot, template }),
+  undoMoveToLibrary: (pairs: MovedPair[]) =>
+    backend.call<MoveExecuteResult>("undo_move_to_library", { pairs }),
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
   setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
   takePendingShellOpen: () => backend.call<ResolvedShellOpen | null>("take_pending_shell_open"),
@@ -1631,7 +1641,7 @@ function createPreviewBackend(): Backend {
     generate_core_token: (): string =>
       Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
     check_for_updates: (): UpdateInfo => ({
-      current_version: "0.5.0",
+      current_version: "0.5.1",
       latest_version: null,
       update_available: false,
       can_auto_install: false,
@@ -1701,6 +1711,15 @@ function createPreviewBackend(): Backend {
       skipped: 0,
       failed: 0,
       pruned_dirs: 0,
+      moved_pairs: [],
+      errors: [],
+    }),
+    undo_move_to_library: (): MoveExecuteResult => ({
+      moved: 0,
+      skipped: 0,
+      failed: 0,
+      pruned_dirs: 0,
+      moved_pairs: [],
       errors: [],
     }),
     get_shell_menu_status: (): ShellMenuStatus => ({

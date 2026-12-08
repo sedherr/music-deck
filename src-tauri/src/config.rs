@@ -60,6 +60,7 @@ pub struct AppConfig {
     pub check_updates: bool,
     pub onboarding_completed: bool,
     pub move_template: String,
+    pub move_to_library_enabled: bool,
     pub context_menu_enabled: bool,
 }
 
@@ -82,6 +83,7 @@ impl Default for AppConfig {
             check_updates: true,
             onboarding_completed: false,
             move_template: crate::file_ops::DEFAULT_MOVE_TEMPLATE.to_string(),
+            move_to_library_enabled: false,
             context_menu_enabled: false,
         }
     }

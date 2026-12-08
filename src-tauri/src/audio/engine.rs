@@ -332,7 +332,9 @@ struct Engine {
 }
 
 pub fn is_ephemeral_pack_id(track_id: &str) -> bool {
-    track_id.starts_with("pack:") || track_id.starts_with("scout_preview:")
+    track_id.starts_with("pack:")
+        || track_id.starts_with("scout_preview:")
+        || track_id.starts_with("ext:")
 }
 
 fn out_channels(src: usize) -> usize {

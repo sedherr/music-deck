@@ -18,7 +18,7 @@ use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, Playlist};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
-use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
+use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult, MovedPair};
 use crate::paths::{catalog_db, telemetry_db};
 use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
 use crate::shell_menu::{self, ShellMenuStatus, ShellOpenPayload};
@@ -34,6 +34,7 @@ pub struct AppState {
     pub scout_busy: AtomicBool,
     pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
     pub pending_shell_open: Mutex<Option<ShellOpenPayload>>,
+    pub external_tracks: Mutex<std::collections::HashMap<String, Track>>,
 }
 
 impl AppState {
@@ -47,6 +48,7 @@ impl AppState {
             scout_busy: AtomicBool::new(false),
             last_scout_seeds: Mutex::new(std::collections::HashSet::new()),
             pending_shell_open: Mutex::new(None),
+            external_tracks: Mutex::new(std::collections::HashMap::new()),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -117,6 +119,13 @@ fn playable(t: &Track, omakase_session: Option<String>) -> PlayableTrack {
 }
 
 fn lookup(state: &AppState, id: &str) -> R<Track> {
+    if id.starts_with("ext:") {
+        if let Ok(map) = state.external_tracks.lock() {
+            if let Some(t) = map.get(id) {
+                return Ok(t.clone());
+            }
+        }
+    }
     state.with_catalog(|c| c.track(id))?.ok_or_else(|| format!("track {id} not in catalog"))
 }
 
@@ -2033,13 +2042,132 @@ pub async fn execute_move_to_library(
     Ok(res)
 }
 
+#[tauri::command]
+pub async fn undo_move_to_library(
+    pairs: Vec<MovedPair>,
+) -> R<MoveExecuteResult> {
+    tokio::task::spawn_blocking(move || file_ops::undo_move(&pairs))
+        .await
+        .map_err(|e| format!("undo join failed: {e}"))?
+}
+
 // ------------------------------------------------------------------ cross-OS shell context menu
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedShellOpen {
     pub action: String,
     pub track_ids: Vec<String>,
+    pub external_tracks: Vec<Track>,
     pub unmatched_paths: Vec<String>,
+}
+
+fn norm_match_path(raw: &str) -> String {
+    let d = crate::paths::display_path(raw);
+    if cfg!(windows) {
+        d.replace('/', "\\").to_lowercase()
+    } else {
+        d
+    }
+}
+
+fn build_external_track(raw_path: &str) -> Track {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::probe::Probe;
+    use lofty::tag::Accessor;
+
+    let display = crate::paths::display_path(raw_path);
+    let unc = crate::paths::to_unc_path(&display);
+    let id = format!("ext:{}", blake3::hash(norm_match_path(&display).as_bytes()).to_hex());
+
+    let stem = unc
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Track")
+        .to_string();
+    let parent_name = unc
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("External Files")
+        .to_string();
+    let ext = unc
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase());
+
+    let mut title = stem;
+    let mut artist = "External File".to_string();
+    let mut album = parent_name;
+    let mut track_no: Option<i64> = None;
+    let mut year: Option<i64> = None;
+    let mut genre: Option<String> = None;
+    let mut duration_ms: Option<i64> = None;
+    let mut sample_rate: Option<i64> = None;
+    let mut bit_depth: Option<i64> = None;
+    let mut channels: Option<i64> = None;
+
+    if let Ok(tagged) = Probe::open(&unc).and_then(|p| p.read()) {
+        let props = tagged.properties();
+        let dur = props.duration().as_millis() as i64;
+        if dur > 0 {
+            duration_ms = Some(dur);
+        }
+        sample_rate = props.sample_rate().map(|v| v as i64);
+        bit_depth = props.bit_depth().map(|v| v as i64);
+        channels = props.channels().map(|v| v as i64);
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(v) = tag.title().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                title = v;
+            }
+            if let Some(v) = tag.artist().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                artist = v;
+            }
+            if let Some(v) = tag.album().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                album = v;
+            }
+            track_no = tag.track().map(|v| v as i64);
+            year = tag.year().map(|v| v as i64);
+            genre = tag.genre().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+    }
+
+    Track {
+        id,
+        path: display,
+        title,
+        artist,
+        album,
+        album_artist: None,
+        track_no,
+        year,
+        genre,
+        scene: None,
+        label: None,
+        moniker: None,
+        creator: None,
+        duration_ms,
+        sample_rate,
+        bit_depth,
+        channels,
+        codec: ext,
+        bpm: None,
+        musical_key: None,
+        dr: None,
+        rg_track_gain: None,
+        rg_track_peak: None,
+        cue_start_sample: None,
+        cue_end_sample: None,
+        script_variants_json: None,
+        atlas_id: None,
+        atlas_uv: None,
+        taste_prior: None,
+        release_id: None,
+        nearest_neg_pole_sim: None,
+        catalog_number: None,
+        discogs_release_id: None,
+        play_count: 0,
+        rating: None,
+    }
 }
 
 pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) -> ResolvedShellOpen {
@@ -2076,24 +2204,30 @@ pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) ->
     let mut path_to_id: HashMap<String, String> = HashMap::new();
     if let Ok(tracks) = state.with_catalog(|c| c.tracks()) {
         for t in tracks {
-            let norm = crate::paths::display_path(&t.path).to_lowercase();
-            path_to_id.entry(norm).or_insert(t.id);
+            path_to_id.entry(norm_match_path(&t.path)).or_insert(t.id);
         }
     }
 
     let mut track_ids = Vec::new();
-    let mut unmatched_paths = Vec::new();
+    let mut external_tracks = Vec::new();
+    let unmatched_paths = Vec::new();
     for p in raw_audio_paths {
-        if let Some(id) = path_to_id.get(&p.to_lowercase()) {
+        if let Some(id) = path_to_id.get(&norm_match_path(&p)) {
             track_ids.push(id.clone());
         } else {
-            unmatched_paths.push(p);
+            let ext = build_external_track(&p);
+            track_ids.push(ext.id.clone());
+            if let Ok(mut map) = state.external_tracks.lock() {
+                map.insert(ext.id.clone(), ext.clone());
+            }
+            external_tracks.push(ext);
         }
     }
 
     ResolvedShellOpen {
         action: payload.action.clone(),
         track_ids,
+        external_tracks,
         unmatched_paths,
     }
 }

@@ -50,11 +50,18 @@ pub struct MovePreviewResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MovedPair {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveExecuteResult {
     pub moved: usize,
     pub skipped: usize,
     pub failed: usize,
     pub pruned_dirs: usize,
+    pub moved_pairs: Vec<MovedPair>,
     pub errors: Vec<String>,
 }
 
@@ -404,6 +411,7 @@ pub fn execute_move(
     let mut moved = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut moved_pairs = Vec::new();
     let mut errors = Vec::new();
     let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -461,6 +469,10 @@ pub fn execute_move(
                     continue;
                 }
                 moved += 1;
+                moved_pairs.push(MovedPair {
+                    from: item.source.clone(),
+                    to: item.destination.clone(),
+                });
                 if let Some(p) = src_unc.parent() {
                     candidate_dirs.insert(p.to_path_buf());
                 }
@@ -499,6 +511,104 @@ pub fn execute_move(
         skipped,
         failed,
         pruned_dirs,
+        moved_pairs,
+        errors,
+    })
+}
+
+/// Reverses a previous `execute_move` batch by moving each file back from `to` -> `from`
+/// with copy + byte-size verify + delete, and pruning empty destination folders created by the move.
+pub fn undo_move(pairs: &[MovedPair]) -> Result<MoveExecuteResult, String> {
+    let mut moved = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut moved_pairs = Vec::new();
+    let mut errors = Vec::new();
+    let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for pair in pairs {
+        // Original source must still be outside protected library roots.
+        if let Err(e) = paths::assert_writable(&pair.from) {
+            skipped += 1;
+            errors.push(format!("{}: {e}", pair.from));
+            continue;
+        }
+        let from_unc = paths::to_unc_path(&pair.from);
+        let to_unc = paths::to_unc_path(&pair.to);
+        if !to_unc.exists() {
+            skipped += 1;
+            errors.push(format!("{}: file no longer exists", pair.to));
+            continue;
+        }
+        if from_unc.exists() {
+            skipped += 1;
+            errors.push(format!("{}: original path already occupied", pair.from));
+            continue;
+        }
+        if let Some(parent) = from_unc.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                failed += 1;
+                errors.push(format!("mkdir {}: {e}", pair.from));
+                continue;
+            }
+        }
+        let to_len = match fs::metadata(&to_unc) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("stat {}: {e}", pair.to));
+                continue;
+            }
+        };
+        match fs::copy(&to_unc, &from_unc) {
+            Ok(copied) if copied == to_len => {
+                let from_len = fs::metadata(&from_unc).map(|m| m.len()).unwrap_or(0);
+                if from_len != to_len {
+                    failed += 1;
+                    errors.push(format!("{}: byte-length mismatch on undo", pair.to));
+                    continue;
+                }
+                if let Err(e) = fs::remove_file(&to_unc) {
+                    failed += 1;
+                    errors.push(format!("remove {}: {e}", pair.to));
+                    continue;
+                }
+                moved += 1;
+                moved_pairs.push(MovedPair {
+                    from: pair.to.clone(),
+                    to: pair.from.clone(),
+                });
+                if let Some(p) = to_unc.parent() {
+                    candidate_dirs.insert(p.to_path_buf());
+                }
+            }
+            Ok(copied) => {
+                failed += 1;
+                errors.push(format!("{}: incomplete copy on undo ({copied} != {to_len})", pair.to));
+            }
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("copy {}: {e}", pair.to));
+            }
+        }
+    }
+
+    // Prune empty album/artist folders left behind by the undone move.
+    let mut dirs_vec: Vec<PathBuf> = candidate_dirs.into_iter().collect();
+    dirs_vec.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    let mut pruned_dirs = 0usize;
+    for dir in dirs_vec {
+        if fs::remove_dir(&dir).is_ok() {
+            pruned_dirs += 1;
+        }
+    }
+
+    Ok(MoveExecuteResult {
+        moved,
+        skipped,
+        failed,
+        pruned_dirs,
+        moved_pairs,
         errors,
     })
 }
@@ -560,8 +670,25 @@ mod tests {
         assert_eq!(res.moved, 2);
         assert_eq!(res.failed, 0);
         assert_eq!(res.pruned_dirs, 1);
+        assert_eq!(res.moved_pairs.len(), 2);
         assert!(!src_audio.exists());
         assert!(!src_dir.exists());
+
+        // Undo restores both files cleanly back to their original source folder.
+        let undone = undo_move(&res.moved_pairs).unwrap();
+        assert_eq!(undone.moved, 2);
+        assert_eq!(undone.failed, 0);
+        assert!(src_audio.exists());
+        assert!(src_cover.exists());
+
+        // Re-move so we can verify conflict detection when a duplicate appears.
+        let res2 = execute_move(
+            &[src_dir.to_string_lossy().to_string()],
+            &dst_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+        )
+        .unwrap();
+        assert_eq!(res2.moved, 2);
 
         // Re-running if a duplicate file is created must detect conflict and never overwrite.
         fs::create_dir_all(&src_dir).unwrap();

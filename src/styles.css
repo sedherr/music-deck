@@ -650,6 +650,8 @@ kbd {
   align-items: center;
   gap: 8px;
   padding: 0 10px;
+  user-select: none;
+  -webkit-user-select: none;
   color: var(--text-2);
   border: 1px solid transparent;
   border-radius: 4px;
@@ -785,6 +787,8 @@ kbd {
   margin: 0 4px;
   padding: 0 4px;
   color: var(--text);
+  user-select: none;
+  -webkit-user-select: none;
   cursor: default;
 }
 
@@ -2448,6 +2452,32 @@ kbd {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.move-confirm-bar {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(240, 184, 108, 0.35);
+  background: rgba(240, 184, 108, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.move-confirm-text {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.move-undo-bar {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
 }
 
 .radio-dials {
