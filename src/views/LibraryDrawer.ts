@@ -496,9 +496,11 @@ export class LibraryDrawer {
         <div class="insp-neighbors" id="insp-neighbors">${
           store.isStandalone
             ? `<div class="muted">Enable AI Library Mapping in Settings to unlock 512-D audio similarity.</div>`
-            : cachedNeighbors
-              ? this.renderNeighborItems(cachedNeighbors)
-              : `<div class="muted">Finding similar tracks…</div>`
+            : t.id.startsWith("ext:")
+              ? `<div class="muted">Not indexed by AI engine yet — sync library in music-core to compute 512-D audio similarity.</div>`
+              : cachedNeighbors
+                ? this.renderNeighborItems(cachedNeighbors)
+                : `<div class="muted">Finding similar tracks…</div>`
         }</div>
       </section>
       ${
@@ -553,7 +555,7 @@ export class LibraryDrawer {
 
     this.bindInspectorTrackClicks();
 
-    if (!cachedNeighbors) {
+    if (!cachedNeighbors && !t.id.startsWith("ext:")) {
       void this.loadNeighbors(t.id);
     }
   }

@@ -2815,18 +2815,14 @@ pub struct ResolvedShellBatch {
 
 const MAX_SHELL_DIR_WALK_FILES: usize = 5000;
 
-fn lookup_catalog_id_by_path(state: &AppState, norm_path: &str) -> Option<String> {
+fn lookup_catalog_id_by_path(state: &AppState, raw_path: &str) -> Option<String> {
+    let key = crate::db::catalog::normalize_key(raw_path);
     let mut guard = state.path_index.lock().ok()?;
     if guard.is_none() {
-        let mut map = std::collections::HashMap::new();
-        if let Ok(tracks) = state.with_catalog(|c| c.tracks()) {
-            for t in tracks {
-                map.entry(norm_match_path(&t.path)).or_insert(t.id);
-            }
-        }
+        let map = state.with_catalog(|c| c.path_index()).unwrap_or_default();
         *guard = Some(map);
     }
-    guard.as_ref().and_then(|m| m.get(norm_path).cloned())
+    guard.as_ref().and_then(|m| m.get(&key).cloned())
 }
 
 pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) -> ResolvedShellOpen {
@@ -2890,8 +2886,11 @@ pub fn resolve_shell_open_inner(state: &AppState, payload: &ShellOpenPayload) ->
     let mut track_ids = Vec::new();
     let mut external_tracks = Vec::new();
     for p in raw_audio_paths {
-        if let Some(id) = lookup_catalog_id_by_path(state, &norm_match_path(&p)) {
+        if let Some(id) = lookup_catalog_id_by_path(state, &p) {
             track_ids.push(id);
+        } else if let Some(ext) = state.resolve_external_locator(&p) {
+            track_ids.push(ext.id.clone());
+            external_tracks.push(ext);
         } else {
             let ext = build_external_track(&p);
             track_ids.push(ext.id.clone());

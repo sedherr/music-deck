@@ -237,3 +237,13 @@ test("Settings target folder picker updates input and persists chosen directory"
   assert.match(pickBlock, /inp\.value\s*=\s*picked/, "Folder picker must update #set-move-dest input value before refreshing preview");
   assert.match(pickBlock, /refreshMovePreview\(picked\)/, "Folder picker must pass picked folder directly to refreshMovePreview");
 });
+
+test("Explorer lookup uses full catalog path_index (raw + canonical) and omits noisy undo toast", () => {
+  const cmds = read("src-tauri/src/commands.rs");
+  const lookupFn = cmds.slice(cmds.indexOf("fn lookup_catalog_id_by_path("), cmds.indexOf("pub fn resolve_shell_open_inner("));
+  assert.match(lookupFn, /c\.path_index\(\)/, "lookup_catalog_id_by_path must use Catalog::path_index() so D:\\Music raw paths match catalog tracks");
+  assert.match(lookupFn, /catalog::normalize_key/, "lookup_catalog_id_by_path must normalize keys identically to Catalog::path_index()");
+  const mainTs = read("src/main.ts");
+  const enqueueBlock = mainTs.slice(mainTs.indexOf('action === "enqueue"'), mainTs.indexOf("const handleShellOpen"));
+  assert.doesNotMatch(enqueueBlock, /undoToast:\s*true/, "Explorer enqueue must not pop up the undo toast banner");
+});
