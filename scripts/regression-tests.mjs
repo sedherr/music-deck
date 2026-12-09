@@ -5,18 +5,31 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import ts from "typescript";
 
 const root = process.cwd();
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
+let playlistOpsPromise;
+function loadPlaylistOps() {
+  if (!playlistOpsPromise) {
+    const src = read("src/playlistOps.ts");
+    const { outputText } = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    });
+    playlistOpsPromise = import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+  }
+  return playlistOpsPromise;
+}
+
 test("Explorer batches deduplicate and naturally order unknown track numbers last", async () => {
-  const { explorerOrder } = await import("../src/playlistOps.ts");
+  const { explorerOrder } = await loadPlaylistOps();
   const meta = id => ({artist:"a",album_artist:null,album:"b",track_no:id === "tagged" ? 4 : null,title:id});
   assert.deepEqual(explorerOrder(["10", "2", "tagged", "2"], meta), ["tagged", "2", "10"]);
 });
 
 test("playing row uses the queue entry key, or just the first visible occurrence", async () => {
-  const { playingRowIndex } = await import("../src/playlistOps.ts");
+  const { playingRowIndex } = await loadPlaylistOps();
   const rows = ["one","two"].map(key => ({key, trackId:"same"}));
   assert.equal(playingRowIndex(rows,"same","two"),1);
   assert.equal(playingRowIndex(rows,"same",null),0);
@@ -148,7 +161,7 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
     buildSelectedAlbumSortOrder,
     computeAppendSnapPlan,
     computeRangeBottomScrollTop,
-  } = await import("../src/playlistOps.ts");
+  } = await loadPlaylistOps();
 
   const tracks = new Map([
     ["t1", { artist: "Boards of Canada", album_artist: null, album: "Geogaddi", track_no: 1, title: "Ready Lets Go" }],
