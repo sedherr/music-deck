@@ -1101,7 +1101,10 @@ mod tests {
 
     #[test]
     fn refuses_read_only_archive_as_destination_or_ancestor() {
+        #[cfg(windows)]
         assert!(preview_move(&[], r"D:\Music", DEFAULT_MOVE_TEMPLATE).is_ok());
+        #[cfg(not(windows))]
+        assert!(preview_move(&[], r"D:\Music", DEFAULT_MOVE_TEMPLATE).is_err());
         assert!(preview_move(&[], r"D:\Music\Sub", DEFAULT_MOVE_TEMPLATE).is_err());
         assert!(preview_move(&[], r"D:\Music_Canonical", DEFAULT_MOVE_TEMPLATE).is_err());
         assert!(preview_move(&[], r"D:\", DEFAULT_MOVE_TEMPLATE).is_err());

@@ -301,7 +301,13 @@ fn parse_m3u_raw(text: &str, parent: &Path) -> Vec<RawImportEntry> {
             continue;
         }
         let parsed = split_raw_locator(line);
+        let b = parsed.locator.as_bytes();
+        let is_win_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
         let loc = if Path::new(&parsed.locator).is_absolute()
+            || is_win_drive
             || parsed.locator.starts_with("file://")
             || parsed.locator.starts_with("\\\\")
         {

@@ -116,6 +116,7 @@ fn paths_guard_extended_and_traversal_readonly_roots() {
     assert!(paths::is_read_only_root("file:///D:/Music/nested/track.flac"));
     assert!(paths::assert_writable(r"D:\Music\x\..\y.flac").is_err());
     assert!(paths::assert_writable(r"d:/music_canonical/Artist/Album").is_err());
+    #[cfg(windows)]
     assert!(paths::assert_move_destination(r"D:\Music\album\new.flac", r"D:\Music").is_ok());
     assert!(paths::assert_move_destination(r"D:\Music_Canonical\new.flac", r"D:\Music").is_err());
 }

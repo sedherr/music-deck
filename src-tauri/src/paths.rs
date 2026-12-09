@@ -432,7 +432,10 @@ mod tests {
     #[test]
     fn unc_display_and_ingest_root_validation() {
         assert_eq!(display_path(r"\\?\UNC\nas\share\a.flac"), r"\\nas\share\a.flac");
+        #[cfg(windows)]
         assert!(validate_ingest_root(r"D:\Music").is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_ingest_root(r"D:\Music").is_err());
         assert!(validate_ingest_root(r"D:\Music\Sub").is_err());
         assert!(validate_ingest_root(r"D:\Music_Canonical").is_err());
         assert!(validate_ingest_root(r"D:\").is_err());
