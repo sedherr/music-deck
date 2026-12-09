@@ -440,6 +440,9 @@ mod tests {
         assert!(validate_ingest_root(r"D:\Music_Canonical").is_err());
         assert!(validate_ingest_root(r"D:\").is_err());
         assert!(validate_ingest_root(r"\\.\pipe\foo").is_err());
+        #[cfg(windows)]
         assert!(validate_ingest_root(r"D:\Music_Ingest").is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_ingest_root("/tmp/music_deck_ingest").is_ok());
     }
 }
