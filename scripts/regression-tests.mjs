@@ -230,3 +230,10 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
   assert.match(appendFn, /this\.runPlaylistMutation\(/, "appendToCurrentPlaylist must route through serialized runPlaylistMutation");
   assert.doesNotMatch(appendFn, /snapToTrackInView/, "appendToCurrentPlaylist must not snap by track_id (breaks on duplicates)");
 });
+
+test("Settings target folder picker updates input and persists chosen directory", () => {
+  const sd = read("src/views/SettingsDialog.ts");
+  const pickBlock = sd.slice(sd.indexOf('"#set-move-dest-pick"'), sd.indexOf('"#set-move-dest")?.addEventListener'));
+  assert.match(pickBlock, /inp\.value\s*=\s*picked/, "Folder picker must update #set-move-dest input value before refreshing preview");
+  assert.match(pickBlock, /refreshMovePreview\(picked\)/, "Folder picker must pass picked folder directly to refreshMovePreview");
+});

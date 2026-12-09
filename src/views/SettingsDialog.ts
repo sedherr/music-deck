@@ -767,8 +767,8 @@ export class SettingsController {
       }
     };
 
-    const refreshMovePreview = async () => {
-      const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
+    const refreshMovePreview = async (destOverride?: string) => {
+      const dest = (destOverride ?? body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
       const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
       this.moveDestRoot = dest;
       this.moveTemplate = tpl;
@@ -781,6 +781,7 @@ export class SettingsController {
       if (dest !== (cfg?.ingest_root ?? "")) {
         const saved = await this.saveConfigPatch({ ingest_root: dest });
         if (!saved) {
+          this.moveDestRoot = store.appConfig?.config.ingest_root ?? "";
           this.movePreview = null;
           this.renderBody();
           return;
@@ -806,7 +807,9 @@ export class SettingsController {
         const picked = await api.pickMusicFolder();
         if (!picked) return;
         this.moveDestRoot = picked;
-        await refreshMovePreview();
+        const inp = body.querySelector<HTMLInputElement>("#set-move-dest");
+        if (inp) inp.value = picked;
+        await refreshMovePreview(picked);
       } catch (e) {
         toast(`Folder picker failed: ${e}`, "error");
       }
