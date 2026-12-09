@@ -1435,11 +1435,9 @@ async function boot() {
     } else if (action === "enqueue") {
       if (tabs[0].getAttribute("aria-selected") !== "true") selectTab(tabs[0]);
       try {
-        const res = await library.appendToCurrentPlaylist(ids);
+        const res = await library.appendToCurrentPlaylist(ids, { undoToast: true });
         if (res) {
-          if (res.inserted > 0) {
-            toast(`Added ${res.inserted} track${res.inserted === 1 ? "" : "s"} to "${res.name}"`);
-          } else {
+          if (!res.failed && res.inserted === 0) {
             toast(`No new tracks added to "${res.name}"`);
           }
         } else {

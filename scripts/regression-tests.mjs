@@ -129,3 +129,91 @@ test("Phase 3: playlist overlay, default order, projected-key multi-select, poin
   assert.match(lv, /revealInFileManager/, "Context menu must wire Open Containing Folder to revealInFileManager");
   assert.match(pm, /inspectTrackProperties/, "PropertiesModal must lazily probe track properties via IPC");
 });
+
+test("Playlist hardening: selected-only album sort, bottom append snap (duplicate-safe), serialized mutations, and consistent navigation", async () => {
+  const {
+    buildSelectedAlbumSortOrder,
+    computeAppendSnapPlan,
+    computeRangeBottomScrollTop,
+  } = await import("../src/playlistOps.ts");
+
+  const tracks = new Map([
+    ["t1", { artist: "Boards of Canada", album_artist: null, album: "Geogaddi", track_no: 1, title: "Ready Lets Go" }],
+    ["t2", { artist: "Boards of Canada", album_artist: null, album: "Geogaddi", track_no: 2, title: "Music Is Math" }],
+    ["t3", { artist: "Boards of Canada", album_artist: null, album: "Geogaddi", track_no: 3, title: "Beware the Friendly Stranger" }],
+    ["t_untagged", { artist: "Boards of Canada", album_artist: null, album: "Geogaddi", track_no: null, title: "Bonus" }],
+    ["t_other", { artist: "Autechre", album_artist: null, album: "Amber", track_no: 1, title: "Foil" }],
+  ]);
+  const getTrack = (id) => (id ? tracks.get(id) ?? null : null);
+
+  // 1. Contiguous selection sorted in-place; unselected entries outside selection are untouched.
+  const entries = [
+    { entry_id: "e0", track_id: "t3" }, // unselected, intentionally out of order at top
+    { entry_id: "e1", track_id: "t3" }, // selected
+    { entry_id: "e2", track_id: "t_untagged" }, // selected (null track_no must sort AFTER numbered tracks)
+    { entry_id: "e3", track_id: "t1" }, // selected
+    { entry_id: "e4", track_id: "t2" }, // selected
+    { entry_id: "e5", track_id: "t_other" }, // unselected at bottom (alphabetically earlier artist!)
+  ];
+  const plan = buildSelectedAlbumSortOrder(entries, new Set(["e1", "e2", "e3", "e4"]), getTrack);
+  assert.equal(plan.changed, true);
+  assert.deepEqual(plan.slotIndices, [1, 2, 3, 4]);
+  assert.deepEqual(plan.orderedEntryIds, ["e0", "e3", "e4", "e1", "e2", "e5"]);
+
+  // 2. Already-ordered selection is a clean no-op (changed: false).
+  const alreadyEntries = plan.orderedEntryIds.map((eid) => entries.find((e) => e.entry_id === eid));
+  const noopPlan = buildSelectedAlbumSortOrder(alreadyEntries, new Set(["e1", "e2", "e3", "e4"]), getTrack);
+  assert.equal(noopPlan.changed, false);
+
+  // 3. Single or empty selection is a no-op.
+  assert.equal(buildSelectedAlbumSortOrder(entries, new Set(["e1"]), getTrack).changed, false);
+  assert.equal(buildSelectedAlbumSortOrder(entries, new Set(), getTrack).changed, false);
+
+  // 4. Non-contiguous selection sorts only its exact slots, leaving intervening tracks fixed.
+  const nonContig = buildSelectedAlbumSortOrder(
+    [
+      { entry_id: "a", track_id: "t3" }, // selected (slot 0)
+      { entry_id: "b", track_id: "t_other" }, // unselected (slot 1)
+      { entry_id: "c", track_id: "t1" }, // selected (slot 2)
+    ],
+    new Set(["a", "c"]),
+    getTrack,
+  );
+  assert.equal(nonContig.changed, true);
+  assert.deepEqual(nonContig.orderedEntryIds, ["c", "b", "a"]);
+
+  // 5. Append snap matches by entry_id (NOT track_id), so earlier duplicates never hijack scroll.
+  const rows = [
+    { key: "old-e1", trackId: "t1" },
+    { key: "old-e2", trackId: "t2" },
+    { key: "new-e3", trackId: "t1" }, // duplicate track_id appended at bottom
+    { key: "new-e4", trackId: "t2" },
+  ];
+  const resEntries = rows.map((r) => ({ entry_id: r.key, track_id: r.trackId }));
+  const snap = computeAppendSnapPlan(rows, resEntries, 2);
+  assert.deepEqual(snap.newEntryIds, ["new-e3", "new-e4"]);
+  assert.deepEqual(snap.visibleIndices, [2, 3]);
+  assert.equal(snap.firstVisibleIdx, 2);
+  assert.equal(snap.lastVisibleIdx, 3);
+  assert.equal(snap.hiddenByFilter, false);
+
+  // 6. Filtered-out appended rows report hiddenByFilter: true.
+  const hiddenSnap = computeAppendSnapPlan([{ key: "old-e1", trackId: "t1" }], resEntries, 2);
+  assert.equal(hiddenSnap.hiddenByFilter, true);
+  assert.equal(hiddenSnap.visibleIndices.length, 0);
+
+  // 7. Range bottom scroll shows the entire appended block when it fits, or starts at first row when taller.
+  assert.equal(computeRangeBottomScrollTop(98, 99, 26, 260), 100 * 26 - 260);
+  assert.equal(computeRangeBottomScrollTop(50, 70, 26, 260), 50 * 26);
+
+  // 8. LibraryView wiring invariants.
+  const lv = read("src/views/LibraryView.ts");
+  assert.match(lv, /playlistMutationChains/, "LibraryView must serialize playlist mutations per playlist to prevent stale-revision conflicts");
+  assert.match(lv, /buildSelectedAlbumSortOrder/, "LibraryView must sort only highlighted tracks via buildSelectedAlbumSortOrder");
+  assert.match(lv, /computeAppendSnapPlan/, "LibraryView must snap appended rows by entry_id via computeAppendSnapPlan");
+  assert.doesNotMatch(lv, /Sort Playlist by Album \/ Track #/, "Context menu must not expose full-playlist album sort; only selected tracks");
+  const appendFn = lv.slice(lv.indexOf("async appendToCurrentPlaylist("), lv.indexOf("private async loadRecentPlays("));
+  assert.match(appendFn, /capabilities\.can_append/, "appendToCurrentPlaylist must verify capabilities.can_append");
+  assert.match(appendFn, /this\.runPlaylistMutation\(/, "appendToCurrentPlaylist must route through serialized runPlaylistMutation");
+  assert.doesNotMatch(appendFn, /snapToTrackInView/, "appendToCurrentPlaylist must not snap by track_id (breaks on duplicates)");
+});

@@ -27,6 +27,11 @@ import {
 } from "../dom";
 import { icons } from "../icons";
 import {
+  buildSelectedAlbumSortOrder,
+  computeAppendSnapPlan,
+  computeRangeBottomScrollTop,
+} from "../playlistOps";
+import {
   appendToQueue,
   codecLabel,
   enqueueAfterCurrent,
@@ -143,6 +148,13 @@ export class VirtualList<T> {
     if (center) this.viewport.scrollTop = Math.max(0, top - vh / 2 + this.rowH / 2);
     else if (top < this.viewport.scrollTop) this.viewport.scrollTop = top;
     else if (top + this.rowH > this.viewport.scrollTop + vh) this.viewport.scrollTop = top + this.rowH - vh;
+    this.schedule();
+  }
+
+  /** Scrolls so the appended range `[firstIdx, lastIdx]` is cleanly visible at the bottom. */
+  scrollToRangeBottom(firstIdx: number, lastIdx: number) {
+    const vh = this.viewport.clientHeight || this.viewH;
+    this.viewport.scrollTop = computeRangeBottomScrollTop(firstIdx, lastIdx, this.rowH, vh);
     this.schedule();
   }
 
@@ -352,6 +364,7 @@ export interface AppendPlaylistOutcome {
   name: string;
   inserted: number;
   skipped: number;
+  failed?: boolean;
 }
 
 const albumKey = (t: Track) => `${t.album}␟${t.album_artist ?? t.artist}`;
@@ -382,6 +395,7 @@ export class LibraryView {
   private playlists: PlaylistSummary[] = [];
   private playlistDetails = new Map<string, PlaylistDetail>();
   private playlistLoadRunner = createLatestRunner();
+  private playlistMutationChains = new Map<string, Promise<unknown>>();
   private recentPlays: RecentPlayItem[] = [];
   private smartCrates: SmartCrate[] = smartCratesStore.load().items;
   private activeCrateId: string | null = null;
@@ -606,7 +620,24 @@ export class LibraryView {
         const pid = store.nowPlayingId;
         if (!pid) return;
         this.lastFollowedId = pid;
-        if (store.followPlaying) this.snapToTrackInView(pid);
+        if (!store.followPlaying) return;
+        if (this.snapToTrackInView(pid)) return;
+        // Surprise Me (library scope) picked a track outside the current playlist/filter:
+        // return to Library so the user sees the track that just started playing.
+        if (store.omakase?.scope === "library") {
+          this.activeCrateId = null;
+          this.playlistSel = null;
+          this.playlistSortKey = null;
+          this.playlistSortDir = 1;
+          this.facetSel = this.artistSel = this.albumSel = null;
+          this.bpmMin = this.bpmMax = null;
+          this.camelotKey = null;
+          this.unplayedOnly = false;
+          this.renderHeader();
+          this.renderRail();
+          this.recompute(false);
+          this.snapToTrackInView(pid, true);
+        }
       }),
       store.sub("density", () => {
         this.table.setRowHeight(store.rowHeight);
@@ -1499,7 +1530,7 @@ export class LibraryView {
     }
   }
 
-  private applyMutationResult(res: PlaylistMutationResult) {
+  private applyMutationResult(res: PlaylistMutationResult, opts?: { snapToInserted?: boolean }) {
     this.registerExtraTracks(res.extra_tracks ?? []);
     if (!res.summary) {
       // Deleted native playlist
@@ -1527,57 +1558,99 @@ export class LibraryView {
     }
     this.renderRail();
     if (this.playlistSel === res.playlist_id || !res.summary) {
+      const shouldSnap = Boolean(
+        res.summary && res.inserted_count > 0 && (opts?.snapToInserted ?? true),
+      );
+      if (shouldSnap && this.playlistSortKey !== null) {
+        this.playlistSortKey = null;
+        this.playlistSortDir = 1;
+        this.renderHeader();
+      }
       this.recompute(true);
-      if (res.inserted_count > 0 && this.rows.length > 0) {
-        const firstNewIdx = Math.max(0, this.rows.length - res.inserted_count);
-        this.table.scrollToIndex(firstNewIdx, false);
+      if (shouldSnap) {
+        const plan = computeAppendSnapPlan(this.rows, res.entries, res.inserted_count);
+        if (plan.visibleIndices.length > 0) {
+          this.selectedKeys.clear();
+          for (const rowIdx of plan.visibleIndices) {
+            this.selectedKeys.add(this.rows[rowIdx].key);
+          }
+          this.anchorKey = this.rows[plan.firstVisibleIdx].key;
+          this.focusKey = this.rows[plan.lastVisibleIdx].key;
+          const firstTrackId = this.rows[plan.firstVisibleIdx].trackId;
+          if (firstTrackId) this.drawer.setInspectedTrack(firstTrackId);
+          this.table.scrollToRangeBottom(plan.firstVisibleIdx, plan.lastVisibleIdx);
+          this.table.invalidate();
+          this.updateStatusBar();
+          this.paintCover();
+        } else if (plan.hiddenByFilter) {
+          toast(
+            `Added ${res.inserted_count} track${res.inserted_count === 1 ? "" : "s"} to bottom of "${res.summary?.name ?? "playlist"}" (hidden by active filter)`,
+          );
+        }
       }
     }
   }
 
-  private async runPlaylistMutation(
+  private enqueuePlaylistOp<T>(playlistId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.playlistMutationChains.get(playlistId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.finally(() => {
+      if (this.playlistMutationChains.get(playlistId) === tail) {
+        this.playlistMutationChains.delete(playlistId);
+      }
+    });
+    this.playlistMutationChains.set(playlistId, tail);
+    return next;
+  }
+
+  private runPlaylistMutation(
     playlistId: string,
     op: PlaylistMutationOp,
     opts?: { undoMessage?: string; expectedRevision?: number },
   ): Promise<PlaylistMutationResult | null> {
-    const sum = this.playlists.find((p) => p.id === playlistId);
-    const rev = opts?.expectedRevision ?? sum?.revision ?? 1;
-    try {
-      const res = await api.mutatePlaylist(playlistId, rev, newRequestId(), op);
-      this.applyMutationResult(res);
-      if (opts?.undoMessage && res.operation_id) {
-        const opId = res.operation_id;
-        const undoRev = res.revision;
-        toastAction({
-          message: opts.undoMessage,
-          durationMs: 5000,
-          onUndo: () => {
-            void api
-              .mutatePlaylist(playlistId, undoRev, newRequestId(), { op: "undo", operation_id: opId })
-              .then((undoRes) => {
-                this.applyMutationResult(undoRes);
-                toast("Undid playlist change");
-              })
-              .catch((err) => {
-                toast(`Cannot undo: ${err}`, "error");
-                void this.loadPlaylists();
-                if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+    return this.enqueuePlaylistOp(playlistId, async () => {
+      const sum = this.playlists.find((p) => p.id === playlistId);
+      const rev = opts?.expectedRevision ?? sum?.revision ?? 1;
+      try {
+        const res = await api.mutatePlaylist(playlistId, rev, newRequestId(), op);
+        this.applyMutationResult(res, { snapToInserted: op.op === "append" });
+        if (opts?.undoMessage && res.operation_id) {
+          const opId = res.operation_id;
+          toastAction({
+            message: opts.undoMessage,
+            durationMs: 5000,
+            onUndo: () => {
+              void this.enqueuePlaylistOp(playlistId, async () => {
+                const curRev = this.playlists.find((p) => p.id === playlistId)?.revision ?? res.revision;
+                try {
+                  const undoRes = await api.mutatePlaylist(playlistId, curRev, newRequestId(), {
+                    op: "undo",
+                    operation_id: opId,
+                  });
+                  this.applyMutationResult(undoRes, { snapToInserted: false });
+                  toast("Undid playlist change");
+                } catch (err) {
+                  toast(`Cannot undo: ${err}`, "error");
+                  void this.loadPlaylists();
+                  if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+                }
               });
-          },
-        });
+            },
+          });
+        }
+        return res;
+      } catch (e) {
+        const msg = String(e);
+        if (msg.includes("CONFLICT")) {
+          toast(`Playlist changed externally — reloading (${msg})`, "error");
+          void this.loadPlaylists();
+          if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+        } else {
+          toast(`Playlist update failed: ${msg}`, "error");
+        }
+        return null;
       }
-      return res;
-    } catch (e) {
-      const msg = String(e);
-      if (msg.includes("CONFLICT")) {
-        toast(`Playlist changed externally — reloading (${msg})`, "error");
-        void this.loadPlaylists();
-        if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
-      } else {
-        toast(`Playlist update failed: ${msg}`, "error");
-      }
-      return null;
-    }
+    });
   }
 
   private async loadPlaylists() {
@@ -1593,7 +1666,7 @@ export class LibraryView {
     }
   }
 
-  private async loadPlaylistDetail(id: string) {
+  private async loadPlaylistDetail(id: string, snapToPlaying = false) {
     const run = this.playlistLoadRunner.next();
     try {
       const detail = await api.getPlaylist(id);
@@ -1605,6 +1678,9 @@ export class LibraryView {
       this.renderRail();
       if (this.playlistSel === id) {
         this.recompute(false);
+        if (snapToPlaying && store.followPlaying && store.nowPlayingId) {
+          this.snapToTrackInView(store.nowPlayingId, true);
+        }
       }
     } catch (e) {
       if (!run.isCurrent()) return;
@@ -1659,47 +1735,64 @@ export class LibraryView {
     }
   }
 
-  private async sortPlaylistByTrackOrder(pl: PlaylistSummary) {
+  private async sortSelectedByTrackOrder(pl: PlaylistSummary) {
     const detail = this.playlistDetails.get(pl.id);
     const entries = detail?.entries;
     if (!entries || entries.length < 2) return;
-    const sorted = entries
-      .map((e, i) => ({ e, t: e.track_id ? store.byId.get(e.track_id) ?? null : null, i }))
-      .sort((a, b) => {
-        if (!a.t && !b.t) return a.i - b.i;
-        if (!a.t) return 1;
-        if (!b.t) return -1;
-        return (
-          collator.compare(a.t.album_artist ?? a.t.artist, b.t.album_artist ?? b.t.artist) ||
-          collator.compare(a.t.album, b.t.album) ||
-          (a.t.track_no ?? 0) - (b.t.track_no ?? 0) ||
-          collator.compare(a.t.title, b.t.title) ||
-          a.i - b.i
-        );
-      });
-    const orderedIds = sorted.map((x) => x.e.entry_id);
+    const plan = buildSelectedAlbumSortOrder(
+      entries,
+      this.selectedKeys,
+      (tid) => (tid ? store.byId.get(tid) ?? null : null),
+    );
+    if (plan.slotIndices.length < 2) return;
+    if (!plan.changed) {
+      toast("Selected tracks are already in album / track # order");
+      return;
+    }
     const res = await this.runPlaylistMutation(
       pl.id,
-      { op: "permanent_sort", ordered_entry_ids: orderedIds },
-      { undoMessage: `Sorted "${pl.name}" by album & track #` },
+      { op: "permanent_sort", ordered_entry_ids: plan.orderedEntryIds },
+      { undoMessage: `Sorted ${plan.slotIndices.length} selected tracks by album & track #` },
     );
     if (res) {
-      this.playlistSortKey = null;
-      this.playlistSortDir = 1;
-      this.renderHeader();
-      this.recompute(false);
-      if (this.rows.length > 0) this.table.scrollToIndex(0, false);
+      if (this.playlistSortKey !== null) {
+        this.playlistSortKey = null;
+        this.playlistSortDir = 1;
+        this.renderHeader();
+      }
+      this.recompute(true);
+      // Re-highlight the exact sorted slots using canonical post-mutation entry_ids
+      // (preserves selection even on first-time live_import -> snapshot materialization).
+      this.selectedKeys.clear();
+      const restoredKeys: string[] = [];
+      for (const slotIdx of plan.slotIndices) {
+        const eid = res.entries[slotIdx]?.entry_id;
+        if (eid && this.keyToIndex.has(eid)) {
+          this.selectedKeys.add(eid);
+          restoredKeys.push(eid);
+        }
+      }
+      if (restoredKeys.length > 0) {
+        this.anchorKey = restoredKeys[0];
+        this.focusKey = restoredKeys[restoredKeys.length - 1];
+      }
+      this.table.invalidate();
+      this.updateStatusBar();
+      this.paintCover();
     }
   }
 
   /**
    * Appends track IDs to the currently selected Playlist (foobar2000 enqueue / Move-to-Library)
-   * using the transactional overlay API and returning canonical committed counts.
+   * using the serialized transactional overlay API and returning canonical committed counts.
    * Returns `null` if no editable playlist is currently selected.
    */
-  async appendToCurrentPlaylist(ids: string[]): Promise<AppendPlaylistOutcome | null> {
+  async appendToCurrentPlaylist(
+    ids: string[],
+    opts?: { undoToast?: boolean },
+  ): Promise<AppendPlaylistOutcome | null> {
     const pl = this.activePlaylistSummary();
-    if (!pl || !ids.length) return null;
+    if (!pl || !pl.capabilities.can_append || !ids.length) return null;
 
     const items: PlaylistItemInput[] = [];
     for (const id of ids) {
@@ -1714,14 +1807,16 @@ export class LibraryView {
     }
     if (!items.length) return { name: pl.name, inserted: 0, skipped: ids.length };
 
-    const res = await api.mutatePlaylist(pl.id, pl.revision, newRequestId(), {
-      op: "append",
-      items,
-      skip_existing: false,
-    });
-    this.applyMutationResult(res);
-    const firstNew = res.entries[res.entries.length - Math.max(1, res.inserted_count)]?.track_id;
-    if (firstNew) this.snapToTrackInView(firstNew);
+    const res = await this.runPlaylistMutation(
+      pl.id,
+      { op: "append", items, skip_existing: false },
+      opts?.undoToast
+        ? {
+            undoMessage: `Added ${items.length} track${items.length === 1 ? "" : "s"} to "${pl.name}"`,
+          }
+        : undefined,
+    );
+    if (!res) return { name: pl.name, inserted: 0, skipped: ids.length, failed: true };
     return { name: res.summary?.name ?? pl.name, inserted: res.inserted_count, skipped: res.skipped_count };
   }
 
@@ -1934,10 +2029,18 @@ export class LibraryView {
         this.renderHeader();
         this.renderRail();
         if (plSummary) {
-          if (this.playlistDetails.has(plSummary.id)) this.recompute();
-          void this.loadPlaylistDetail(plSummary.id);
+          if (this.playlistDetails.has(plSummary.id)) {
+            this.recompute();
+            if (store.followPlaying && store.nowPlayingId) {
+              this.snapToTrackInView(store.nowPlayingId, true);
+            }
+          }
+          void this.loadPlaylistDetail(plSummary.id, true);
         } else {
           this.recompute();
+          if (store.followPlaying && store.nowPlayingId) {
+            this.snapToTrackInView(store.nowPlayingId, true);
+          }
         }
       });
       li.addEventListener("dblclick", () => this.playProjectedFrom(0));
@@ -2794,9 +2897,9 @@ export class LibraryView {
     if (activePl) {
       if (activePl.capabilities.can_reorder && this.rows.length > 1) {
         item(
-          "Sort Playlist by Album / Track #",
-          () => void this.sortPlaylistByTrackOrder(activePl),
-          { hint: "permanent" },
+          multi ? `Sort ${count.toLocaleString()} Selected by Album / Track #` : "Sort Selected by Album / Track #",
+          () => void this.sortSelectedByTrackOrder(activePl),
+          { disabled: !multi, hint: multi ? "in place" : "select 2+" },
         );
       }
       item(
