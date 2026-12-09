@@ -2,6 +2,7 @@
 // view host, and the bottom player bar. All audio is owned by the Rust engine.
 
 import { api, on, type ResolvedShellOpen, type SearchHit, type Track } from "./api";
+import { explorerOrder } from "./playlistOps";
 import { drawCover } from "./covers";
 import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
 import { icons } from "./icons";
@@ -1332,6 +1333,9 @@ store.sub("tracks", () => {
   buildHaystack();
 });
 
+const shellLifetime = new AbortController();
+import.meta.hot?.dispose(() => shellLifetime.abort());
+
 async function boot() {
   document.documentElement.style.setProperty("--row-h", `${store.rowHeight}px`);
   initStoreEvents();
@@ -1404,24 +1408,18 @@ async function boot() {
   let shellBatchAction: string | null = null;
   let shellBatchIds: string[] = [];
   let shellBatchUnmatched = 0;
-  let shellBatchMaxSeq = 0;
-  let shellCursor = 0;
+  if (shellLifetime.signal.aborted) return;
   let shellDraining = false;
   let shellDrainAgain = false;
 
   const flushShellOpenBatch = async () => {
     const action = shellBatchAction;
-    const ids = shellBatchIds;
+    const ids = explorerOrder(shellBatchIds, id => store.byId.get(id));
     const unmatched = shellBatchUnmatched;
-    const ackSeq = shellBatchMaxSeq;
     shellBatchAction = null;
     shellBatchIds = [];
     shellBatchUnmatched = 0;
-    shellBatchMaxSeq = 0;
     shellBatchTimer = 0;
-    if (ackSeq > 0) {
-      void api.ackShellIngress(ackSeq).catch(() => {});
-    }
     if (unmatched > 0 && !ids.length) {
       toast(`Skipped ${unmatched} unsupported or missing path${unmatched === 1 ? "" : "s"}`, "error");
       return;
@@ -1451,14 +1449,13 @@ async function boot() {
     }
   };
 
-  const handleShellOpen = (ev: ResolvedShellOpen, seq = 0) => {
+  const handleShellOpen = (ev: ResolvedShellOpen) => {
     if (!ev) return;
     for (const ext of ev.external_tracks ?? []) {
       store.byId.set(ext.id, ext);
     }
     const unmatched = ev.unmatched_paths?.length ?? 0;
     if (!ev.track_ids.length && unmatched === 0) {
-      if (seq > 0) void api.ackShellIngress(seq).catch(() => {});
       return;
     }
     // Windows Explorer invokes once per selected file — coalesce rapid events into one batch.
@@ -1469,7 +1466,6 @@ async function boot() {
     shellBatchAction = ev.action;
     shellBatchIds.push(...ev.track_ids);
     shellBatchUnmatched += unmatched;
-    if (seq > shellBatchMaxSeq) shellBatchMaxSeq = seq;
     clearTimeout(shellBatchTimer);
     shellBatchTimer = window.setTimeout(() => void flushShellOpenBatch(), 180);
   };
@@ -1483,12 +1479,11 @@ async function boot() {
     try {
       do {
         shellDrainAgain = false;
-        const batches = await api.drainShellIngress(shellCursor);
+        const batches = await api.drainShellIngress();
         for (const b of batches) {
-          if (b.seq > shellCursor) shellCursor = b.seq;
-          handleShellOpen(b, b.seq);
+          handleShellOpen(b);
         }
-      } while (shellDrainAgain);
+      } while (shellDrainAgain && !shellLifetime.signal.aborted);
     } catch {
       /* ignore transient IPC errors during startup */
     } finally {
@@ -1497,10 +1492,11 @@ async function boot() {
   };
 
   // Subscribe BEFORE draining so no warm single-instance wake-up is ever missed.
-  await on("shell://inbox-updated", () => {
+  const unlisten = await on("shell://inbox-updated", () => {
     void drainShellInbox();
   });
-  void on("shell://open-paths", (ev) => handleShellOpen(ev));
+  if (shellLifetime.signal.aborted) { unlisten(); return; }
+  shellLifetime.signal.addEventListener("abort", unlisten, { once: true });
   void drainShellInbox();
   try {
     store.status = await api.engineStatus();

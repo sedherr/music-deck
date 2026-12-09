@@ -192,9 +192,7 @@ fn main() {
             commands::undo_move_to_library,
             commands::get_shell_menu_status,
             commands::set_shell_menu_enabled,
-            commands::take_pending_shell_open,
             commands::drain_shell_ingress,
-            commands::ack_shell_ingress,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build music-deck")

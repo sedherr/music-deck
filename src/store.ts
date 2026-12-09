@@ -54,6 +54,7 @@ class Store extends EventTarget {
   nowPlayingId: string | null = null;
   /** Metadata for non-catalog local audio (e.g., Sample Jar preview_mix.flac or solo stems). */
   ephemeralTrack: { id: string; title: string; artist: string; album: string } | null = null;
+  queueEntryKeys: (string | null)[] = [];
   queue: string[] = [];
   queueIndex = -1;
   queueRevision = 0;
@@ -196,9 +197,10 @@ export async function reconnectDaemon(): Promise<boolean> {
   }
 }
 
-export async function playFrom(ids: string[], index: number): Promise<void> {
+export async function playFrom(ids: string[], index: number, keys?: string[]): Promise<void> {
   if (!ids.length) return;
   const run = playbackRunner.next();
+  store.queueEntryKeys = keys?.slice() ?? ids.map(() => null);
   store.queue = ids.slice();
   store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
   store.omakase = null;
@@ -217,6 +219,7 @@ export function enqueueAfterCurrent(ids: string[]) {
     void playFrom(ids, 0);
     return;
   }
+  store.queueEntryKeys.splice(store.queueIndex + 1, 0, ...ids.map(() => null));
   store.queue.splice(store.queueIndex + 1, 0, ...ids);
   store.queueRevision += 1;
   syncQueueNext();
@@ -226,6 +229,7 @@ export function enqueueAfterCurrent(ids: string[]) {
 /** Appends `ids` to the end of the queue without interrupting playback. */
 export function appendToQueue(ids: string[]) {
   if (!ids.length) return;
+  store.queueEntryKeys.push(...ids.map(() => null));
   store.queue.push(...ids);
   store.queueRevision += 1;
   if (store.queueIndex >= 0) syncQueueNext();
@@ -239,6 +243,7 @@ export function insertIntoQueueAt(ids: string[], beforeIndex: number | null) {
     beforeIndex == null
       ? store.queue.length
       : Math.max(0, Math.min(store.queue.length, beforeIndex));
+  store.queueEntryKeys.splice(at, 0, ...ids.map(() => null));
   store.queue.splice(at, 0, ...ids);
   if (store.queueIndex >= 0 && at <= store.queueIndex) {
     store.queueIndex += ids.length;
@@ -272,6 +277,7 @@ export function moveQueueItem(fromIndex: number, toIndex: number): void {
     return;
   }
   const [item] = store.queue.splice(fromIndex, 1);
+  store.queueEntryKeys.splice(toIndex, 0, ...store.queueEntryKeys.splice(fromIndex, 1));
   store.queue.splice(toIndex, 0, item);
   if (store.queueIndex === fromIndex) store.queueIndex = toIndex;
   else if (fromIndex < store.queueIndex && toIndex >= store.queueIndex) store.queueIndex -= 1;
@@ -282,9 +288,11 @@ export function moveQueueItem(fromIndex: number, toIndex: number): void {
 
 export function removeQueueItem(index: number): void {
   if (index < 0 || index >= store.queue.length || index === store.queueIndex) return;
+  const prevKeys = store.queueEntryKeys.slice();
   const prevQueue = store.queue.slice();
   const prevIdx = store.queueIndex;
   const removedId = store.queue[index];
+  store.queueEntryKeys.splice(index, 1);
   store.queue.splice(index, 1);
   if (index < store.queueIndex) store.queueIndex -= 1;
   syncQueueNext();
@@ -293,6 +301,7 @@ export function removeQueueItem(index: number): void {
   toastAction({
     message: `Removed "${title}" from queue`,
     onUndo: () => {
+      store.queueEntryKeys = prevKeys;
       store.queue = prevQueue;
       store.queueIndex = prevIdx;
       syncQueueNext();
@@ -303,15 +312,18 @@ export function removeQueueItem(index: number): void {
 
 export function clearUpcomingQueue(): void {
   if (store.queueIndex < 0 || store.queueIndex + 1 >= store.queue.length) return;
+  const prevKeys = store.queueEntryKeys.slice();
   const prevQueue = store.queue.slice();
   const prevIdx = store.queueIndex;
   const removedCount = store.queue.length - (store.queueIndex + 1);
+  store.queueEntryKeys.splice(store.queueIndex + 1);
   store.queue.splice(store.queueIndex + 1);
   syncQueueNext();
   store.emit("queue");
   toastAction({
     message: `Cleared ${removedCount.toLocaleString()} upcoming ${removedCount === 1 ? "track" : "tracks"}`,
     onUndo: () => {
+      store.queueEntryKeys = prevKeys;
       store.queue = prevQueue;
       store.queueIndex = prevIdx;
       syncQueueNext();
@@ -391,6 +403,7 @@ export async function surpriseMe(opts: { auto?: boolean; scope?: "library" | "fi
     priorScore: pick.prior_score,
     scope: candidateIds ? "filter" : "library",
   };
+  store.queueEntryKeys = [null];
   store.queue = [pick.track_id];
   store.queueIndex = 0;
   store.emit("queue");
@@ -576,6 +589,7 @@ export function initStoreEvents(): void {
       if (idx < 0) idx = store.queue.indexOf(e.trackId);
       if (idx >= 0) store.queueIndex = idx;
       else {
+        store.queueEntryKeys = [null];
         store.queue = [e.trackId];
         store.queueIndex = 0;
       }

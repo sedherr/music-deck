@@ -354,6 +354,7 @@ export interface MovePreviewResult {
 }
 
 export interface MoveExecuteResult {
+  undo_available: boolean;
   operation_id: string;
   moved: number;
   skipped: number;
@@ -702,7 +703,6 @@ export interface EventMap {
   "audio://media-key": "next" | "previous" | "toggle";
   "audio://error": string;
   "radio://state": RadioStatePayload;
-  "shell://open-paths": ResolvedShellOpen;
   "shell://inbox-updated": number;
   "core://event": unknown;
   "core://sync": unknown;
@@ -872,11 +872,7 @@ export const api = {
     backend.call<MoveExecuteResult>("undo_move_to_library", { operationId }),
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
   setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
-  takePendingShellOpen: () => backend.call<ResolvedShellOpen | null>("take_pending_shell_open"),
-  drainShellIngress: (afterSeq: number) =>
-    backend.call<ResolvedShellBatch[]>("drain_shell_ingress", { afterSeq }),
-  ackShellIngress: (upToSeq: number) =>
-    backend.call<void>("ack_shell_ingress", { upToSeq }),
+  drainShellIngress: () => backend.call<ResolvedShellBatch[]>("drain_shell_ingress"),
 };
 
 // ---------------------------------------------------------------------------- preview
@@ -1956,6 +1952,7 @@ function createPreviewBackend(): Backend {
       total_bytes: 0,
     }),
     execute_move_to_library: (): MoveExecuteResult => ({
+      undo_available: true,
       operation_id: "preview-op",
       moved: 0,
       skipped: 0,
@@ -1966,6 +1963,7 @@ function createPreviewBackend(): Backend {
       errors: [],
     }),
     undo_move_to_library: (): MoveExecuteResult => ({
+      undo_available: true,
       operation_id: "preview-op",
       moved: 0,
       skipped: 0,
@@ -1987,9 +1985,7 @@ function createPreviewBackend(): Backend {
       platform: "browser",
       detail: "Browser preview — context menu requires the desktop app",
     }),
-    take_pending_shell_open: () => null,
     drain_shell_ingress: () => [],
-    ack_shell_ingress: () => undefined,
   };
 
   return {

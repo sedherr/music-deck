@@ -1,11 +1,8 @@
 //! Failsafe "Move Files to Ingestion Folder" engine (foobar2000 File Operations style).
 //!
 //! Safety invariants (P0-2 & P0-3):
-//! 1. Both sources AND destinations MUST pass `paths::assert_writable` (lexical + resolved
-//!    canonical identity). Read-only library archives (`D:\Music`, `D:\Music_Canonical`, and all
-//!    configured `library_folders`) are strictly protected in both directions.
-//! 2. Destination root MUST be a validated dedicated `ingest_root` (`paths::validate_ingest_root`),
-//!    separate from and non-overlapping with all read-only archives.
+//! 1. Sources and undo always require general write permission. Only exclusive staging
+//!    and no-replace publication may add files under the explicitly selected raw root.
 //! 3. Destinations are NEVER overwritten: files are staged exclusively (`create_new(true)`) in the
 //!    destination directory, streamed from a single open source handle, verified by exact byte
 //!    length + `blake3` digest, `sync_all`'d, and published atomically without replace
@@ -67,6 +64,7 @@ pub struct MovedPair {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveExecuteResult {
+    pub undo_available: bool,
     pub operation_id: String,
     pub moved: usize,
     pub skipped: usize,
@@ -377,8 +375,7 @@ pub fn preview_move(
 
         let (status, reason) = if paths::assert_writable(&src_disp).is_err() {
             ("blocked".into(), Some("Source is inside a protected read-only archive".into()))
-        } else if paths::assert_writable(&dst_disp).is_err()
-            || !paths::is_inside_root(&dst_disp, &dest_root_clean)
+        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err()
         {
             (
                 "blocked".into(),
@@ -416,8 +413,7 @@ pub fn preview_move(
 
         let (status, reason) = if paths::assert_writable(&src_disp).is_err() {
             ("blocked".into(), Some("Source is inside a protected read-only archive".into()))
-        } else if paths::assert_writable(&dst_disp).is_err()
-            || !paths::is_inside_root(&dst_disp, &dest_root_clean)
+        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err()
         {
             (
                 "blocked".into(),
@@ -557,6 +553,7 @@ fn stage_verify_and_publish(
     dst_unc: &Path,
     op_short: &str,
     idx: usize,
+    output_root: Option<&str>,
 ) -> Result<(u64, String), String> {
     let dst_parent = dst_unc
         .parent()
@@ -564,7 +561,12 @@ fn stage_verify_and_publish(
     let stage_name = format!(".music-deck-stage-{op_short}-{idx}.tmp");
     let stage_unc = dst_parent.join(stage_name);
     let stage_disp = paths::display_path(&stage_unc.to_string_lossy());
-    paths::assert_writable(&stage_disp)?;
+    if let Some(root) = output_root {
+        paths::assert_move_destination(&stage_disp, root)?;
+        paths::assert_move_destination(&dst_unc.to_string_lossy(), root)?;
+    } else {
+        paths::assert_writable(&stage_disp)?;
+    }
 
     let mut src_file = File::open(src_unc).map_err(|e| format!("open source: {e}"))?;
     let expected_len = src_file
@@ -656,7 +658,7 @@ fn create_dirs_tracking_owned(
     let mut cur = dst_parent;
     while !cur.exists() {
         let disp = paths::display_path(&cur.to_string_lossy());
-        paths::assert_writable(&disp)?;
+        paths::assert_move_destination(&disp, &stop_root.to_string_lossy())?;
         to_create.push(disp);
         if cur == stop_root {
             break;
@@ -746,7 +748,7 @@ pub fn execute_move_with_journal_dir(
             let _ = persist_journal(journal_dir, &journal);
             continue;
         }
-        if let Err(e) = paths::assert_writable(&to_str) {
+        if let Err(e) = paths::assert_move_destination(&to_str, &preview.destination_root) {
             journal.entries[idx].phase = JournalPhase::Skipped;
             journal.entries[idx].detail = Some(e.clone());
             skipped += 1;
@@ -780,7 +782,7 @@ pub fn execute_move_with_journal_dir(
             journal.created_dirs = owned_dst_dirs.iter().cloned().collect();
         }
 
-        let (verified_len, digest) = match stage_verify_and_publish(&src_unc, &dst_unc, op_short, idx)
+        let (verified_len, digest) = match stage_verify_and_publish(&src_unc, &dst_unc, op_short, idx, Some(ingest_root))
         {
             Ok(v) => v,
             Err(e) => {
@@ -847,6 +849,7 @@ pub fn execute_move_with_journal_dir(
     }
 
     Ok(MoveExecuteResult {
+        undo_available: !paths::is_read_only_root(ingest_root),
         operation_id: op_id,
         moved,
         skipped,
@@ -954,7 +957,7 @@ pub fn undo_move_by_id_with_journal_dir(
             }
         }
 
-        if let Err(e) = stage_verify_and_publish(&to_unc, &from_unc, op_short, idx) {
+        if let Err(e) = stage_verify_and_publish(&to_unc, &from_unc, op_short, idx, None) {
             failed += 1;
             errors.push(format!("restore {from_str}: {e}"));
             continue;
@@ -1000,6 +1003,7 @@ pub fn undo_move_by_id_with_journal_dir(
     }
 
     Ok(MoveExecuteResult {
+        undo_available: false,
         operation_id: journal.operation_id,
         moved,
         skipped,
@@ -1097,7 +1101,7 @@ mod tests {
 
     #[test]
     fn refuses_read_only_archive_as_destination_or_ancestor() {
-        assert!(preview_move(&[], r"D:\Music", DEFAULT_MOVE_TEMPLATE).is_err());
+        assert!(preview_move(&[], r"D:\Music", DEFAULT_MOVE_TEMPLATE).is_ok());
         assert!(preview_move(&[], r"D:\Music\Sub", DEFAULT_MOVE_TEMPLATE).is_err());
         assert!(preview_move(&[], r"D:\Music_Canonical", DEFAULT_MOVE_TEMPLATE).is_err());
         assert!(preview_move(&[], r"D:\", DEFAULT_MOVE_TEMPLATE).is_err());
@@ -1116,7 +1120,7 @@ mod tests {
         fs::write(&src, b"new-content").unwrap();
         fs::write(&dst, b"existing-precious-content").unwrap();
 
-        let err = stage_verify_and_publish(&src, &dst, "deadbeef", 0);
+        let err = stage_verify_and_publish(&src, &dst, "deadbeef", 0, None);
         assert!(err.is_err(), "publish_no_replace must fail when dst exists");
         assert_eq!(fs::read(&dst).unwrap(), b"existing-precious-content");
         assert_eq!(fs::read(&src).unwrap(), b"new-content");

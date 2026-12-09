@@ -540,7 +540,7 @@ export class SettingsController {
 
     body.innerHTML = `
       <div class="settings-section">
-        <h3>Music Folders (Strictly Read-Only)</h3>
+        <h3>Input / Library Folders</h3>
         <div class="settings-info-card">
           ${
             isExt
@@ -556,12 +556,12 @@ export class SettingsController {
                    scanning && sp
                      ? `<div class="settings-bar"><div class="settings-bar-fill" style="width:${pct}%"></div></div>
                         <div class="settings-hint">${esc(sp.message)}</div>`
-                     : `<div class="settings-hint">Index stored safely at ${esc(store.appConfig?.index_root ?? "AppData")}. Your music folders are never modified.</div>`
+                     : `<div class="settings-hint">Index stored safely at ${esc(store.appConfig?.index_root ?? "AppData")}. Scanning never modifies your music files.</div>`
                  }`
           }
         </div>
 
-        <h3>Move Files to Library</h3>
+        <h3>Target / Output Folder — Move Files to Library</h3>
         <label class="settings-toggle-card">
           <div>
             <div class="settings-card-title">Enable Move Files to Library (File Operations)</div>
@@ -572,9 +572,9 @@ export class SettingsController {
         ${
           moveEnabled
             ? `<div class="settings-info-card" style="margin-top:8px">
-          <div class="settings-hint" style="margin-bottom:8px">Cleanly move new downloads (e.g. Soulseek or Bandcamp) into a dedicated writable ingestion folder without touching read-only archives. Stages exclusively, verifies BLAKE3 integrity, publishes atomically without overwriting, and journals every file for verified Undo.</div>
+          <div class="settings-hint" style="margin-bottom:8px">Choose a dedicated output folder for verified Undo, or explicitly select D:\\Music for additive-only moves (no Undo). Existing files are never replaced. D:\\Music_Canonical is always read-only.</div>
           <div class="settings-field">
-            <span class="settings-label">Writable Ingestion Folder (separate from read-only archives)</span>
+            <span class="settings-label">Target folder for new files</span>
             <div class="settings-row-inline">
               <input type="text" id="set-move-dest" class="settings-input" value="${esc(defaultDest)}" placeholder="e.g. D:\\Music_Ingest" />
               <button type="button" id="set-move-dest-pick" class="settings-btn">Browse…</button>
@@ -884,7 +884,7 @@ export class SettingsController {
         this.moveConfirming = false;
         this.moveSources = [];
         this.movePreview = null;
-        this.lastMoveOpId = res.moved > 0 ? res.operation_id : null;
+        this.lastMoveOpId = res.undo_available && res.moved > 0 ? res.operation_id : null;
         this.lastMovedCount = res.moved;
         this.lastMovedTracks = res.moved_tracks ?? [];
         let addedTarget: string | null = null;

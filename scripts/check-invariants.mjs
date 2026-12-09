@@ -102,6 +102,9 @@ for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (rel.endsWith("invariants_test.rs")) continue;
   const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+  if (src.includes("paths::assert_move_destination") && !rel.endsWith("/file_ops.rs")) {
+    failures.push(`[move-only] Additive media publication is restricted to file_ops.rs: ${rel}`);
+  }
   for (const { name, re } of fsWritePatterns) {
     if (re.test(src) && !src.includes("assert_writable")) {
       failures.push(`[readonly-archive] Unguarded ${name} in ${rel}. Validate target with paths::assert_writable first.`);

@@ -2707,6 +2707,7 @@ fn build_external_track(raw_path: &str) -> Track {
     let mut title = stem;
     let mut artist = "External File".to_string();
     let mut album = parent_name;
+    let mut album_artist = None;
     let mut track_no: Option<i64> = None;
     let mut year: Option<i64> = None;
     let mut genre: Option<String> = None;
@@ -2734,6 +2735,8 @@ fn build_external_track(raw_path: &str) -> Track {
             if let Some(v) = tag.album().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
                 album = v;
             }
+            album_artist = tag.get_string(&lofty::tag::ItemKey::AlbumArtist)
+                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             track_no = tag.track().map(|v| v as i64);
             year = tag.year().map(|v| v as i64);
             genre = tag.genre().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -2746,7 +2749,7 @@ fn build_external_track(raw_path: &str) -> Track {
         title,
         artist,
         album,
-        album_artist: None,
+        album_artist,
         track_no,
         year,
         genre,
@@ -2776,6 +2779,30 @@ fn build_external_track(raw_path: &str) -> Track {
         discogs_release_id: None,
         play_count: 0,
         rating: None,
+    }
+}
+
+#[cfg(test)]
+mod external_metadata_tests {
+    #[test]
+    fn explorer_reads_compilation_album_artist_and_track_number() {
+        let path = std::env::temp_dir().join(format!("{}.flac", uuid::Uuid::new_v4()));
+        let mut bytes = b"fLaC\x00\x00\x00\x22".to_vec();
+        let mut info = [0; 34];
+        info[10..18].copy_from_slice(&((44100u64 << 44) | (15 << 36) | 44100).to_be_bytes());
+        bytes.extend_from_slice(&info);
+        let mut tags = vec![0, 0, 0, 0, 2, 0, 0, 0];
+        for field in ["ALBUMARTIST=Various", "TRACKNUMBER=3"] {
+            tags.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            tags.extend_from_slice(field.as_bytes());
+        }
+        bytes.extend([0x84, 0, 0, tags.len() as u8]);
+        bytes.extend(tags);
+        std::fs::write(&path, bytes).unwrap();
+        let t = super::build_external_track(&path.to_string_lossy());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(t.track_no, Some(3));
+        assert_eq!(t.album_artist.as_deref(), Some("Various"));
     }
 }
 
@@ -2899,26 +2926,8 @@ pub fn set_shell_menu_enabled(enabled: bool) -> R<ShellMenuStatus> {
 }
 
 #[tauri::command]
-pub fn take_pending_shell_open(state: State<'_, AppState>) -> Option<ResolvedShellOpen> {
-    let entries = state.shell_ingress.drain_after(0);
-    let last = entries.last()?;
-    let seq = last.seq;
-    let mut resolved = resolve_shell_open_inner(&state, &entries[0].payload);
-    for entry in entries.iter().skip(1) {
-        if entry.payload.action == resolved.action {
-            let more = resolve_shell_open_inner(&state, &entry.payload);
-            resolved.track_ids.extend(more.track_ids);
-            resolved.external_tracks.extend(more.external_tracks);
-            resolved.unmatched_paths.extend(more.unmatched_paths);
-        }
-    }
-    state.shell_ingress.ack(seq);
-    Some(resolved)
-}
-
-#[tauri::command]
-pub fn drain_shell_ingress(state: State<'_, AppState>, after_seq: u64) -> Vec<ResolvedShellBatch> {
-    let entries = state.shell_ingress.drain_after(after_seq);
+pub fn drain_shell_ingress(state: State<'_, AppState>) -> Vec<ResolvedShellBatch> {
+    let entries = state.shell_ingress.take_all();
     entries
         .into_iter()
         .map(|entry| ResolvedShellBatch {
@@ -2926,9 +2935,4 @@ pub fn drain_shell_ingress(state: State<'_, AppState>, after_seq: u64) -> Vec<Re
             resolved: resolve_shell_open_inner(&state, &entry.payload),
         })
         .collect()
-}
-
-#[tauri::command]
-pub fn ack_shell_ingress(state: State<'_, AppState>, up_to_seq: u64) {
-    state.shell_ingress.ack(up_to_seq);
 }

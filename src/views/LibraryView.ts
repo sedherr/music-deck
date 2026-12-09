@@ -27,6 +27,7 @@ import {
 } from "../dom";
 import { icons } from "../icons";
 import {
+  playingRowIndex,
   buildSelectedAlbumSortOrder,
   computeAppendSnapPlan,
   computeRangeBottomScrollTop,
@@ -418,6 +419,10 @@ export class LibraryView {
   private playlistSortDir: 1 | -1 = 1;
 
   // Projected-key multi-select state
+  private playingIndex = -1;
+  private refreshPlayingIndex() {
+    this.playingIndex = playingRowIndex(this.rows, store.nowPlayingId, store.queueEntryKeys[store.queueIndex]);
+  }
   private rows: ProjectedRow[] = [];
   private keyToIndex = new Map<string, number>();
   private selectedKeys = new Set<string>();
@@ -605,7 +610,9 @@ export class LibraryView {
         if (this.albumMode === "gems" || this.unplayedOnly) this.recompute(true);
         else this.table.invalidate();
       }),
+      store.sub("queue", () => { this.refreshPlayingIndex(); this.table.invalidate(); }),
       store.sub("nowplaying", () => {
+        this.refreshPlayingIndex();
         const pid = store.nowPlayingId ?? null;
         if (pid) void this.loadRecentPlays();
         if (store.followPlaying && pid && pid !== this.lastFollowedId) {
@@ -823,7 +830,7 @@ export class LibraryView {
     const cols = this.visibleCols();
     const cells = el.children;
     const t = r.track;
-    const playing = !!t && t.id === store.nowPlayingId;
+    const playing = !!t && i === this.playingIndex;
     const selected = this.selectedKeys.has(r.key);
     const focused = r.key === this.focusKey;
     const missing = !t || r.entry?.resolution === "missing";
@@ -1233,6 +1240,7 @@ export class LibraryView {
     }
 
     this.rows = this.sortRows(f3);
+    this.refreshPlayingIndex();
     this.projectionRev += 1;
     this.keyToIndex.clear();
     for (let i = 0; i < this.rows.length; i++) {
@@ -1437,12 +1445,12 @@ export class LibraryView {
       }
       targetPlayableIdx = 0;
     }
-    void playFrom(playableIds, targetPlayableIdx);
+    void playFrom(playableIds, targetPlayableIdx, this.rows.filter(r => r.trackId).map(r => r.key));
   }
 
   /** Scrolls `id` into view if present in the current filter (never wipes active filters). */
   private snapToTrackInView(id: string, repaint = true): boolean {
-    const idx = this.rows.findIndex((r) => r.trackId === id);
+    const idx = id === store.nowPlayingId ? this.playingIndex : this.rows.findIndex((r) => r.trackId === id);
     if (idx < 0) return false;
     const key = this.rows[idx].key;
     this.selectedKeys.clear();
@@ -2838,7 +2846,7 @@ export class LibraryView {
       multi ? `Play ${playableIds.length.toLocaleString()} Selected` : "Play Now",
       () => {
         if (multi) {
-          void playFrom(playableIds, 0);
+          void playFrom(playableIds, 0, targetRows.filter(r => r.trackId).map(r => r.key));
         } else {
           const idx = this.keyToIndex.get(focused.key);
           if (idx != null) this.playProjectedFrom(idx);

@@ -48,7 +48,7 @@ const MAX_INGRESS_ENTRIES: usize = 256;
 
 /// Cheap, lock-minimal FIFO inbox constructed BEFORE `tauri_plugin_single_instance::init`
 /// so secondary instances forward args and exit without waiting on audio/DB initialization,
-/// and cold/warm requests replay cleanly across WebView reloads until acknowledged.
+/// and cold/warm requests are claimed atomically by a single consumer.
 pub struct ShellIngress {
     next_seq: AtomicU64,
     queue: Mutex<VecDeque<IngressEntry>>,
@@ -73,20 +73,10 @@ impl ShellIngress {
         seq
     }
 
-    pub fn drain_after(&self, after_seq: u64) -> Vec<IngressEntry> {
-        self.queue
-            .lock()
-            .map(|q| q.iter().filter(|e| e.seq > after_seq).cloned().collect())
-            .unwrap_or_default()
+    pub fn take_all(&self) -> Vec<IngressEntry> {
+        self.queue.lock().expect("shell inbox").drain(..).collect()
     }
 
-    pub fn ack(&self, up_to_seq: u64) {
-        if let Ok(mut q) = self.queue.lock() {
-            while q.front().is_some_and(|e| e.seq <= up_to_seq) {
-                q.pop_front();
-            }
-        }
-    }
 }
 
 /// Natural numeric-aware case-insensitive comparator for deterministic directory ordering
@@ -584,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_ingress_replay_ack_and_natural_order() {
+    fn shell_ingress_single_claim_and_natural_order() {
         let ingress = ShellIngress::new();
         let s1 = ingress.push(ShellOpenPayload {
             action: "enqueue".into(),
@@ -596,18 +586,8 @@ mod tests {
         });
         assert!(s2 > s1);
 
-        // Drain without ack replays cleanly on WebView reload.
-        assert_eq!(ingress.drain_after(0).len(), 2);
-        assert_eq!(ingress.drain_after(s1).len(), 1);
-        assert_eq!(ingress.drain_after(0).len(), 2);
-
-        // Ack removes acknowledged prefix.
-        ingress.ack(s1);
-        let rem = ingress.drain_after(0);
-        assert_eq!(rem.len(), 1);
-        assert_eq!(rem[0].seq, s2);
-        ingress.ack(s2);
-        assert!(ingress.drain_after(0).is_empty());
+        assert_eq!(ingress.take_all().len(), 2);
+        assert!(ingress.take_all().is_empty());
 
         // Natural numeric-aware sorting puts track 2 before track 10.
         let mut names = vec!["10 - Outro.flac", "2 - Intro.flac", "1 - Prelude.flac"];

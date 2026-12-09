@@ -9,6 +9,19 @@ import test from "node:test";
 const root = process.cwd();
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
+test("Explorer batches deduplicate and naturally order unknown track numbers last", async () => {
+  const { explorerOrder } = await import("../src/playlistOps.ts");
+  const meta = id => ({artist:"a",album_artist:null,album:"b",track_no:id === "tagged" ? 4 : null,title:id});
+  assert.deepEqual(explorerOrder(["10", "2", "tagged", "2"], meta), ["tagged", "2", "10"]);
+});
+
+test("playing row uses the queue entry key, or just the first visible occurrence", async () => {
+  const { playingRowIndex } = await import("../src/playlistOps.ts");
+  const rows = ["one","two"].map(key => ({key, trackId:"same"}));
+  assert.equal(playingRowIndex(rows,"same","two"),1);
+  assert.equal(playingRowIndex(rows,"same",null),0);
+});
+
 test("Bug 2: Galaxy hover-autoplay has reliable audition default, Alt sync, hit radius >= 18px, and non-silent error handling", () => {
   const gv = read("src/views/GalaxyView.ts");
   const renderer = read("src/galaxy/renderer.ts");

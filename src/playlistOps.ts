@@ -16,6 +16,25 @@ export interface SortableTrackMeta {
   title: string;
 }
 
+function compareTracks(a: SortableTrackMeta, b: SortableTrackMeta): number {
+  return collator.compare(a.album_artist ?? a.artist, b.album_artist ?? b.artist) ||
+    collator.compare(a.album, b.album) || (a.track_no ?? Infinity) - (b.track_no ?? Infinity) ||
+    collator.compare(a.title, b.title);
+}
+
+export function explorerOrder(ids: readonly string[], lookup: (id: string) => SortableTrackMeta | undefined) {
+  return [...new Set(ids)].sort((a,b) => {
+    const x = lookup(a), y = lookup(b);
+    return (x && y ? compareTracks(x,y) : Number(!!y) - Number(!!x)) || collator.compare(a,b);
+  });
+}
+
+export function playingRowIndex(rows: readonly {key: string; trackId: string | null}[], id: string | null, key?: string | null) {
+  if (!id) return -1;
+  const exact = key ? rows.findIndex(r => r.key === key && r.trackId === id) : -1;
+  return exact >= 0 ? exact : rows.findIndex(r => r.trackId === id);
+}
+
 export interface SelectedSortPlan {
   changed: boolean;
   orderedEntryIds: string[];
@@ -53,15 +72,7 @@ export function buildSelectedAlbumSortOrder(
     if (!a.t && !b.t) return a.slotIdx - b.slotIdx;
     if (!a.t) return 1;
     if (!b.t) return -1;
-    const trackA = a.t.track_no ?? Number.POSITIVE_INFINITY;
-    const trackB = b.t.track_no ?? Number.POSITIVE_INFINITY;
-    return (
-      collator.compare(a.t.album_artist ?? a.t.artist, b.t.album_artist ?? b.t.artist) ||
-      collator.compare(a.t.album, b.t.album) ||
-      trackA - trackB ||
-      collator.compare(a.t.title, b.t.title) ||
-      a.slotIdx - b.slotIdx
-    );
+    return compareTracks(a.t, b.t) || a.slotIdx - b.slotIdx;
   });
 
   let changed = false;

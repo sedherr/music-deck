@@ -3,9 +3,8 @@
 //! Invariants enforced here:
 //! * Every file open on `D:\` goes through [`to_unc_path`] so it uses the `\\?\`
 //!   extended-length namespace (no MAX_PATH truncation, no Win32 name munging).
-//! * `D:\Music` and `D:\Music_Canonical` are read-only forever: [`open_read`] is the
-//!   only file-open helper used for media, and [`assert_writable`] refuses any write
-//!   target inside those roots.
+//! * General writes refuse all media roots. Only Move-to-Library may publish new files
+//!   into the explicitly selected default raw root; canonical media stays read-only.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -341,6 +340,22 @@ pub fn assert_writable(path: &str) -> Result<PathBuf, String> {
     Ok(to_unc_path(path))
 }
 
+fn explicit_raw_output(root: &str) -> bool {
+    let raw = normalize_compare_key(DEFAULT_RAW_ROOT);
+    cfg!(windows) && normalize_compare_key(&to_unc_path(root).to_string_lossy()) == raw
+        && resolve_identity_key(root) == raw
+}
+
+/// Only for exclusive staging / no-replace publication and destination directories.
+/// Never use for source removal, general writes, journals, or undo.
+pub fn assert_move_destination(path: &str, root: &str) -> Result<PathBuf, String> {
+    validate_ingest_root(root)?;
+    if !is_inside_root(path, root) || !is_inside(&to_unc_path(path).to_string_lossy(), root) {
+        return Err(format!("Destination escapes output folder: {path}"));
+    }
+    if explicit_raw_output(root) { Ok(to_unc_path(path)) } else { assert_writable(path) }
+}
+
 /// Validates a dedicated writable ingestion root:
 /// - must be an absolute, non-device path
 /// - must not be inside or equal to any read-only archive root (lexical or resolved identity)
@@ -357,7 +372,8 @@ pub fn validate_ingest_root(root: &str) -> Result<PathBuf, String> {
     if !unc.is_absolute() {
         return Err(format!("Ingestion folder must be an absolute path: {trimmed}"));
     }
-    if is_read_only_root(trimmed) {
+    let raw_output = explicit_raw_output(trimmed);
+    if !raw_output && is_read_only_root(trimmed) {
         return Err(format!(
             "Ingestion folder cannot be inside a read-only archive root: {trimmed}"
         ));
@@ -367,7 +383,11 @@ pub fn validate_ingest_root(root: &str) -> Result<PathBuf, String> {
     for ro in read_only_roots() {
         let ro_lex = normalize_compare_key(&to_unc_path(&ro).to_string_lossy());
         let ro_res = resolve_identity_key(&ro);
-        if key_is_inside(&ro_lex, &root_lex) || key_is_inside(&ro_res, &root_res) {
+        if raw_output && ro_lex == root_lex && ro_res == root_res
+            && !env_override("MUSIC_CORE_CANONICAL_ROOT").is_some_and(|r| resolve_identity_key(&r) == root_res)
+        { continue; }
+        if key_is_inside(&ro_lex, &root_lex) || key_is_inside(&ro_res, &root_res)
+            || key_is_inside(&root_res, &ro_res) || key_is_inside(&root_lex, &ro_lex) {
             return Err(format!(
                 "Ingestion folder ({trimmed}) cannot contain read-only archive root ({ro})"
             ));
@@ -412,7 +432,7 @@ mod tests {
     #[test]
     fn unc_display_and_ingest_root_validation() {
         assert_eq!(display_path(r"\\?\UNC\nas\share\a.flac"), r"\\nas\share\a.flac");
-        assert!(validate_ingest_root(r"D:\Music").is_err());
+        assert!(validate_ingest_root(r"D:\Music").is_ok());
         assert!(validate_ingest_root(r"D:\Music\Sub").is_err());
         assert!(validate_ingest_root(r"D:\Music_Canonical").is_err());
         assert!(validate_ingest_root(r"D:\").is_err());
