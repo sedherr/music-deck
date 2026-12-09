@@ -1358,7 +1358,10 @@ async function boot() {
   });
   on("core://event", (ev) => {
     const kind = String((ev as { type?: string; event?: string })?.type ?? (ev as { event?: string })?.event ?? "");
-    if (/catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) scheduleLibraryReload(kind);
+    if (/semantic|catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) {
+      scheduleLibraryReload(kind);
+      if (/semantic/i.test(kind)) store.emit("tracks-meta");
+    }
   });
   on("indexer://progress", (prog) => {
     store.scanProgress = prog;

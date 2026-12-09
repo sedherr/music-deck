@@ -246,4 +246,7 @@ test("Explorer lookup uses full catalog path_index (raw + canonical) and omits n
   const mainTs = read("src/main.ts");
   const enqueueBlock = mainTs.slice(mainTs.indexOf('action === "enqueue"'), mainTs.indexOf("const handleShellOpen"));
   assert.doesNotMatch(enqueueBlock, /undoToast:\s*true/, "Explorer enqueue must not pop up the undo toast banner");
+  assert.match(mainTs, /semantic\|catalog\|sync/, "main.ts must react to semantic_updated WebSocket events");
+  const drawerTs = read("src/views/LibraryDrawer.ts");
+  assert.match(drawerTs, /store\.sub\("tracks-meta"[\s\S]*neighborCache\.clear\(\)/, "LibraryDrawer must clear neighborCache on tracks-meta updates");
 });

@@ -118,6 +118,10 @@ export class LibraryDrawer {
           if (this.open && this.tab === "inspector") this.refreshInspector(true);
         }
       }),
+      store.sub("tracks-meta", () => {
+        this.neighborCache.clear();
+        if (this.open && this.tab === "inspector") this.refreshInspector(true);
+      }),
     );
     this.syncVisibility();
     this.syncTabs();
