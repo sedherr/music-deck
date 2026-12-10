@@ -2990,8 +2990,20 @@ pub async fn move_to_recycle_bin(
     Ok(res)
 }
 
+fn relink_restored_playlists(tel: &mut Telemetry, undo: &MoveExecuteResult) -> R<usize> {
+    // Undo reports pairs in restore direction and excludes files it did not fully restore.
+    let pairs = undo.moved_pairs.iter()
+        .map(|pair| (pair.from.clone(), pair.to.clone()))
+        .collect::<Vec<_>>();
+    playlists::relink_moved_locators(tel, &pairs)
+}
+
 #[tauri::command]
-pub async fn undo_move_to_library(app: AppHandle, operation_id: String) -> R<MoveExecuteResult> {
+pub async fn undo_move_to_library(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    operation_id: String,
+) -> R<MoveExecuteResult> {
     let cfg = crate::config::get();
     if !cfg.move_to_library_enabled {
         return Err("Move Files is disabled in Settings".into());
@@ -3023,7 +3035,17 @@ pub async fn undo_move_to_library(app: AppHandle, operation_id: String) -> R<Mov
             },
         );
     }
-    undo_res
+    let mut result = undo_res?;
+    if !result.moved_pairs.is_empty() {
+        match state.with_telemetry_mut(|tel| relink_restored_playlists(tel, &result)) {
+            Ok(count) if count > 0 => {
+                let _ = app.emit("playlists://updated", count);
+            }
+            Ok(_) => {}
+            Err(e) => result.errors.push(format!("Files restored, but playlist links could not be updated: {e}")),
+        }
+    }
+    Ok(result)
 }
 
 // ------------------------------------------------------------------ cross-OS shell context menu
@@ -3150,6 +3172,87 @@ fn build_external_track(raw_path: &str) -> Track {
 
 #[cfg(test)]
 mod external_metadata_tests {
+    #[test]
+    fn undo_relinks_playlists_only_for_restored_files() {
+        use crate::db::playlists::{self, PlaylistItemInput, PlaylistMutationOp};
+        use crate::db::telemetry::Telemetry;
+        use crate::{file_ops, paths};
+        use std::{collections::HashMap, fs};
+
+        let root = std::env::temp_dir().join(format!("deck-undo-{}", uuid::Uuid::new_v4()));
+        let incoming = root.join("Incoming");
+        let library = root.join("Library");
+        let journals = root.join("Journals");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        let source = incoming.join("01 Source.flac");
+        let blocked = incoming.join("02 Blocked.flac");
+        for path in [&source, &blocked] {
+            fs::write(path, b"test audio bytes").unwrap();
+        }
+
+        let moved = file_ops::execute_move_with_journal_dir(
+            &[incoming.to_string_lossy().into_owned()],
+            &library.to_string_lossy(),
+            file_ops::DEFAULT_MOVE_TEMPLATE,
+            &journals,
+        ).unwrap();
+        assert_eq!(moved.moved, 2);
+        let source_path = paths::display_path(&source.to_string_lossy());
+        let blocked_path = paths::display_path(&blocked.to_string_lossy());
+        let destination_for = |original: &str| {
+            moved.moved_pairs.iter().find(|pair| pair.from == original).unwrap().to.clone()
+        };
+        let destination = destination_for(&source_path);
+        let blocked_destination = destination_for(&blocked_path);
+
+        let mut tel = Telemetry::open_at(&root.join("telemetry.sqlite").to_string_lossy()).unwrap();
+        let playlist = playlists::create_playlist(&mut tel, "Undo fixture").unwrap();
+        let index = HashMap::new();
+        let mut resolve = |locator: &str| {
+            paths::to_unc_path(locator).is_file().then(|| super::build_external_track(locator))
+        };
+        let appended = playlists::mutate_playlist(
+            &mut tel,
+            &playlist.id,
+            playlist.revision,
+            "append-incoming",
+            PlaylistMutationOp::Append {
+                items: [&source_path, &blocked_path].into_iter().map(|locator| PlaylistItemInput {
+                    locator: locator.clone(),
+                    cue_locator: None,
+                    track_id_hint: None,
+                }).collect(),
+                skip_existing: None,
+            },
+            &[],
+            &index,
+            &mut resolve,
+        ).unwrap();
+        assert_eq!(playlists::relink_moved_locators(&mut tel, &[
+            (source_path.clone(), destination.clone()),
+            (blocked_path.clone(), blocked_destination.clone()),
+        ]).unwrap(), 2);
+        let detail = playlists::get_playlist(&mut tel, &playlist.id, &[], &index, &mut resolve).unwrap();
+        assert_eq!(detail.entries[0].locator, destination);
+        assert_eq!(detail.entries[0].resolution, "external");
+
+        // An occupied original path makes Undo skip the second file.
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(&blocked, b"a different file").unwrap();
+        let undone = file_ops::undo_move_by_id_with_journal_dir(&moved.operation_id, &journals).unwrap();
+        assert_eq!((undone.moved, undone.skipped), (1, 1));
+        assert_eq!(super::relink_restored_playlists(&mut tel, &undone).unwrap(), 1);
+        let detail = playlists::get_playlist(&mut tel, &playlist.id, &[], &index, &mut resolve).unwrap();
+        assert_eq!(detail.summary.revision, appended.revision + 2);
+        assert_eq!(detail.entries[0].locator, source_path);
+        assert_eq!(detail.entries[1].locator, blocked_destination);
+        assert!(detail.entries.iter().all(|entry| entry.resolution == "external"));
+        assert_eq!(fs::read(&blocked).unwrap(), b"a different file");
+        drop(tel);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn explorer_reads_compilation_album_artist_and_track_number() {
         let path = std::env::temp_dir().join(format!("{}.flac", uuid::Uuid::new_v4()));

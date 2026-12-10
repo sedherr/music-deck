@@ -1053,7 +1053,7 @@ export class SettingsController {
         this.lastMovedCount = 0;
         this.lastPublishedCount = 0;
         this.lastMovedTracks = [];
-        if (res.failed > 0 || res.skipped > 0) {
+        if (res.failed > 0 || res.skipped > 0 || res.errors.length > 0) {
           toast(`Undo restored ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else {
           toast(`Restored ${res.moved} file${res.moved === 1 ? "" : "s"} back to original location`);
