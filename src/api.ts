@@ -326,6 +326,7 @@ export interface AppConfig {
   move_template?: string;
   move_to_library_enabled?: boolean;
   ingest_root?: string | null;
+  incoming_folders?: string[];
   context_menu_enabled?: boolean;
 }
 
@@ -414,9 +415,22 @@ export interface MoveExecuteResult {
   moved_pairs: MovedPair[];
   locked_sources?: MovedPair[];
   moved_tracks?: Track[];
+  relinked_playlist_entries?: number;
   errors: string[];
   cancelled?: boolean;
   recovery_needed?: boolean;
+}
+
+export interface IncomingScanResult {
+  folders: string[];
+  tracks: Track[];
+  album_count: number;
+}
+
+export interface RecycleBinResult {
+  trashed: string[];
+  skipped: string[];
+  errors: string[];
 }
 
 export interface MoveProgress {
@@ -780,6 +794,7 @@ export interface EventMap {
   "library://updated": ScanProgress;
   "scout://progress": ScoutProgress;
   "file-ops://move-progress": MoveProgress;
+  "playlists://updated": number;
 }
 
 export type Unlisten = () => void;
@@ -952,6 +967,10 @@ export const api = {
     backend.call<boolean>("cancel_move_to_library", { operationId: operationId ?? null }),
   undoMoveToLibrary: (operationId: string) =>
     backend.call<MoveExecuteResult>("undo_move_to_library", { operationId }),
+  scanIncomingFolders: () => backend.call<IncomingScanResult>("scan_incoming_folders"),
+  setIncomingFolders: (folders: string[]) => backend.call<string[]>("set_incoming_folders", { folders }),
+  moveToRecycleBin: (pathsToTrash: string[]) =>
+    backend.call<RecycleBinResult>("move_to_recycle_bin", { pathsToTrash }),
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
   setShellMenuEnabled: (enabled: boolean) => backend.call<ShellMenuStatus>("set_shell_menu_enabled", { enabled }),
   drainShellIngress: () => backend.call<ResolvedShellBatch[]>("drain_shell_ingress"),
@@ -2069,9 +2088,21 @@ function createPreviewBackend(): Backend {
       pruned_dirs: 0,
       moved_pairs: [],
       locked_sources: [],
+      relinked_playlist_entries: 0,
       errors: [],
       cancelled: false,
       recovery_needed: false,
+    }),
+    scan_incoming_folders: (): IncomingScanResult => ({
+      folders: [],
+      tracks: [],
+      album_count: 0,
+    }),
+    set_incoming_folders: ({ folders }) => (folders as string[]) ?? [],
+    move_to_recycle_bin: ({ pathsToTrash }): RecycleBinResult => ({
+      trashed: (pathsToTrash as string[]) ?? [],
+      skipped: [],
+      errors: [],
     }),
     get_shell_menu_status: (): ShellMenuStatus => ({
       enabled: false,

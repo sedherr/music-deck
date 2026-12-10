@@ -48,6 +48,7 @@ export type StoreEvent =
   | "config"
   | "scan"
   | "move-progress"
+  | "incoming"
   | "update";
 
 class Store extends EventTarget {
@@ -123,18 +124,119 @@ export async function loadAppConfig(): Promise<AppConfigPayload | null> {
   }
 }
 
+function normalizePathKey(raw: string): string {
+  let s = raw.trim().replace(/\\/g, "/");
+  if (s.startsWith("//?/UNC/")) s = "//" + s.slice(8);
+  else if (s.startsWith("//?/")) s = s.slice(4);
+  return s.toLowerCase();
+}
+
+const movedPathMap = new Map<string, string>();
+
+/** Records recently moved `from -> to` file pairs so active `ext:` rows auto-promote once indexed. */
+export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
+  for (const p of pairs) {
+    const fromKey = normalizePathKey(p.from);
+    const toKey = normalizePathKey(p.to);
+    if (fromKey && toKey) {
+      movedPathMap.set(fromKey, toKey);
+    }
+  }
+}
+
+/** Removes trashed external paths from `store.byId` and `store.queue` cleanly. */
+export function removeTracksByPath(paths: string[]): void {
+  if (!paths.length) return;
+  const keys = new Set(paths.map(normalizePathKey));
+  const removedIds = new Set<string>();
+  for (const [id, t] of store.byId.entries()) {
+    if (keys.has(normalizePathKey(t.path))) {
+      removedIds.add(id);
+      store.byId.delete(id);
+    }
+  }
+  if (!removedIds.size) return;
+  store.tracks = store.tracks.filter(t => !removedIds.has(t.id));
+  let queueChanged = false;
+  if (store.queue.length) {
+    const prevIdx = store.queueIndex;
+    const nextQueue: string[] = [];
+    let nextIdx = -1;
+    for (let i = 0; i < store.queue.length; i++) {
+      const qid = store.queue[i];
+      if (removedIds.has(qid)) {
+        queueChanged = true;
+        continue;
+      }
+      if (i === prevIdx) nextIdx = nextQueue.length;
+      nextQueue.push(qid);
+    }
+    if (queueChanged) {
+      store.queue = nextQueue;
+      store.queueIndex = nextIdx >= 0 ? nextIdx : Math.min(prevIdx, nextQueue.length - 1);
+      syncQueueNext();
+      store.emit("queue");
+    }
+  }
+  store.emit("tracks");
+}
+
 export async function loadLibrary(): Promise<void> {
   const tracks = await api.listTracks();
-  // P1-7: Preserve active ephemeral `ext:` tracks in `byId` across catalog refreshes so
-  // playing or queued external files never lose metadata mid-session.
-  const preservedExt: Track[] = [];
-  for (const [id, t] of store.byId.entries()) {
-    if (id.startsWith("ext:")) preservedExt.push(t);
+  // Build normalized path index for seamless `ext:` -> catalog auto-promotion.
+  const catalogByPath = new Map<string, Track>();
+  for (const t of tracks) {
+    catalogByPath.set(normalizePathKey(t.path), t);
   }
+
+  // P1-7 + v0.6.0 Post-Move Loop: Preserve active ephemeral `ext:` tracks in `byId`,
+  // while auto-promoting any `ext:` track whose path (or post-move destination) is now
+  // present in the catalog so waveforms, ratings, and Inspector similarity light up live.
+  const preservedExt: Track[] = [];
+  const promotedIds = new Map<string, string>();
+  for (const [id, t] of store.byId.entries()) {
+    if (!id.startsWith("ext:")) continue;
+    const key = normalizePathKey(t.path);
+    const mappedDest = movedPathMap.get(key);
+    const cat = catalogByPath.get(key) ?? (mappedDest ? catalogByPath.get(mappedDest) : undefined);
+    if (cat) {
+      promotedIds.set(id, cat.id);
+      if (mappedDest) movedPathMap.delete(key);
+    } else {
+      preservedExt.push(t);
+    }
+  }
+
   store.tracks = tracks;
   store.byId = new Map(tracks.map((t) => [t.id, t]));
   for (const ext of preservedExt) {
     if (!store.byId.has(ext.id)) store.byId.set(ext.id, ext);
+  }
+
+  if (promotedIds.size > 0) {
+    let queueChanged = false;
+    for (let i = 0; i < store.queue.length; i++) {
+      const nextId = promotedIds.get(store.queue[i]);
+      if (nextId) {
+        store.queue[i] = nextId;
+        queueChanged = true;
+      }
+    }
+    if (store.status?.track_id) {
+      const nextPlaying = promotedIds.get(store.status.track_id);
+      if (nextPlaying) {
+        store.status = { ...store.status, track_id: nextPlaying };
+        store.emit("nowplaying");
+      }
+    }
+    if (store.omakase && promotedIds.has(store.omakase.trackId)) {
+      store.omakase = { ...store.omakase, trackId: promotedIds.get(store.omakase.trackId)! };
+    }
+    if (queueChanged) {
+      syncQueueNext();
+      store.emit("queue");
+    }
+    store.emit("tracks-meta");
   }
   store.emit("tracks");
 }

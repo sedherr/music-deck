@@ -33,6 +33,7 @@ import {
   installAvailableUpdate,
   loadLibrary,
   playFrom,
+  recordMovedPaths,
   refreshCoreHealth,
   reconnectDaemon,
   setFollowPlaying,
@@ -70,6 +71,7 @@ export class SettingsController {
   private aiReadiness: AiReadiness | null = null;
   private shellMenuStatus: ShellMenuStatus | null = null;
   private moveSources: string[] = [];
+  private autoPreviewOnOpen = false;
   private moveDestRoot = "";
   private moveTemplate = "";
   private movePreview: MovePreviewResult | null = null;
@@ -468,6 +470,24 @@ export class SettingsController {
       escapeStack.push("settings-dialog", () => this.close(), trigger ?? null);
     }
     await this.loadTabData(tab);
+  }
+
+  /** Opens Move Files pre-loaded with external/incoming source paths and runs preview immediately. */
+  async openMoveWithSources(sources: string[], trigger?: HTMLElement | null) {
+    const unique = Array.from(new Set(sources.map((s) => s.trim()).filter(Boolean)));
+    if (!unique.length) return;
+    if (store.appConfig && !store.appConfig.config.move_to_library_enabled) {
+      await this.saveConfigPatch({ move_to_library_enabled: true });
+    }
+    this.moveSources = unique;
+    this.movePreview = null;
+    this.moveConfirming = false;
+    this.moveExcludedSources.clear();
+    this.moveExpandedGroups.clear();
+    this.autoPreviewOnOpen = true;
+    await this.open("library", trigger);
+    const anchor = this.dialog.querySelector<HTMLElement>("#set-move-dest, #set-move-pick-folders");
+    anchor?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
   close() {
@@ -1099,6 +1119,13 @@ export class SettingsController {
       }
     };
 
+    if (this.autoPreviewOnOpen) {
+      this.autoPreviewOnOpen = false;
+      if (this.moveSources.length) {
+        void refreshMovePreview();
+      }
+    }
+
     body.querySelector("#set-move-dest-pick")?.addEventListener("click", async () => {
       try {
         const picked = await api.pickMusicFolder();
@@ -1269,11 +1296,17 @@ export class SettingsController {
         this.moveExcludedSources.clear();
         this.moveExpandedGroups.clear();
         const lockedCount = res.locked_sources?.length ?? 0;
+        const allMovedPairs = [...(res.moved_pairs ?? []), ...(res.locked_sources ?? [])];
+        if (allMovedPairs.length) {
+          recordMovedPaths(allMovedPairs);
+        }
+        store.emit("incoming");
         this.lastMoveUndoAvailable = Boolean(res.undo_available && res.moved > 0);
         this.lastMoveOpId = this.lastMoveUndoAvailable ? res.operation_id : null;
         this.lastMovedCount = res.moved;
         this.lastPublishedCount = res.moved + lockedCount;
         this.lastMovedTracks = res.moved_tracks ?? [];
+        const relinkCount = res.relinked_playlist_entries ?? 0;
         let addedTarget: string | null = null;
         if (this.lastMovedTracks.length) {
           for (const t of this.lastMovedTracks) store.byId.set(t.id, t);
@@ -1310,8 +1343,9 @@ export class SettingsController {
         } else if (this.lastMoveOpId && res.moved > 0) {
           const opIdSnapshot = this.lastMoveOpId;
           const qNote = addedTarget ? ` & added to ${addedTarget}` : "";
+          const rNote = relinkCount > 0 ? ` (${relinkCount} playlist ${relinkCount === 1 ? "entry" : "entries"} relinked)` : "";
           toastAction({
-            message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${qNote}`,
+            message: `Moved ${res.moved} file${res.moved === 1 ? "" : "s"}${qNote}${rNote}`,
             onUndo: () => void runUndoLastMove(opIdSnapshot),
           });
         } else {

@@ -2616,6 +2616,7 @@ pub struct MoveExecuteResponse {
     #[serde(flatten)]
     pub result: MoveExecuteResult,
     pub moved_tracks: Vec<Track>,
+    pub relinked_playlist_entries: usize,
 }
 
 struct ActiveMoveGuard<'a> {
@@ -2748,7 +2749,9 @@ pub async fn execute_move_to_library(
     // Build instant playable Track entries for ALL published audio files (both fully
     // moved pairs and SourceLocked pairs whose verified destination copy was published).
     let mut moved_tracks = Vec::new();
+    let mut relink_pairs: Vec<(String, String)> = Vec::new();
     for pair in res.moved_pairs.iter().chain(res.locked_sources.iter()) {
+        relink_pairs.push((pair.from.clone(), pair.to.clone()));
         let p = std::path::Path::new(&pair.to);
         let is_audio = p
             .extension()
@@ -2765,6 +2768,19 @@ pub async fn execute_move_to_library(
             }
             moved_tracks.push(t);
         }
+    }
+
+    // Safely relink any stored playlist locators pointing at moved source files so
+    // playlists stay alive and auto-promote once music-core finishes incremental sync.
+    let relinked_playlist_entries = if !relink_pairs.is_empty() {
+        state
+            .with_telemetry_mut(|tel| playlists::relink_moved_locators(tel, &relink_pairs))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if relinked_playlist_entries > 0 {
+        let _ = app.emit("playlists://updated", relinked_playlist_entries);
     }
 
     // Trigger incremental sync / library rescan whenever ANY file was published to the
@@ -2788,7 +2804,190 @@ pub async fn execute_move_to_library(
     Ok(MoveExecuteResponse {
         result: res,
         moved_tracks,
+        relinked_playlist_entries,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IncomingScanResult {
+    pub folders: Vec<String>,
+    pub tracks: Vec<Track>,
+    pub album_count: usize,
+}
+
+#[tauri::command]
+pub async fn scan_incoming_folders(state: State<'_, AppState>) -> R<IncomingScanResult> {
+    let folders = crate::config::get().incoming_folders;
+    if folders.is_empty() {
+        return Ok(IncomingScanResult {
+            folders,
+            tracks: Vec::new(),
+            album_count: 0,
+        });
+    }
+
+    let folders_clone = folders.clone();
+    let scanned = tokio::task::spawn_blocking(move || {
+        let mut found_paths: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for root_raw in &folders_clone {
+            let trimmed = root_raw.trim();
+            if trimmed.is_empty() || crate::paths::is_read_only_root(trimmed) {
+                continue;
+            }
+            let root_unc = crate::paths::to_unc_path(trimmed);
+            if !root_unc.is_dir() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(&root_unc)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !(e.depth() > 0 && name.starts_with('.'))
+                })
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let is_audio = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        let low = e.to_ascii_lowercase();
+                        shell_menu::CONTEXT_AUDIO_EXTS.iter().any(|x| *x == low)
+                    })
+                    .unwrap_or(false);
+                if !is_audio {
+                    continue;
+                }
+                let disp = crate::paths::display_path(&p.to_string_lossy());
+                if crate::paths::is_read_only_root(&disp) {
+                    continue;
+                }
+                let key = crate::db::catalog::normalize_key(&disp);
+                if seen.insert(key) {
+                    found_paths.push(disp);
+                }
+            }
+        }
+        found_paths.sort_by(|a, b| shell_menu::natural_cmp(a, b));
+
+        let mut tracks: Vec<Track> = Vec::with_capacity(found_paths.len());
+        let mut album_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for p in found_paths {
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                album_dirs.insert(crate::db::catalog::normalize_key(&parent.to_string_lossy()));
+            }
+            tracks.push(build_external_track(&p));
+        }
+        (tracks, album_dirs.len())
+    })
+    .await
+    .map_err(|e| format!("incoming scan join failed: {e}"))?;
+
+    let (tracks, album_count) = scanned;
+    if let Ok(mut map) = state.external_tracks.lock() {
+        for t in &tracks {
+            map.insert(t.id.clone(), t.clone());
+        }
+    }
+
+    Ok(IncomingScanResult {
+        folders,
+        tracks,
+        album_count,
+    })
+}
+
+#[tauri::command]
+pub fn set_incoming_folders(folders: Vec<String>) -> R<Vec<String>> {
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in folders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let disp = crate::paths::display_path(trimmed);
+        if crate::paths::is_read_only_root(&disp) {
+            return Err(format!(
+                "Incoming folder cannot be inside your read-only music archive ({disp})"
+            ));
+        }
+        let key = crate::db::catalog::normalize_key(&disp);
+        if seen.insert(key) {
+            cleaned.push(disp);
+        }
+    }
+    let mut cfg = crate::config::get();
+    cfg.incoming_folders = cleaned.clone();
+    crate::config::save(cfg)?;
+    Ok(cleaned)
+}
+
+#[tauri::command]
+pub async fn move_to_recycle_bin(
+    state: State<'_, AppState>,
+    paths_to_trash: Vec<String>,
+) -> R<crate::os_shell::RecycleBinResult> {
+    if paths_to_trash.is_empty() {
+        return Ok(crate::os_shell::RecycleBinResult {
+            trashed: Vec::new(),
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    // Release active playback file handle if the currently playing track is being recycled
+    // so Windows does not fail with SHARING_VIOLATION.
+    let target_keys: std::collections::HashSet<String> = paths_to_trash
+        .iter()
+        .map(|p| crate::db::catalog::normalize_key(p))
+        .collect();
+    if let Some(cur_id) = state.engine.status().track_id {
+        let cur_path = state
+            .external_tracks
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&cur_id).map(|t| t.path.clone()))
+            .or_else(|| state.with_catalog(|c| c.track(&cur_id)).ok().flatten().map(|t| t.path));
+        if let Some(p) = cur_path {
+            if target_keys.contains(&crate::db::catalog::normalize_key(&p)) {
+                let _ = state.engine.send(EngineCmd::Stop);
+            }
+        }
+    }
+
+    // Only an exact standalone catalog file may bypass the normal archive write guard.
+    let mut catalog_paths = std::collections::HashSet::new();
+    for path in &paths_to_trash {
+        if let Some(id) = lookup_catalog_id_by_path(&state, path) {
+            if let Some(track) = state.with_catalog(|c| c.track(&id))? {
+                if track.cue_start_sample.is_none() && track.path == *path {
+                    catalog_paths.insert(track.path);
+                }
+            }
+        }
+    }
+    let res = tokio::task::spawn_blocking(move || crate::os_shell::move_to_recycle_bin(&paths_to_trash, &catalog_paths))
+        .await
+        .map_err(|e| format!("recycle join failed: {e}"))??;
+
+    if !res.trashed.is_empty() {
+        let trashed_keys: std::collections::HashSet<String> = res
+            .trashed
+            .iter()
+            .map(|p| crate::db::catalog::normalize_key(p))
+            .collect();
+        if let Ok(mut map) = state.external_tracks.lock() {
+            map.retain(|_, t| !trashed_keys.contains(&crate::db::catalog::normalize_key(&t.path)));
+        }
+    }
+
+    Ok(res)
 }
 
 #[tauri::command]

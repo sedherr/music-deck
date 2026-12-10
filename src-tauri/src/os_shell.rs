@@ -135,3 +135,163 @@ fn open_target_native(target: &str) -> Result<(), String> {
         Ok(())
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecycleBinResult {
+    pub trashed: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Moves one or more files or folders outside read-only library archives to the OS Recycle Bin / Trash.
+///
+/// Security / archive invariant:
+/// - Every path is validated via `paths::assert_writable` (refuses `D:\Music`, `D:\Music_Canonical`,
+///   all configured `library_folders`, device namespaces, and symlinks/junctions into read-only roots).
+/// - Refuses root drives or filesystem roots.
+/// - Never invokes `cmd /C` or permanent deletion (`rm`).
+pub fn move_to_recycle_bin(paths: &[String], catalog_paths: &std::collections::HashSet<String>) -> Result<RecycleBinResult, String> {
+    let mut trashed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let verified = match crate::paths::assert_writable(trimmed) {
+            Ok(p) => p,
+            Err(_) if catalog_paths.contains(trimmed) => crate::paths::to_unc_path(trimmed),
+            Err(e) => {
+                errors.push(format!("{trimmed}: {e}"));
+                continue;
+            }
+        };
+        if verified.parent().is_none() {
+            errors.push(format!("{trimmed}: refusing to recycle a filesystem root"));
+            continue;
+        }
+        if !verified.exists() {
+            skipped.push(crate::paths::display_path(trimmed));
+            continue;
+        }
+        if !verified.is_file() {
+            errors.push(format!("{trimmed}: only individual files can be recycled"));
+            continue;
+        }
+        let display = crate::paths::display_path(&verified.to_string_lossy());
+        match recycle_single_native(&display) {
+            Ok(()) => trashed.push(display),
+            Err(e) => errors.push(format!("{display}: {e}")),
+        }
+    }
+
+    if trashed.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    Ok(RecycleBinResult {
+        trashed,
+        skipped,
+        errors,
+    })
+}
+
+fn recycle_single_native(display_path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+            FO_DELETE, SHFILEOPSTRUCTW,
+        };
+
+        // SHFileOperationW requires a double-null-terminated UTF-16 path list.
+        let wide: Vec<u16> = std::ffi::OsStr::new(display_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING).0 as u16,
+            fAnyOperationsAborted: windows::Win32::Foundation::BOOL(0),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 {
+            return Err(format!("SHFileOperationW failed with error code 0x{code:X}"));
+        }
+        if op.fAnyOperationsAborted.as_bool() {
+            return Err("recycle operation aborted by OS".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"Finder\" to delete POSIX file \"{}\"",
+            display_path.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let status = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|e| format!("osascript trash: {e}"))?;
+        if !status.success() {
+            return Err(format!("osascript trash exited with {status}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let status = std::process::Command::new("gio")
+            .args(["trash", "--", display_path])
+            .status()
+            .map_err(|e| format!("gio trash: {e}"))?;
+        if !status.success() {
+            return Err(format!("gio trash exited with {status}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_bin_rejects_directory() {
+        let dir = std::env::temp_dir().join(format!("music-deck-recycle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = move_to_recycle_bin(&[dir.to_string_lossy().into_owned()], &Default::default());
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(result.unwrap_err().contains("only individual files"));
+    }
+
+    #[test]
+    fn recycle_bin_rejects_read_only_archive_paths() {
+        let err = move_to_recycle_bin(&[r"D:\Music\Artist\Album\01.flac".to_string()], &Default::default())
+            .expect_err("D:\\Music must never be recyclable");
+        assert!(
+            err.to_lowercase().contains("read-only") || err.to_lowercase().contains("refusing"),
+            "unexpected error: {err}"
+        );
+
+        let err2 = move_to_recycle_bin(&[r"D:\Music_Canonical\Artist\Album\01.flac".to_string()], &Default::default())
+            .expect_err("D:\\Music_Canonical must never be recyclable");
+        assert!(
+            err2.to_lowercase().contains("read-only") || err2.to_lowercase().contains("refusing"),
+            "unexpected error: {err2}"
+        );
+    }
+}

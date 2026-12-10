@@ -62,6 +62,7 @@ pub struct AppConfig {
     pub move_template: String,
     pub move_to_library_enabled: bool,
     pub ingest_root: Option<String>,
+    pub incoming_folders: Vec<String>,
     pub context_menu_enabled: bool,
 }
 
@@ -86,6 +87,7 @@ impl Default for AppConfig {
             move_template: crate::file_ops::DEFAULT_MOVE_TEMPLATE.to_string(),
             move_to_library_enabled: false,
             ingest_root: None,
+            incoming_folders: Vec::new(),
             context_menu_enabled: false,
         }
     }

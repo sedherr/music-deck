@@ -39,6 +39,7 @@ import {
   fmtTime,
   insertIntoQueueAt,
   playFrom,
+  removeTracksByPath,
   startRadioFromTrack,
   store,
   toast,
@@ -314,6 +315,7 @@ type ArtistMode = "moniker" | "creator";
 type AlbumMode = "all" | "gems";
 
 const RECENT_PLAYLIST_ID = "__recent__";
+const INCOMING_PLAYLIST_ID = "__incoming__";
 const SMART_CRATES_KEY = "music-deck.smart-crates.v1";
 
 interface SmartCrate {
@@ -398,6 +400,11 @@ export class LibraryView {
   private playlistLoadRunner = createLatestRunner();
   private playlistMutationChains = new Map<string, Promise<unknown>>();
   private recentPlays: RecentPlayItem[] = [];
+  private incomingFolders: string[] = [];
+  private incomingTracks: Track[] = [];
+  private incomingAlbumCount = 0;
+  private incomingLoading = false;
+  private incomingRunner = createLatestRunner();
   private smartCrates: SmartCrate[] = smartCratesStore.load().items;
   private activeCrateId: string | null = null;
   private playlistSel: string | null = null;
@@ -447,6 +454,8 @@ export class LibraryView {
   private propertiesModal = new PropertiesModal();
 
   private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Library, Smart Crates, and Playlists" });
+  private incomingBar = h("div", "incoming-bar", { hidden: "" });
+  private incomingEmpty = h("div", "incoming-empty", { hidden: "" });
   private coverCanvas = h("canvas", "rail-cover-canvas", { width: "232", height: "232", "aria-hidden": "true" });
   private coverMeta = h("div", "rail-cover-meta");
   private head = h("table", "lib-head");
@@ -476,6 +485,7 @@ export class LibraryView {
   private drawerSplitter: HTMLElement;
   private onDrawerOpenChange?: (open: boolean) => void;
   private onShowInGalaxy?: (trackId: string) => void;
+  private onMoveToLibrary?: (sources: string[]) => void;
 
   private lastFollowedId: string | null = null;
   private lastPosSec = -1;
@@ -483,9 +493,11 @@ export class LibraryView {
   constructor(opts?: {
     onDrawerOpenChange?: (open: boolean) => void;
     onShowInGalaxy?: (trackId: string) => void;
+    onMoveToLibrary?: (sources: string[]) => void;
   }) {
     this.onDrawerOpenChange = opts?.onDrawerOpenChange;
     this.onShowInGalaxy = opts?.onShowInGalaxy;
+    this.onMoveToLibrary = opts?.onMoveToLibrary;
     const prefs = uiPrefs.load();
     const initDrawerW = Math.max(248, Math.min(460, Math.round(prefs.drawerWidth || 312)));
     this.el.style.setProperty("--drawer-w", `${initDrawerW}px`);
@@ -533,7 +545,7 @@ export class LibraryView {
     this.saveCrateBtn.addEventListener("click", () => this.openCratePopover(this.saveCrateBtn), { signal: this.abortCtrl.signal });
     this.statusActions.append(this.saveCrateBtn);
     this.status.append(statusLeft, this.statusActions);
-    tableWrap.append(this.head, this.viewport, this.status);
+    tableWrap.append(this.incomingBar, this.incomingEmpty, this.head, this.viewport, this.status);
 
     this.table = new VirtualList<ProjectedRow>(
       this.viewport,
@@ -553,7 +565,25 @@ export class LibraryView {
     );
 
     const main = h("div", "lib-main");
-    main.append(cascade, tableWrap);
+    const divider = h("div", "filter-splitter", {
+      role: "separator", tabindex: "0", "aria-orientation": "horizontal",
+      "aria-label": "Resize filters and track list", title: "Drag to resize filters and tracks",
+    });
+    const resizeFilters = (height: number) => {
+      main.style.setProperty("--filter-height", `${Math.min(main.clientHeight * 0.65, Math.max(48, height))}px`);
+    };
+    divider.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) divider.setPointerCapture(e.pointerId);
+    });
+    divider.addEventListener("pointermove", (e) => {
+      if (divider.hasPointerCapture(e.pointerId)) resizeFilters(e.clientY - main.getBoundingClientRect().top);
+    });
+    divider.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      resizeFilters(cascade.offsetHeight + (e.key === "ArrowUp" ? -16 : 16));
+    });
+    main.append(cascade, divider, tableWrap);
 
     this.drawerSplitter = h("div", "lib-splitter", {
       role: "separator",
@@ -604,6 +634,15 @@ export class LibraryView {
       store.sub("tracks", () => {
         this.renderRail();
         this.recompute();
+        if (this.isInPlaylist() && this.playlistSel) {
+          void this.loadPlaylistDetail(this.playlistSel, true);
+        }
+      }),
+      store.sub("incoming", () => {
+        void this.loadIncoming(true);
+      }),
+      store.sub("config", () => {
+        void this.loadIncoming(false);
       }),
       store.sub("tracks-meta", () => {
         void this.loadRecentPlays();
@@ -669,6 +708,7 @@ export class LibraryView {
 
     void this.loadPlaylists();
     void this.loadRecentPlays();
+    void this.loadIncoming(false);
   }
 
   mount(host: HTMLElement) {
@@ -702,7 +742,19 @@ export class LibraryView {
   // -------------------------------------------------------------- helpers
 
   private isInPlaylist(): boolean {
-    return this.playlistSel !== null && this.playlistSel !== RECENT_PLAYLIST_ID;
+    return (
+      this.playlistSel !== null &&
+      this.playlistSel !== RECENT_PLAYLIST_ID &&
+      this.playlistSel !== INCOMING_PLAYLIST_ID
+    );
+  }
+
+  /** Reloads playlist list + active playlist detail (e.g. after Move Files relinks locators). */
+  refreshPlaylists(): void {
+    void this.loadPlaylists();
+    if (this.isInPlaylist() && this.playlistSel) {
+      void this.loadPlaylistDetail(this.playlistSel, true);
+    }
   }
 
   private activePlaylistSummary(): PlaylistSummary | null {
@@ -1166,6 +1218,13 @@ export class LibraryView {
         const t = store.byId.get(rp.track_id);
         if (t) base.push({ key: `recent:${i}:${t.id}`, trackId: t.id, track: t, ordinal: i });
       }
+    } else if (this.playlistSel === INCOMING_PLAYLIST_ID) {
+      base = this.incomingTracks.map((t, i) => ({
+        key: `incoming:${t.id}`,
+        trackId: t.id,
+        track: t,
+        ordinal: i,
+      }));
     } else if (this.playlistSel) {
       const detail = this.playlistDetails.get(this.playlistSel);
       if (detail) {
@@ -1261,6 +1320,8 @@ export class LibraryView {
     const filterParts: string[] = [];
     if (this.playlistSel === RECENT_PLAYLIST_ID) {
       filterParts.push("Recently Played");
+    } else if (this.playlistSel === INCOMING_PLAYLIST_ID) {
+      filterParts.push("Incoming");
     } else if (this.playlistSel) {
       const pl = this.activePlaylistSummary();
       if (pl) filterParts.push(pl.name);
@@ -1300,6 +1361,7 @@ export class LibraryView {
     }
 
     this.updateStatusBar();
+    this.renderIncomingBar();
     this.paintCover();
   }
 
@@ -1308,7 +1370,10 @@ export class LibraryView {
     const pl = this.activePlaylistSummary();
     const selN = this.selectedKeys.size;
     const selSuffix = selN > 1 ? ` · ${selN.toLocaleString()} selected` : "";
-    if (pl) {
+    if (this.playlistSel === INCOMING_PLAYLIST_ID) {
+      this.statusCount.textContent = `${this.rows.length.toLocaleString()} of ${this.incomingTracks.length.toLocaleString()} in Incoming${selSuffix}`;
+      this.renderIncomingBar();
+    } else if (pl) {
       const missingPart = pl.unresolved_count > 0 ? ` · ${pl.unresolved_count} missing` : "";
       const srcPart =
         pl.source_status === "source_changed"
@@ -1405,8 +1470,8 @@ export class LibraryView {
     const sKey = this.activeSortKey();
     const col = COLS.find((c) => c.key === sKey);
     if (!col?.sort) {
-      // P1-3: Preserve exact stored playlist order by default (and reverse-chronological order in Recently Played).
-      if (this.isInPlaylist() || this.playlistSel === RECENT_PLAYLIST_ID) return src.slice();
+      // P1-3: Preserve exact stored playlist order by default (and reverse-chronological order in Recently Played / natural folder order in Incoming).
+      if (this.isInPlaylist() || this.playlistSel === RECENT_PLAYLIST_ID || this.playlistSel === INCOMING_PLAYLIST_ID) return src.slice();
       if (this.albumMode === "gems" && this.albumSel == null) return src.slice();
       return src.slice().sort(natural);
     }
@@ -1840,6 +1905,153 @@ export class LibraryView {
     }
   }
 
+  private async loadIncoming(showError = false) {
+    const run = this.incomingRunner.next();
+    this.incomingLoading = true;
+    if (this.playlistSel === INCOMING_PLAYLIST_ID) this.renderIncomingBar();
+    try {
+      const res = await api.scanIncomingFolders();
+      if (!run.isCurrent()) return;
+      this.incomingLoading = false;
+      this.incomingFolders = res.folders;
+      this.incomingTracks = res.tracks;
+      this.incomingAlbumCount = res.album_count;
+      for (const t of res.tracks) {
+        store.byId.set(t.id, t);
+      }
+      this.renderRail();
+      if (this.playlistSel === INCOMING_PLAYLIST_ID) {
+        this.recompute(true);
+      }
+    } catch (e) {
+      if (!run.isCurrent()) return;
+      this.incomingLoading = false;
+      if (showError) toast(`Incoming scan failed: ${e}`, "error");
+      if (this.playlistSel === INCOMING_PLAYLIST_ID) this.renderIncomingBar();
+    }
+  }
+
+  private async pickIncomingFolder() {
+    try {
+      const dir = await api.pickMusicFolder();
+      if (!dir) return;
+      const saved = await api.setIncomingFolders([dir]);
+      this.incomingFolders = saved;
+      if (store.appConfig) {
+        store.appConfig.config.incoming_folders = saved;
+      }
+      toast(`Incoming folder set to ${dir}`);
+      await this.loadIncoming(true);
+    } catch (e) {
+      toast(`Could not set Incoming folder: ${e}`, "error");
+    }
+  }
+
+  private async recycleFiles(paths: string[]) {
+    const unique = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+    if (!unique.length) return;
+    const ok = window.confirm(
+      `Move ${unique.length === 1 ? "this file" : `these ${unique.length} files`} to the Recycle Bin?\n\n${unique.join("\n")}\n\nThis removes the files from disk, not just from this playlist.`,
+    );
+    if (!ok) return;
+    try {
+      const res = await api.moveToRecycleBin(unique);
+      if (res.trashed.length) {
+        removeTracksByPath(res.trashed);
+        toast(`Moved ${res.trashed.length} ${res.trashed.length === 1 ? "file" : "files"} to Recycle Bin`);
+      }
+      if (res.errors.length) {
+        toast(`Recycle Bin warning: ${res.errors[0]}`, "error");
+      }
+      await this.loadIncoming(false);
+    } catch (e) {
+      toast(`Could not move to Recycle Bin: ${e}`, "error");
+    }
+  }
+
+  private renderIncomingBar() {
+    const active = this.playlistSel === INCOMING_PLAYLIST_ID;
+    if (!active) {
+      this.incomingBar.hidden = true;
+      this.incomingEmpty.hidden = true;
+      this.head.hidden = false;
+      this.viewport.hidden = false;
+      return;
+    }
+
+    if (!this.incomingFolders.length) {
+      this.incomingBar.hidden = true;
+      this.incomingEmpty.hidden = false;
+      this.head.hidden = true;
+      this.viewport.hidden = true;
+      this.incomingEmpty.innerHTML = `
+        <div class="incoming-empty-card">
+          <h3>Incoming — Audition new downloads before moving them to your library</h3>
+          <p>Point this at your Soulseek, Bandcamp, or Downloads folder to listen, move keepers into your library, or send duds to the Recycle Bin without leaving music-deck.</p>
+          <div class="incoming-empty-actions">
+            <button type="button" class="btn-primary" id="incoming-pick-btn">Choose Incoming Folder…</button>
+          </div>
+        </div>
+      `;
+      this.incomingEmpty.querySelector("#incoming-pick-btn")?.addEventListener("click", () => {
+        void this.pickIncomingFolder();
+      });
+      return;
+    }
+
+    this.incomingEmpty.hidden = true;
+    this.incomingBar.hidden = false;
+    this.head.hidden = false;
+    this.viewport.hidden = false;
+
+    const selectedExternalPaths = this.rows
+      .filter((r) => this.selectedKeys.has(r.key))
+      .map((r) => r.track?.path ?? r.entry?.locator ?? "")
+      .filter(Boolean);
+    const moveTargets = selectedExternalPaths.length
+      ? selectedExternalPaths
+      : this.rows.map((r) => r.track?.path ?? "").filter(Boolean);
+    const folderLabel = this.incomingFolders.join(", ");
+    const folderSummary = this.incomingLoading
+      ? "Scanning…"
+      : `${this.incomingTracks.length.toLocaleString()} ${this.incomingTracks.length === 1 ? "track" : "tracks"} · ${this.incomingAlbumCount} ${this.incomingAlbumCount === 1 ? "folder" : "folders"}`;
+
+    this.incomingBar.innerHTML = `
+      <div class="incoming-bar-info">
+        <span class="incoming-pill">Not in Library</span>
+        <span class="incoming-path" title="${folderLabel.replace(/"/g, "&quot;")}"></span>
+        <span class="incoming-meta num-tabular"></span>
+      </div>
+      <div class="incoming-bar-actions">
+        <button type="button" class="btn-subtle" id="incoming-refresh-btn" title="Rescan Incoming folder">Refresh</button>
+        <button type="button" class="btn-subtle" id="incoming-folder-btn" title="Change Incoming folder">Folder…</button>
+        <button type="button" class="btn-primary" id="incoming-move-btn" ${moveTargets.length ? "" : "disabled"}>
+          ${selectedExternalPaths.length ? `Move ${selectedExternalPaths.length} to Library…` : "Move All to Library…"}
+        </button>
+        <button type="button" class="btn-danger" id="incoming-trash-btn" ${selectedExternalPaths.length ? "" : "disabled"} title="Move selected files to Recycle Bin">
+          Recycle Bin${selectedExternalPaths.length ? ` (${selectedExternalPaths.length})` : ""}
+        </button>
+      </div>
+    `;
+    const pathEl = this.incomingBar.querySelector<HTMLElement>(".incoming-path");
+    if (pathEl) pathEl.textContent = folderLabel;
+    const metaEl = this.incomingBar.querySelector<HTMLElement>(".incoming-meta");
+    if (metaEl) metaEl.textContent = folderSummary;
+
+    this.incomingBar.querySelector("#incoming-refresh-btn")?.addEventListener("click", () => {
+      void this.loadIncoming(true);
+    });
+    this.incomingBar.querySelector("#incoming-folder-btn")?.addEventListener("click", () => {
+      void this.pickIncomingFolder();
+    });
+    this.incomingBar.querySelector("#incoming-move-btn")?.addEventListener("click", () => {
+      if (moveTargets.length) this.onMoveToLibrary?.(moveTargets);
+    });
+    this.incomingBar.querySelector("#incoming-trash-btn")?.addEventListener("click", () => {
+      if (selectedExternalPaths.length) void this.recycleFiles(selectedExternalPaths);
+    });
+  }
+
   private saveSmartCrates() {
     smartCratesStore.save({ items: this.smartCrates });
   }
@@ -2064,6 +2276,38 @@ export class LibraryView {
     add(null, "Library", store.tracks.length);
     const recentCount = this.recentPlays.reduce((n, r) => n + (store.byId.has(r.track_id) ? 1 : 0), 0);
     add(RECENT_PLAYLIST_ID, "Recently Played", recentCount);
+    const incomingSelected = this.activeCrateId == null && this.playlistSel === INCOMING_PLAYLIST_ID;
+    const incomingLi = h("li", "rail-item", {
+      role: "option",
+      "aria-selected": String(incomingSelected),
+      tabindex: "-1",
+      title: this.incomingFolders.length
+        ? `Incoming downloads (${this.incomingFolders.join(", ")})`
+        : "Audition new downloads before moving them to your library",
+    });
+    incomingLi.innerHTML = `<span class="rail-name">Incoming</span><span class="rail-count num-tabular"></span>`;
+    (incomingLi.children[1] as HTMLElement).textContent = this.incomingFolders.length
+      ? this.incomingTracks.length.toLocaleString()
+      : "Set up";
+    incomingLi.addEventListener("click", () => {
+      this.activeCrateId = null;
+      this.playlistSel = INCOMING_PLAYLIST_ID;
+      this.playlistSortKey = null;
+      this.playlistSortDir = 1;
+      this.facetSel = this.artistSel = this.albumSel = null;
+      this.bpmMin = this.bpmMax = null;
+      this.camelotKey = null;
+      this.unplayedOnly = false;
+      this.selectedKeys.clear();
+      this.anchorKey = null;
+      this.focusKey = null;
+      this.renderHeader();
+      this.renderRail();
+      this.recompute();
+      void this.loadIncoming(false);
+    });
+    incomingLi.addEventListener("dblclick", () => this.playProjectedFrom(0));
+    this.railList.append(incomingLi);
 
     addSection("Smart Crates", {
       text: "+ Save",
@@ -2967,6 +3211,31 @@ export class LibraryView {
           .catch(() => toast("Clipboard unavailable", "error"));
       },
       { disabled: !physicalPaths.length },
+    );
+
+    const externalPaths = Array.from(
+      new Set(
+        targetRows
+          .filter((r) => r.trackId?.startsWith("ext:"))
+          .map((r) => r.track?.path ?? r.entry?.locator ?? "")
+          .filter(Boolean),
+      ),
+    );
+    sep();
+    item(
+      externalPaths.length > 1 ? `Move ${externalPaths.length} Files to Library…` : "Move to Library…",
+      () => {
+        this.onMoveToLibrary?.(externalPaths);
+      },
+      { disabled: !externalPaths.length, hint: externalPaths.length ? "not in library" : "external files only" },
+    );
+    const recyclePaths = [...new Set(targetRows.filter(r => r.track && r.track.cue_start_sample == null && r.entry?.cue_locator == null).map(r => r.track!.path).filter(Boolean))];
+    item(
+      recyclePaths.length > 1 ? `Move ${recyclePaths.length} Files to Recycle Bin…` : "Move to Recycle Bin…",
+      () => {
+        void this.recycleFiles(recyclePaths);
+      },
+      { disabled: !recyclePaths.length, danger: true, hint: recyclePaths.length ? "trash" : "no standalone files" },
     );
 
     item(

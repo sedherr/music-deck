@@ -190,6 +190,9 @@ const library = new LibraryView({
     selectTab(tabs[1]);
     galaxy.focusTrack(trackId);
   },
+  onMoveToLibrary: (sources) => {
+    void settings.openMoveWithSources(sources);
+  },
 });
 library.mount($("#view-library"));
 syncDrawerBtn(library.isDrawerOpen());
@@ -1456,6 +1459,9 @@ async function boot() {
   on("file-ops://move-progress", (prog) => {
     store.moveProgress = prog;
     store.emit("move-progress");
+  });
+  on("playlists://updated", () => {
+    library.refreshPlaylists();
   });
 
   const savedPrefs = uiPrefs.load();

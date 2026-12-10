@@ -1642,6 +1642,82 @@ pub fn mutate_playlist(
     })
 }
 
+/// Safely relinks stored playlist locators after files are moved (e.g., from a Downloads/staging
+/// folder into the library) without touching any read-only `.fplite` or `.m3u` source files.
+///
+/// Matches by normalized path key, updates `locator` to the new display path, clears any stale
+/// `ext:` `track_id_hint` so the row resolves cleanly to the catalog once indexed, and bumps
+/// `revision` on each modified playlist.
+pub fn relink_moved_locators(
+    tel: &mut Telemetry,
+    moved_pairs: &[(String, String)],
+) -> Result<usize, String> {
+    if moved_pairs.is_empty() {
+        return Ok(0);
+    }
+    let mut map: HashMap<String, String> = HashMap::with_capacity(moved_pairs.len());
+    for (from, to) in moved_pairs {
+        let key = normalize_key(from);
+        let dest = crate::paths::display_path(to);
+        if !key.is_empty() && !dest.is_empty() {
+            map.insert(key, dest);
+        }
+    }
+    if map.is_empty() {
+        return Ok(0);
+    }
+
+    let ts = chrono::Utc::now().to_rfc3339();
+    let tx = tel
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("relink tx: {e}"))?;
+
+    let rows: Vec<(String, String, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare("SELECT entry_id, playlist_id, locator, track_id_hint FROM playlist_items")
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut relinked = 0usize;
+    let mut touched_playlists: HashSet<String> = HashSet::new();
+    {
+        let mut upd = tx
+            .prepare("UPDATE playlist_items SET locator = ?1, track_id_hint = ?2 WHERE entry_id = ?3")
+            .map_err(|e| e.to_string())?;
+        for (entry_id, playlist_id, locator, hint) in rows {
+            let key = normalize_key(&locator);
+            if let Some(new_loc) = map.get(&key) {
+                let next_hint: Option<String> = match hint {
+                    Some(h) if h.starts_with("ext:") => None,
+                    other => other,
+                };
+                upd.execute(params![new_loc, next_hint, entry_id])
+                    .map_err(|e| e.to_string())?;
+                touched_playlists.insert(playlist_id);
+                relinked += 1;
+            }
+        }
+    }
+
+    if !touched_playlists.is_empty() {
+        let mut bump = tx
+            .prepare("UPDATE playlists SET revision = revision + 1, updated_at = ?1 WHERE id = ?2")
+            .map_err(|e| e.to_string())?;
+        for pid in touched_playlists {
+            bump.execute(params![ts, pid]).map_err(|e| e.to_string())?;
+        }
+    }
+
+    tx.commit().map_err(|e| format!("relink commit: {e}"))?;
+    Ok(relinked)
+}
+
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -1934,6 +2010,55 @@ mod tests {
         assert_eq!(reset.summary.as_ref().unwrap().mode, "live_import");
         assert_eq!(reset.entries[0].locator, "Z:\\1.flac");
         assert_eq!(reset.entries[1].locator, "Z:\\2.flac");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relink_moved_locators_updates_matching_rows_and_clears_ext_hint() {
+        let (mut tel, dir) = temp_telemetry();
+        let path_index = HashMap::new();
+        let mut no_ext = |_: &str| None;
+
+        let created = create_playlist(&mut tel, "Incoming Test").unwrap();
+        let appended = mutate_playlist(
+            &mut tel,
+            &created.id,
+            created.revision,
+            "req-append-ext",
+            PlaylistMutationOp::Append {
+                items: vec![
+                    PlaylistItemInput {
+                        locator: r"C:\Downloads\NewAlbum\01.flac".into(),
+                        cue_locator: None,
+                        track_id_hint: Some("ext:abc123".into()),
+                    },
+                    PlaylistItemInput {
+                        locator: r"D:\Music\Existing\02.flac".into(),
+                        cue_locator: None,
+                        track_id_hint: Some("cat-track-2".into()),
+                    },
+                ],
+                skip_existing: Some(false),
+            },
+            &[],
+            &path_index,
+            &mut no_ext,
+        )
+        .unwrap();
+        assert_eq!(appended.revision, 2);
+
+        let moved = vec![(
+            r"\\?\C:\Downloads\NewAlbum\01.flac".to_string(),
+            r"\\?\D:\Music\Artist\[2026] NewAlbum\01.flac".to_string(),
+        )];
+        let count = relink_moved_locators(&mut tel, &moved).unwrap();
+        assert_eq!(count, 1);
+
+        let detail = get_playlist(&mut tel, &created.id, &[], &path_index, &mut no_ext).unwrap();
+        assert_eq!(detail.summary.revision, 3);
+        assert_eq!(detail.entries[0].locator, r"D:\Music\Artist\[2026] NewAlbum\01.flac");
+        assert_eq!(detail.entries[1].locator, r"D:\Music\Existing\02.flac");
 
         let _ = fs::remove_dir_all(&dir);
     }
