@@ -6,9 +6,12 @@ import {
   IS_TAURI,
   type AiReadiness,
   type AppConfig,
+  type ApprovedMovePair,
   type AudioDeviceInfo,
   type Diagnostics,
+  type MovePreviewItem,
   type MovePreviewResult,
+  type MoveProgress,
   type ShellMenuStatus,
   type StemCacheStats,
   type TailscaleStatus,
@@ -30,6 +33,7 @@ import {
   installAvailableUpdate,
   loadLibrary,
   playFrom,
+  refreshCoreHealth,
   reconnectDaemon,
   setFollowPlaying,
   setRowHeight,
@@ -69,12 +73,20 @@ export class SettingsController {
   private moveDestRoot = "";
   private moveTemplate = "";
   private movePreview: MovePreviewResult | null = null;
+  private movePreviewLoading = false;
+  private moveExcludedSources = new Set<string>();
+  private moveExpandedGroups = new Set<string>();
+  private moveFilter: "all" | "ready" | "upgrade" | "duplicate" | "issues" = "all";
   private moveConfirming = false;
   private moveQueueAfter = true;
   private lastMoveOpId: string | null = null;
+  private lastMoveUndoAvailable = false;
   private lastMovedCount = 0;
+  private lastPublishedCount = 0;
   private lastMovedTracks: Track[] = [];
   private moveBusy = false;
+  private moveActiveOpId: string | null = null;
+  private moveCancelling = false;
   private tailscaleStatus: TailscaleStatus | null = null;
   private showCoreToken = false;
   private recordingTarget: { kind: "window"; id: ActionId } | { kind: "global"; id: "previous" | "toggle" | "next" } | null =
@@ -237,6 +249,9 @@ export class SettingsController {
     store.sub("daemon", () => {
       if (this.dialog.open && this.activeTab === "core") this.renderBody();
     });
+    store.sub("core-health", () => {
+      if (this.dialog.open && this.activeTab === "core") this.renderBody();
+    });
     store.sub("density", () => {
       if (this.dialog.open && this.activeTab === "library") this.renderBody();
     });
@@ -255,9 +270,159 @@ export class SettingsController {
     store.sub("scan", () => {
       if (this.dialog.open && this.activeTab === "library") this.renderBody();
     });
+    store.sub("move-progress", () => {
+      this.updateMoveProgressUi();
+    });
     store.sub("update", () => {
       if (this.dialog.open && this.activeTab === "diag") this.renderBody();
     });
+  }
+
+  private isMoveProgressActive(prog: MoveProgress | null): boolean {
+    return Boolean(
+      prog &&
+        (prog.phase === "planning" ||
+          prog.phase === "moving" ||
+          prog.phase === "pruning" ||
+          prog.phase === "undoing"),
+    );
+  }
+
+  private formatMoveProgress(prog: MoveProgress | null): {
+    title: string;
+    stats: string;
+    pct: number;
+    indeterminate: boolean;
+    detail: string;
+  } {
+    if (!prog) {
+      return {
+        title: "Preparing move…",
+        stats: "",
+        pct: 0,
+        indeterminate: true,
+        detail: "Starting file operation…",
+      };
+    }
+    const indeterminate = prog.phase === "planning" || (prog.total === 0 && prog.bytes_total === 0);
+    const pct = indeterminate
+      ? 100
+      : prog.bytes_total > 0
+        ? Math.min(100, Math.round((prog.bytes_done / prog.bytes_total) * 100))
+        : prog.total > 0
+          ? Math.min(100, Math.round((prog.current / prog.total) * 100))
+          : 0;
+    const title =
+      prog.phase === "planning"
+        ? "Planning move…"
+        : prog.phase === "pruning"
+          ? "Cleaning up empty folders…"
+          : prog.phase === "undoing"
+            ? "Undoing move…"
+            : "Moving files…";
+    const parts: string[] = [];
+    if (prog.total > 0) parts.push(`${prog.current} / ${prog.total} files`);
+    if (prog.bytes_total > 0) parts.push(`${fmtBytes(prog.bytes_done)} / ${fmtBytes(prog.bytes_total)}`);
+    if (!indeterminate) parts.push(`${pct}%`);
+    const extra: string[] = [];
+    if (prog.skipped > 0) extra.push(`${prog.skipped} skipped`);
+    if (prog.failed > 0) extra.push(`${prog.failed} failed`);
+    const fileNote = prog.current_file ? prog.current_file : prog.message;
+    const detail = extra.length ? `${fileNote} (${extra.join(", ")})` : fileNote;
+    return { title, stats: parts.join(" · "), pct, indeterminate, detail };
+  }
+
+  private updateMoveProgressUi() {
+    const prog = store.moveProgress;
+    if (prog?.operation_id) this.moveActiveOpId = prog.operation_id;
+    if (!this.dialog.open || this.activeTab !== "library") return;
+    const active = this.moveBusy || this.isMoveProgressActive(prog);
+    const box = this.dialog.querySelector<HTMLElement>("#move-progress-box");
+    if (!active) {
+      if (box) this.renderBody();
+      return;
+    }
+    if (!box) {
+      this.renderBody();
+      return;
+    }
+    const fmt = this.formatMoveProgress(prog);
+    const titleEl = box.querySelector<HTMLElement>("#move-progress-title");
+    const statsEl = box.querySelector<HTMLElement>("#move-progress-stats");
+    const fillEl = box.querySelector<HTMLElement>("#move-progress-fill");
+    const msgEl = box.querySelector<HTMLElement>("#move-progress-msg");
+    if (titleEl) titleEl.textContent = fmt.title;
+    if (statsEl) statsEl.textContent = fmt.stats;
+    if (fillEl) {
+      fillEl.classList.toggle("is-indeterminate", fmt.indeterminate);
+      fillEl.style.width = fmt.indeterminate ? "35%" : `${fmt.pct}%`;
+    }
+    if (msgEl) {
+      msgEl.textContent = fmt.detail;
+      msgEl.title = fmt.detail;
+    }
+  }
+
+  private groupMovePreview(mp: MovePreviewResult): Array<{
+    key: string;
+    label: string;
+    items: MovePreviewItem[];
+    readyItems: MovePreviewItem[];
+    selectedReady: MovePreviewItem[];
+    duplicateCount: number;
+    upgradeCount: number;
+    issueCount: number;
+    selectedBytes: number;
+  }> {
+    const rootNorm = mp.destination_root.replace(/[\\/]+$/, "");
+    const rootLower = rootNorm.toLowerCase();
+    const map = new Map<string, { label: string; items: MovePreviewItem[] }>();
+    for (const it of mp.items) {
+      const lastSep = Math.max(it.destination.lastIndexOf("\\"), it.destination.lastIndexOf("/"));
+      const dir = lastSep >= 0 ? it.destination.slice(0, lastSep) : mp.destination_root;
+      const key = dir.toLowerCase();
+      let grp = map.get(key);
+      if (!grp) {
+        let rel = dir;
+        if (dir.toLowerCase().startsWith(rootLower)) {
+          rel = dir.slice(rootNorm.length).replace(/^[\\/]+/, "");
+        }
+        grp = { label: rel || dir, items: [] };
+        map.set(key, grp);
+      }
+      grp.items.push(it);
+    }
+    return [...map.entries()].map(([key, g]) => {
+      const readyItems = g.items.filter((i) => i.status === "ready");
+      const selectedReady = readyItems.filter((i) => !this.moveExcludedSources.has(i.source));
+      const duplicateCount = g.items.filter((i) => i.catalog_match === "duplicate").length;
+      const upgradeCount = g.items.filter((i) => i.catalog_match === "upgrade").length;
+      const issueCount = g.items.length - readyItems.length;
+      const selectedBytes = selectedReady.reduce((acc, i) => acc + i.size_bytes, 0);
+      return {
+        key,
+        label: g.label,
+        items: g.items,
+        readyItems,
+        selectedReady,
+        duplicateCount,
+        upgradeCount,
+        issueCount,
+        selectedBytes,
+      };
+    });
+  }
+
+  private selectedApprovedPairs(mp: MovePreviewResult | null): ApprovedMovePair[] {
+    if (!mp) return [];
+    return mp.items
+      .filter((it) => it.status === "ready" && !this.moveExcludedSources.has(it.source))
+      .map((it) => ({
+        source: it.source,
+        destination: it.destination,
+        is_companion: it.is_companion,
+        expected_size_bytes: it.size_bytes,
+      }));
   }
 
   private async saveConfigPatch(patch: Partial<AppConfig>): Promise<boolean> {
@@ -360,6 +525,7 @@ export class SettingsController {
           api.getStemCacheStats().catch(() => null),
           api.detectAiReadiness().catch(() => null),
           api.detectTailscaleStatus().catch(() => null),
+          refreshCoreHealth(),
         ]);
         this.stemStats = st;
         this.aiReadiness = hw;
@@ -537,6 +703,27 @@ export class SettingsController {
     const sm = this.shellMenuStatus;
     const mp = this.movePreview;
     const moveEnabled = Boolean(cfg?.move_to_library_enabled);
+    const moveProg = store.moveProgress;
+    const showMoveProg = this.moveBusy || this.isMoveProgressActive(moveProg);
+    const moveProgFmt = showMoveProg ? this.formatMoveProgress(moveProg) : null;
+    const moveGroups = mp ? this.groupMovePreview(mp) : [];
+    const selectedReadyCount = moveGroups.reduce((acc, g) => acc + g.selectedReady.length, 0);
+    const selectedBytes = moveGroups.reduce((acc, g) => acc + g.selectedBytes, 0);
+    const totalIssues = mp ? mp.conflict_count + mp.blocked_count : 0;
+    const totalDups = mp?.duplicate_count ?? 0;
+    const totalUpgrades = mp?.upgrade_count ?? 0;
+    const dupItems = mp ? mp.items.filter((i) => i.status === "ready" && i.catalog_match === "duplicate") : [];
+    const allDupsExcluded = dupItems.length > 0 && dupItems.every((i) => this.moveExcludedSources.has(i.source));
+    const filteredGroups = moveGroups.filter((g) => {
+      if (this.moveFilter === "ready") return g.readyItems.length > 0;
+      if (this.moveFilter === "upgrade") return g.upgradeCount > 0;
+      if (this.moveFilter === "duplicate") return g.duplicateCount > 0;
+      if (this.moveFilter === "issues") return g.issueCount > 0;
+      return true;
+    });
+    const canUndoLastMove = Boolean(this.lastMoveOpId && this.lastMoveUndoAvailable && this.lastMovedCount > 0);
+    const showPostMoveBar = this.lastMovedTracks.length > 0 || canUndoLastMove;
+    const isUndoing = moveProg?.phase === "undoing";
 
     body.innerHTML = `
       <div class="settings-section">
@@ -591,7 +778,7 @@ export class SettingsController {
                 .join("")}
             </div>
             <input type="text" id="set-move-tpl" class="settings-input" value="${esc(activeTemplate)}" spellcheck="false" />
-            <div class="settings-hint">Tokens: <code>{artist}</code> <code>{album}</code> <code>{year}</code> <code>{genre}</code> <code>{track_num}</code> <code>{title}</code> <code>{filename}</code></div>
+            <div class="settings-hint">Tokens: <code>{artist}</code> <code>{album}</code> <code>{year}</code> <code>{genre}</code> <code>{disc}</code> <code>{track_num}</code> <code>{title}</code> <code>{filename}</code></div>
           </div>
           <div class="settings-row-inline" style="margin-top:8px">
             <button type="button" id="set-move-pick-folders" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Pick Source Folders…</button>
@@ -603,38 +790,105 @@ export class SettingsController {
             }
           </div>
           ${
-            mp
+            this.movePreviewLoading
+              ? `<div class="move-preview-loading" role="status" aria-live="polite">
+                   <div>Scanning ${this.moveSources.length} source item${this.moveSources.length === 1 ? "" : "s"} &amp; checking library…</div>
+                   <div class="settings-bar"><div class="settings-bar-fill is-indeterminate" style="width:35%"></div></div>
+                 </div>`
+              : mp
               ? `<div class="move-preview-box">
                    <div class="move-preview-summary">
-                     <span><strong>${mp.ready_count}</strong> ready (${fmtBytes(mp.total_bytes)})</span>
+                     <span><strong>${selectedReadyCount}</strong>${selectedReadyCount !== mp.ready_count ? ` / ${mp.ready_count}` : ""} ready (${fmtBytes(selectedBytes)}) across <strong>${moveGroups.length}</strong> folder${moveGroups.length === 1 ? "" : "s"}</span>
+                     ${totalUpgrades ? `<span class="move-badge-up">${totalUpgrades} lossy→FLAC upgrade${totalUpgrades === 1 ? "" : "s"}</span>` : ""}
+                     ${totalDups ? `<span class="move-badge-warn">${totalDups} possible dup${totalDups === 1 ? "" : "s"}</span>` : ""}
                      ${mp.conflict_count ? `<span class="move-badge-warn">${mp.conflict_count} conflict (skipped)</span>` : ""}
                      ${mp.blocked_count ? `<span class="move-badge-err">${mp.blocked_count} protected (blocked)</span>` : ""}
                    </div>
+                   ${
+                     totalIssues > 0 || totalDups > 0 || totalUpgrades > 0
+                       ? `<div class="move-filter-row">
+                            <button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "all" ? " is-active" : ""}" data-move-filter="all">All <span class="move-filter-cnt">${moveGroups.length}</span></button>
+                            <button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "ready" ? " is-active" : ""}" data-move-filter="ready">Ready <span class="move-filter-cnt">${mp.ready_count}</span></button>
+                            ${totalUpgrades ? `<button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "upgrade" ? " is-active" : ""}" data-move-filter="upgrade">Upgrades <span class="move-filter-cnt">${totalUpgrades}</span></button>` : ""}
+                            ${totalDups ? `<button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "duplicate" ? " is-active" : ""}" data-move-filter="duplicate">Duplicates <span class="move-filter-cnt">${totalDups}</span></button>` : ""}
+                            ${totalIssues ? `<button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "issues" ? " is-active" : ""}" data-move-filter="issues">Conflicts <span class="move-filter-cnt">${totalIssues}</span></button>` : ""}
+                            ${
+                              dupItems.length > 0
+                                ? `<button type="button" id="set-move-toggle-dups" class="settings-btn" style="margin-left:auto;height:26px;padding:0 9px;font-size:11.5px;white-space:nowrap" ${this.moveBusy ? "disabled" : ""}>${allDupsExcluded ? "Re-check Duplicates" : "Uncheck Duplicates"}</button>`
+                                : ""
+                            }
+                          </div>`
+                       : ""
+                   }
                    <div class="move-preview-list">
-                     ${mp.items
-                       .slice(0, 60)
-                       .map(
-                         (it) => `<div class="move-preview-row move-st-${esc(it.status)}">
-                           <span class="move-st-dot" title="${esc(it.reason ?? it.status)}"></span>
-                           <span class="move-path" title="${esc(it.source)} → ${esc(it.destination)}">${esc(it.destination)}</span>
-                         </div>`,
-                       )
+                     ${filteredGroups
+                       .map((g) => {
+                         const expanded = this.moveExpandedGroups.has(g.key);
+                         const allChecked = g.readyItems.length > 0 && g.selectedReady.length === g.readyItems.length;
+                         const partial = g.selectedReady.length > 0 && g.selectedReady.length < g.readyItems.length;
+                         const visibleRows = expanded
+                           ? g.items.filter((it) => {
+                               if (this.moveFilter === "ready") return it.status === "ready";
+                               if (this.moveFilter === "upgrade") return it.catalog_match === "upgrade";
+                               if (this.moveFilter === "duplicate") return it.catalog_match === "duplicate";
+                               if (this.moveFilter === "issues") return it.status !== "ready";
+                               return true;
+                             })
+                           : [];
+                         return `<div class="move-group">
+                           <div class="move-group-head">
+                             <input type="checkbox" class="move-group-chk" data-group-key="${esc(g.key)}" ${allChecked ? "checked" : ""} ${partial ? 'data-indeterminate="1"' : ""} ${g.readyItems.length === 0 || this.moveBusy ? "disabled" : ""} aria-label="Include folder ${esc(g.label)}" />
+                             <button type="button" class="move-group-toggle" data-group-key="${esc(g.key)}" aria-expanded="${expanded ? "true" : "false"}">
+                               <span class="move-group-chev">${expanded ? "▾" : "▸"}</span>
+                               <span class="move-group-title" title="${esc(g.label)}">${esc(g.label)}</span>
+                             </button>
+                             <span class="move-group-meta">${g.selectedReady.length}/${g.readyItems.length} ready${g.upgradeCount ? ` · <span class="move-badge-up">${g.upgradeCount} upg</span>` : ""}${g.duplicateCount ? ` · <span class="move-badge-warn">${g.duplicateCount} dup</span>` : ""}${g.issueCount ? ` · <span class="move-badge-err">${g.issueCount} issue${g.issueCount === 1 ? "" : "s"}</span>` : ""} · ${fmtBytes(g.selectedBytes)}</span>
+                           </div>
+                           ${
+                             expanded
+                               ? `<div class="move-group-rows">
+                                    ${visibleRows
+                                      .map((it) => {
+                                        const isReady = it.status === "ready";
+                                        const excluded = isReady && this.moveExcludedSources.has(it.source);
+                                        const fname = it.destination.slice(Math.max(it.destination.lastIndexOf("\\"), it.destination.lastIndexOf("/")) + 1);
+                                        const matchBadge =
+                                          it.catalog_match === "upgrade"
+                                            ? `<span class="move-pill-tag move-pill-up" title="${esc(it.catalog_match_detail ?? "")}${it.existing_path ? `\nExisting: ${esc(it.existing_path)}` : ""}">Upgrade</span>`
+                                            : it.catalog_match === "duplicate"
+                                              ? `<span class="move-pill-tag move-pill-dup" title="${esc(it.catalog_match_detail ?? "")}${it.existing_path ? `\nExisting: ${esc(it.existing_path)}` : ""}">In Library${it.existing_codec ? ` (${esc(it.existing_codec.toUpperCase())})` : ""}</span>`
+                                              : "";
+                                        const cueBadge =
+                                          it.reason === "CUE-linked filename preserved"
+                                            ? `<span class="move-pill-tag move-pill-cue" title="${esc(it.reason)}">CUE-linked</span>`
+                                            : "";
+                                        return `<div class="move-preview-row move-st-${esc(it.status)}${excluded ? " is-excluded" : ""}">
+                                          ${isReady ? `<input type="checkbox" class="move-item-chk" data-src="${esc(it.source)}" ${excluded ? "" : "checked"} ${this.moveBusy ? "disabled" : ""} />` : `<span class="move-st-dot" title="${esc(it.reason ?? it.status)}"></span>`}
+                                          <span class="move-path" title="${esc(it.source)} → ${esc(it.destination)}${it.reason ? ` (${esc(it.reason)})` : ""}">${esc(fname)}</span>
+                                          ${cueBadge}${matchBadge}
+                                        </div>`;
+                                      })
+                                      .join("")}
+                                  </div>`
+                               : ""
+                           }
+                         </div>`;
+                       })
                        .join("")}
-                     ${mp.items.length > 60 ? `<div class="muted" style="font-size:11px;padding:4px">…and ${mp.items.length - 60} more files</div>` : ""}
                    </div>
                    ${
                      this.moveConfirming
                        ? `<div class="move-confirm-bar">
-                            <div class="move-confirm-text">Move <strong>${mp.ready_count}</strong> file${mp.ready_count === 1 ? "" : "s"} (${fmtBytes(mp.total_bytes)}) into <code>${esc(mp.destination_root)}</code> and remove empty source folders? Existing library files will never be overwritten.</div>
+                            <div class="move-confirm-text">Move <strong>${selectedReadyCount}</strong> approved file${selectedReadyCount === 1 ? "" : "s"} (${fmtBytes(selectedBytes)}) into <code>${esc(mp.destination_root)}</code> and remove empty source folders? Existing library files will never be overwritten.</div>
                             <label class="move-queue-opt"><input type="checkbox" id="set-move-queue-after" ${this.moveQueueAfter ? "checked" : ""} /> Add moved tracks to current playlist (or Queue)</label>
                             <div class="settings-row-inline">
-                              <button type="button" id="set-move-confirm" class="settings-btn settings-btn-primary" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Moving files…" : "Confirm Move"}</button>
+                              <button type="button" id="set-move-confirm" class="settings-btn settings-btn-primary" ${this.moveBusy || selectedReadyCount === 0 ? "disabled" : ""}>${this.moveBusy ? "Moving files…" : "Confirm Move"}</button>
                               <button type="button" id="set-move-cancel" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Cancel</button>
                             </div>
                           </div>`
                        : `<div class="settings-row-inline" style="margin-top:8px">
-                            <button type="button" id="set-move-review" class="settings-btn settings-btn-primary" ${this.moveBusy || mp.ready_count === 0 ? "disabled" : ""}>
-                              Review &amp; Move ${mp.ready_count} File${mp.ready_count === 1 ? "" : "s"}…
+                            <button type="button" id="set-move-review" class="settings-btn settings-btn-primary" ${this.moveBusy || selectedReadyCount === 0 ? "disabled" : ""}>
+                              Review &amp; Move ${selectedReadyCount} File${selectedReadyCount === 1 ? "" : "s"}…
                             </button>
                           </div>`
                    }
@@ -642,12 +896,31 @@ export class SettingsController {
               : ""
           }
           ${
-            this.lastMoveOpId && this.lastMovedCount > 0
+            showMoveProg && moveProgFmt
+              ? `<div class="move-progress-box" id="move-progress-box" role="status" aria-live="polite">
+                   <div class="move-progress-head">
+                     <span id="move-progress-title">${esc(moveProgFmt.title)}</span>
+                     <span id="move-progress-stats" class="move-progress-stats">${esc(moveProgFmt.stats)}</span>
+                   </div>
+                   <div class="settings-bar"><div class="settings-bar-fill${moveProgFmt.indeterminate ? " is-indeterminate" : ""}" id="move-progress-fill" style="width:${moveProgFmt.indeterminate ? "35" : moveProgFmt.pct}%"></div></div>
+                   <div class="move-progress-actions">
+                     <div class="move-progress-file" id="move-progress-msg" title="${esc(moveProgFmt.detail)}">${esc(moveProgFmt.detail)}</div>
+                     ${
+                       !isUndoing
+                         ? `<button type="button" id="set-move-abort" class="settings-btn" ${this.moveCancelling ? "disabled" : ""}>${this.moveCancelling ? "Cancelling after current file…" : "Cancel Move"}</button>`
+                         : ""
+                     }
+                   </div>
+                 </div>`
+              : ""
+          }
+          ${
+            showPostMoveBar
               ? `<div class="move-undo-bar">
-                   <span>Last move: <strong>${this.lastMovedCount}</strong> file${this.lastMovedCount === 1 ? "" : "s"} moved into ingestion folder.</span>
+                   <span>Last move: <strong>${this.lastPublishedCount}</strong> file${this.lastPublishedCount === 1 ? "" : "s"} published${canUndoLastMove ? "" : " (additive-only — no Undo)"}.</span>
                    <div class="settings-row-inline">
                      ${this.lastMovedTracks.length ? `<button type="button" id="set-move-play-now" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Play Now</button>` : ""}
-                     <button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>
+                     ${canUndoLastMove ? `<button type="button" id="set-move-undo" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>${this.moveBusy ? "Undoing…" : "Undo Last Move"}</button>` : ""}
                    </div>
                  </div>`
               : ""
@@ -748,12 +1021,18 @@ export class SettingsController {
     const runUndoLastMove = async (opId: string | null) => {
       if (!opId || this.moveBusy) return;
       this.moveBusy = true;
+      store.moveProgress = null;
       this.renderBody();
       try {
         const res = await api.undoMoveToLibrary(opId);
         this.moveBusy = false;
+        store.moveProgress = null;
+        store.emit("move-progress");
         this.lastMoveOpId = null;
+        this.lastMoveUndoAvailable = false;
         this.lastMovedCount = 0;
+        this.lastPublishedCount = 0;
+        this.lastMovedTracks = [];
         if (res.failed > 0 || res.skipped > 0) {
           toast(`Undo restored ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else {
@@ -762,6 +1041,8 @@ export class SettingsController {
         this.renderBody();
       } catch (err) {
         this.moveBusy = false;
+        store.moveProgress = null;
+        store.emit("move-progress");
         toast(`Undo failed: ${err}`, "error");
         this.renderBody();
       }
@@ -792,11 +1073,27 @@ export class SettingsController {
         this.renderBody();
         return;
       }
+      this.movePreviewLoading = true;
+      this.renderBody();
       try {
-        this.movePreview = await api.previewMoveToLibrary(this.moveSources, dest, tpl);
+        const preview = await api.previewMoveToLibrary(this.moveSources, dest, tpl);
+        this.movePreviewLoading = false;
+        this.movePreview = preview;
+        this.moveExcludedSources.clear();
+        this.moveFilter = "all";
+        const groups = this.groupMovePreview(preview);
+        this.moveExpandedGroups.clear();
+        for (const g of groups) {
+          if (groups.length <= 5 || g.issueCount > 0 || g.duplicateCount > 0 || g.upgradeCount > 0) {
+            this.moveExpandedGroups.add(g.key);
+          }
+        }
         this.renderBody();
       } catch (e) {
+        this.movePreviewLoading = false;
         this.movePreview = null;
+        this.moveExcludedSources.clear();
+        this.moveExpandedGroups.clear();
         toast(`Preview failed: ${e}`, "error");
         this.renderBody();
       }
@@ -850,8 +1147,81 @@ export class SettingsController {
     body.querySelector("#set-move-clear")?.addEventListener("click", () => {
       this.moveSources = [];
       this.movePreview = null;
+      this.moveExcludedSources.clear();
+      this.moveExpandedGroups.clear();
+      this.moveFilter = "all";
       this.moveConfirming = false;
       this.renderBody();
+    });
+
+    body.querySelectorAll<HTMLButtonElement>(".move-filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const f = btn.dataset.moveFilter;
+        if (f === "all" || f === "ready" || f === "upgrade" || f === "duplicate" || f === "issues") {
+          this.moveFilter = f;
+          this.renderBody();
+        }
+      });
+    });
+
+    body.querySelector("#set-move-toggle-dups")?.addEventListener("click", () => {
+      if (!dupItems.length) return;
+      for (const it of dupItems) {
+        if (allDupsExcluded) this.moveExcludedSources.delete(it.source);
+        else this.moveExcludedSources.add(it.source);
+      }
+      this.moveConfirming = false;
+      this.renderBody();
+    });
+
+    body.querySelectorAll<HTMLInputElement>(".move-group-chk").forEach((chk) => {
+      if (chk.dataset.indeterminate === "1") chk.indeterminate = true;
+      chk.addEventListener("change", () => {
+        const gKey = chk.dataset.groupKey;
+        if (!gKey || !this.movePreview) return;
+        const grp = this.groupMovePreview(this.movePreview).find((g) => g.key === gKey);
+        if (!grp) return;
+        for (const it of grp.readyItems) {
+          if (chk.checked) this.moveExcludedSources.delete(it.source);
+          else this.moveExcludedSources.add(it.source);
+        }
+        this.moveConfirming = false;
+        this.renderBody();
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>(".move-group-toggle").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const gKey = btn.dataset.groupKey;
+        if (!gKey) return;
+        if (this.moveExpandedGroups.has(gKey)) this.moveExpandedGroups.delete(gKey);
+        else this.moveExpandedGroups.add(gKey);
+        this.renderBody();
+      });
+    });
+
+    body.querySelectorAll<HTMLInputElement>(".move-item-chk").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const src = chk.dataset.src;
+        if (!src) return;
+        if (chk.checked) this.moveExcludedSources.delete(src);
+        else this.moveExcludedSources.add(src);
+        this.moveConfirming = false;
+        this.renderBody();
+      });
+    });
+
+    body.querySelector("#set-move-abort")?.addEventListener("click", async () => {
+      if (this.moveCancelling) return;
+      this.moveCancelling = true;
+      this.renderBody();
+      try {
+        await api.cancelMoveToLibrary(this.moveActiveOpId);
+      } catch (e) {
+        this.moveCancelling = false;
+        toast(`Could not cancel move: ${e}`, "error");
+        this.renderBody();
+      }
     });
 
     body.querySelector("#set-move-review")?.addEventListener("click", () => {
@@ -876,19 +1246,33 @@ export class SettingsController {
     });
 
     body.querySelector("#set-move-confirm")?.addEventListener("click", async () => {
-      if (this.moveBusy || !this.moveSources.length) return;
+      if (this.moveBusy || !this.movePreview) return;
+      const approvedPairs = this.selectedApprovedPairs(this.movePreview);
+      if (!approvedPairs.length) return;
       const dest = (body.querySelector<HTMLInputElement>("#set-move-dest")?.value ?? defaultDest).trim();
       const tpl = (body.querySelector<HTMLInputElement>("#set-move-tpl")?.value ?? activeTemplate).trim();
       this.moveBusy = true;
+      this.moveCancelling = false;
+      this.moveActiveOpId = null;
+      store.moveProgress = null;
       this.renderBody();
       try {
-        const res = await api.executeMoveToLibrary(this.moveSources, dest, tpl);
+        const res = await api.executeMoveToLibrary(this.moveSources, dest, tpl, approvedPairs);
         this.moveBusy = false;
+        this.moveCancelling = false;
+        this.moveActiveOpId = null;
+        store.moveProgress = null;
+        store.emit("move-progress");
         this.moveConfirming = false;
         this.moveSources = [];
         this.movePreview = null;
-        this.lastMoveOpId = res.undo_available && res.moved > 0 ? res.operation_id : null;
+        this.moveExcludedSources.clear();
+        this.moveExpandedGroups.clear();
+        const lockedCount = res.locked_sources?.length ?? 0;
+        this.lastMoveUndoAvailable = Boolean(res.undo_available && res.moved > 0);
+        this.lastMoveOpId = this.lastMoveUndoAvailable ? res.operation_id : null;
         this.lastMovedCount = res.moved;
+        this.lastPublishedCount = res.moved + lockedCount;
         this.lastMovedTracks = res.moved_tracks ?? [];
         let addedTarget: string | null = null;
         if (this.lastMovedTracks.length) {
@@ -901,8 +1285,22 @@ export class SettingsController {
             }
           }
         }
-        const lockedCount = res.locked_sources?.length ?? 0;
-        if (lockedCount > 0) {
+        if (res.recovery_needed) {
+          toast(
+            `Move stopped due to a journal write error (${res.moved} moved, ${res.failed} failed). Check move journal before retrying.`,
+            "error",
+          );
+        } else if (res.cancelled) {
+          if (this.lastMoveOpId && res.moved > 0) {
+            const opIdSnapshot = this.lastMoveOpId;
+            toastAction({
+              message: `Move cancelled: ${res.moved} file${res.moved === 1 ? "" : "s"} moved, ${res.skipped} skipped`,
+              onUndo: () => void runUndoLastMove(opIdSnapshot),
+            });
+          } else {
+            toast(`Move cancelled (${res.moved} moved, ${res.skipped} skipped)`);
+          }
+        } else if (lockedCount > 0) {
           toast(
             `${lockedCount} file${lockedCount === 1 ? "" : "s"} copied safely, but original source was locked (stop playback and retry cleanup).`,
             "error",
@@ -922,6 +1320,10 @@ export class SettingsController {
         this.renderBody();
       } catch (e) {
         this.moveBusy = false;
+        this.moveCancelling = false;
+        this.moveActiveOpId = null;
+        store.moveProgress = null;
+        store.emit("move-progress");
         this.moveConfirming = false;
         toast(`Move failed: ${e}`, "error");
         this.renderBody();
@@ -1025,6 +1427,43 @@ export class SettingsController {
     const isExt = cfg?.mode === "external_core";
     const d = store.daemon;
     const hw = this.aiReadiness;
+    const sync = store.coreSync;
+    const enrich = store.coreEnrich;
+    const syncText = !isExt
+      ? "—"
+      : !sync
+        ? "Waiting for status…"
+        : sync.state === "scanning"
+          ? `Scanning (${sync.files_scanned.toLocaleString()} checked, ${sync.delta_files.toLocaleString()} new)`
+          : sync.state === "projecting"
+            ? `Indexing ${sync.delta_files.toLocaleString()} new/changed file${sync.delta_files === 1 ? "" : "s"}…`
+            : sync.state === "error"
+              ? `Error: ${sync.last_error ?? "Sync failed"}`
+              : sync.state === "done"
+                ? `Up to date${sync.finished_at ? ` (${sync.finished_at.slice(11, 19)})` : ""}`
+                : "Idle";
+    const enrichPct =
+      enrich && enrich.running
+        ? typeof enrich.pct === "number" && enrich.total && enrich.total > 0
+          ? Math.min(100, Math.max(0, Math.round(enrich.pct)))
+          : null
+        : null;
+    const enrichText = !isExt
+      ? "—"
+      : !enrich
+        ? "Checking…"
+        : enrich.running
+          ? enrich.stage === "indexing"
+            ? "Rebuilding CLAP similarity index… (100%)"
+            : enrich.total && enrich.total > 0
+              ? `Running CLAP extraction · ${(enrich.done ?? 0).toLocaleString()} / ${enrich.total.toLocaleString()} (${enrichPct ?? 0}%)`
+              : `Running CLAP extraction (${enrich.pending.toLocaleString()} pending)…`
+          : enrich.deferred_gpu_busy
+            ? `Paused: GPU busy (>2 GB VRAM in use) · ${enrich.pending.toLocaleString()} pending`
+            : enrich.pending > 0
+              ? `${enrich.pending.toLocaleString()} track${enrich.pending === 1 ? "" : "s"} awaiting CLAP vectors`
+              : "All tracks indexed for Semantic Search & 3D Galaxy";
+    const canRunEnrich = Boolean(isExt && d.status === "online" && enrich && !enrich.running && enrich.pending > 0);
     const statusText = !isExt
       ? "Disabled (Running in Standalone Local Mode)"
       : d.status === "online"
@@ -1063,6 +1502,22 @@ export class SettingsController {
           <div class="settings-kv-row"><span class="muted">Ableton Live</span><span>${hw ? (hw.ableton_detected ? esc(hw.ableton_path) : "Not detected") : "Checking…"}</span></div>
           <div class="settings-kv-row"><span class="muted">M4L Bridge Device</span><span>${hw ? (hw.m4l_bridge_installed ? "Installed (Music Core Bridge.amxd)" : "Not installed") : "Checking…"}</span></div>
           <div class="settings-kv-row"><span class="muted">Tracks Indexed</span><span>${store.tracks.length.toLocaleString()}</span></div>
+          ${
+            isExt
+              ? `<div class="settings-kv-row"><span class="muted">Library Sync</span><span>${esc(syncText)}</span></div>
+                 <div class="settings-kv-row"><span class="muted">CLAP Embeddings</span><span>${esc(enrichText)}</span></div>
+                 ${
+                   enrich?.running
+                     ? `<div class="settings-bar" style="margin-top:4px"><div class="settings-bar-fill${enrichPct == null ? " is-indeterminate" : ""}" style="width:${enrichPct == null ? "35" : enrichPct}%"></div></div>`
+                     : ""
+                 }
+                 ${enrich?.last_error && !enrich.deferred_gpu_busy ? `<div class="settings-hint" style="color:#f07a7a">${esc(enrich.last_error)}</div>` : ""}
+                 <div class="settings-row-inline" style="margin-top:8px">
+                   <button type="button" id="set-run-enrich" class="settings-btn" ${canRunEnrich ? "" : "disabled"}>${enrich?.running ? "Enriching CLAP…" : "Run CLAP Enrichment Now"}</button>
+                   <button type="button" id="set-refresh-core-health" class="settings-btn" ${d.status === "online" ? "" : "disabled"}>Refresh Status</button>
+                 </div>`
+              : ""
+          }
         </div>
 
         <h3>Tailscale &amp; Mobile Stream</h3>
@@ -1157,6 +1612,29 @@ export class SettingsController {
         </div>
       </div>
     `;
+
+    body.querySelector("#set-run-enrich")?.addEventListener("click", async () => {
+      try {
+        const res = await api.coreEnrichDelta();
+        if (res.enrich) {
+          store.coreEnrich = res.enrich;
+          store.emit("core-health");
+        }
+        if (res.triggered) {
+          toast("Started background CLAP enrichment");
+        } else if (res.enrich?.deferred_gpu_busy) {
+          toast("CLAP enrichment paused: GPU busy (>2 GB VRAM in use)", "error");
+        } else {
+          toast("No tracks currently awaiting CLAP enrichment");
+        }
+      } catch (e) {
+        toast(`Could not start CLAP enrichment: ${e}`, "error");
+      }
+    });
+
+    body.querySelector("#set-refresh-core-health")?.addEventListener("click", () => {
+      void refreshCoreHealth();
+    });
 
     body.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
       btn.addEventListener("click", async () => {

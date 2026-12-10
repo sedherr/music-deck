@@ -17,8 +17,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use lofty::file::TaggedFileExt;
+use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,15 @@ pub struct MovePreviewItem {
     /// `"ready"` | `"conflict"` | `"blocked"` | `"error"`
     pub status: String,
     pub reason: Option<String>,
+    /// Advisory-only catalog match (`"duplicate"` | `"upgrade"`). Never auto-skips on metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_match_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_codec: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,13 +63,178 @@ pub struct MovePreviewResult {
     pub ready_count: usize,
     pub conflict_count: usize,
     pub blocked_count: usize,
+    #[serde(default)]
+    pub duplicate_count: usize,
+    #[serde(default)]
+    pub upgrade_count: usize,
     pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogTrackEntry {
+    pub path: String,
+    pub artist: String,
+    pub album_artist: Option<String>,
+    pub album: String,
+    pub title: String,
+    pub codec: Option<String>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogDuplicateIndex {
+    by_key: std::collections::HashMap<(String, String, String), Vec<CatalogTrackEntry>>,
+}
+
+fn norm_meta_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_lowercase();
+        for c in lower {
+            if c.is_alphanumeric() {
+                out.push(c);
+                prev_space = false;
+            } else if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_clearly_lossy_codec(codec: &str) -> bool {
+    let c = codec.trim().to_ascii_lowercase();
+    matches!(c.as_str(), "mp3" | "mpeg" | "aac" | "ogg" | "vorbis" | "opus" | "wma")
+}
+
+fn is_clearly_lossless_codec_or_ext(codec_or_ext: &str) -> bool {
+    let c = codec_or_ext.trim().to_ascii_lowercase();
+    matches!(
+        c.as_str(),
+        "flac" | "fla" | "wav" | "aiff" | "aif" | "alac" | "wv" | "wavpack" | "ape"
+    )
+}
+
+impl CatalogDuplicateIndex {
+    pub fn from_entries(entries: Vec<CatalogTrackEntry>) -> Self {
+        let mut by_key: std::collections::HashMap<(String, String, String), Vec<CatalogTrackEntry>> =
+            std::collections::HashMap::new();
+        for e in entries {
+            let alb = norm_meta_key(&e.album);
+            let tit = norm_meta_key(&e.title);
+            if alb.is_empty() || tit.is_empty() {
+                continue;
+            }
+            let art = norm_meta_key(&e.artist);
+            if !art.is_empty() {
+                by_key
+                    .entry((art.clone(), alb.clone(), tit.clone()))
+                    .or_default()
+                    .push(e.clone());
+            }
+            if let Some(ref aa) = e.album_artist {
+                let aa_n = norm_meta_key(aa);
+                if !aa_n.is_empty() && aa_n != art {
+                    by_key
+                        .entry((aa_n, alb, tit))
+                        .or_default()
+                        .push(e);
+                }
+            }
+        }
+        Self { by_key }
+    }
+
+    /// Returns an advisory-only `(kind, detail, existing_path, existing_codec)` if and only if
+    /// incoming metadata is non-placeholder and resolves to a unique, duration-compatible catalog entry.
+    pub fn lookup_advisory(
+        &self,
+        artist: &str,
+        album_artist: &str,
+        album: &str,
+        title: &str,
+        duration_ms: Option<u64>,
+        incoming_ext: &str,
+    ) -> Option<(String, String, String, Option<String>)> {
+        let alb = norm_meta_key(album);
+        let tit = norm_meta_key(title);
+        if alb.is_empty() || tit.is_empty() {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let a1 = norm_meta_key(artist);
+        if !a1.is_empty() {
+            keys.push((a1.clone(), alb.clone(), tit.clone()));
+        }
+        let a2 = norm_meta_key(album_artist);
+        if !a2.is_empty() && a2 != a1 {
+            keys.push((a2, alb, tit));
+        }
+        let mut unique_paths: std::collections::HashMap<String, &CatalogTrackEntry> =
+            std::collections::HashMap::new();
+        for k in &keys {
+            if let Some(cands) = self.by_key.get(k) {
+                for c in cands {
+                    // Require compatible duration (±4s) whenever both durations are known.
+                    if let (Some(in_ms), Some(cat_ms)) = (duration_ms, c.duration_ms) {
+                        if cat_ms > 0 && in_ms.abs_diff(cat_ms as u64) > 4_000 {
+                            continue;
+                        }
+                    }
+                    unique_paths.entry(c.path.to_lowercase()).or_insert(c);
+                }
+            }
+        }
+        // Only surface advisory match when there is a single unambiguous candidate.
+        if unique_paths.len() != 1 {
+            return None;
+        }
+        let existing = *unique_paths.values().next()?;
+        let existing_codec = existing.codec.clone().filter(|s| !s.trim().is_empty());
+        let existing_label = existing_codec
+            .as_deref()
+            .unwrap_or("unknown format")
+            .to_ascii_uppercase();
+        let incoming_label = incoming_ext.to_ascii_uppercase();
+
+        // Treat .m4a as container-ambiguous: only flag lossy->lossless upgrade when the
+        // existing catalog codec is explicitly lossy and incoming is explicitly lossless.
+        if existing_codec.as_deref().is_some_and(is_clearly_lossy_codec)
+            && is_clearly_lossless_codec_or_ext(incoming_ext)
+        {
+            Some((
+                "upgrade".into(),
+                format!("Lossy → {incoming_label} upgrade (existing: {existing_label})"),
+                existing.path.clone(),
+                existing_codec,
+            ))
+        } else {
+            Some((
+                "duplicate".into(),
+                format!("Possible duplicate in library ({existing_label})"),
+                existing.path.clone(),
+                existing_codec,
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MovedPair {
     pub from: String,
     pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovedMovePair {
+    pub source: String,
+    pub destination: String,
+    #[serde(default)]
+    pub is_companion: bool,
+    #[serde(default)]
+    pub expected_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +248,24 @@ pub struct MoveExecuteResult {
     pub moved_pairs: Vec<MovedPair>,
     pub locked_sources: Vec<MovedPair>,
     pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub recovery_needed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveProgress {
+    /// `"planning"` | `"moving"` | `"pruning"` | `"undoing"` | `"done"` | `"cancelled"` | `"error"`
+    pub phase: String,
+    pub operation_id: Option<String>,
+    pub current: usize,
+    pub total: usize,
+    pub moved: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current_file: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,8 +312,13 @@ struct TrackMeta {
     genre: String,
     track_num: String,
     disc: String,
+    disc_num: Option<u32>,
     filename: String,
     ext: String,
+    has_artist_tag: bool,
+    has_album_tag: bool,
+    has_title_tag: bool,
+    duration_ms: Option<u64>,
 }
 
 fn is_ext_in(path: &Path, list: &[&str]) -> bool {
@@ -133,7 +331,56 @@ fn is_ext_in(path: &Path, list: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Truncates `s` cleanly on a char boundary so its UTF-16 length never exceeds `max_u16`
+/// (NTFS enforces a hard 255 UTF-16 code-unit limit per path component, even with `\\?\`).
+fn truncate_utf16(s: &str, max_u16: usize) -> &str {
+    let mut u16_len = 0usize;
+    let mut last_ok = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let w = ch.len_utf16();
+        if u16_len + w > max_u16 {
+            break;
+        }
+        u16_len += w;
+        last_ok = idx + ch.len_utf8();
+    }
+    &s[..last_ok]
+}
+
+fn is_windows_reserved_name(s: &str) -> bool {
+    let upper = s.trim_end_matches('.').to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_segment(raw: &str) -> String {
+    sanitize_segment_max_u16(raw, 180)
+}
+
+fn sanitize_segment_max_u16(raw: &str, max_u16: usize) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
@@ -142,9 +389,12 @@ pub fn sanitize_segment(raw: &str) -> String {
             out.push(ch);
         }
     }
-    let trimmed = out.trim().trim_end_matches(['.', ' ']).trim();
+    let capped = truncate_utf16(&out, max_u16);
+    let trimmed = capped.trim().trim_end_matches(['.', ' ']).trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "_".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("{trimmed}_")
     } else {
         trimmed.to_string()
     }
@@ -178,17 +428,27 @@ fn read_meta(path: &Path) -> TrackMeta {
         genre: "Unknown Genre".into(),
         track_num: String::new(),
         disc: String::new(),
+        disc_num: None,
         filename,
         ext,
+        has_artist_tag: false,
+        has_album_tag: false,
+        has_title_tag: false,
+        duration_ms: None,
     };
 
     let unc = paths::to_unc_path(&path.to_string_lossy());
     if let Ok(tagged) = Probe::open(&unc).and_then(|p| p.read()) {
+        let dur_ms = tagged.properties().duration().as_millis() as u64;
+        if dur_ms > 0 {
+            m.duration_ms = Some(dur_ms);
+        }
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(t) = tag.title() {
                 let s = t.trim();
                 if !s.is_empty() {
                     m.title = s.to_string();
+                    m.has_title_tag = true;
                 }
             }
             if let Some(a) = tag.artist() {
@@ -196,6 +456,7 @@ fn read_meta(path: &Path) -> TrackMeta {
                 if !s.is_empty() {
                     m.track_artist = s.to_string();
                     m.artist = s.to_string();
+                    m.has_artist_tag = true;
                 }
             }
             if let Some(aa) = tag.get_string(&lofty::tag::ItemKey::AlbumArtist) {
@@ -203,12 +464,14 @@ fn read_meta(path: &Path) -> TrackMeta {
                 if !s.is_empty() {
                     m.album_artist = s.to_string();
                     m.artist = s.to_string();
+                    m.has_artist_tag = true;
                 }
             }
             if let Some(al) = tag.album() {
                 let s = al.trim();
                 if !s.is_empty() {
                     m.album = s.to_string();
+                    m.has_album_tag = true;
                 }
             }
             if let Some(g) = tag.genre() {
@@ -228,8 +491,11 @@ fn read_meta(path: &Path) -> TrackMeta {
                 }
             }
             if let Some(d) = tag.disk() {
-                if d > 1 {
-                    m.disc = d.to_string();
+                if d > 0 {
+                    m.disc_num = Some(d);
+                    if d > 1 {
+                        m.disc = d.to_string();
+                    }
                 }
             }
         }
@@ -331,11 +597,82 @@ fn collect_input_files(sources: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (audio, companions)
 }
 
+enum CueParseOutcome {
+    /// Unambiguous same-folder quoted `FILE "..."` references (lowercased basenames).
+    SameFolderRefs(Vec<String>),
+    /// Unsupported relative, escaping, unquoted, or empty FILE directive.
+    Unsupported(String),
+}
+
+fn parse_cue_same_folder_files(cue_path: &Path) -> CueParseOutcome {
+    let raw = match fs::read(cue_path) {
+        Ok(b) => b,
+        Err(e) => return CueParseOutcome::Unsupported(format!("Could not read CUE sheet: {e}")),
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut refs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        let Some(rest) = trimmed
+            .strip_prefix("FILE ")
+            .or_else(|| trimmed.strip_prefix("file "))
+            .or_else(|| {
+                if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("FILE ") {
+                    Some(&trimmed[5..])
+                } else {
+                    None
+                }
+            })
+        else {
+            continue;
+        };
+        let rest = rest.trim();
+        if !rest.starts_with('"') {
+            return CueParseOutcome::Unsupported(
+                "CUE sheet uses unquoted FILE directive (left unchanged)".into(),
+            );
+        }
+        let after_open = &rest[1..];
+        let Some(close_idx) = after_open.find('"') else {
+            return CueParseOutcome::Unsupported(
+                "CUE sheet has malformed FILE directive (left unchanged)".into(),
+            );
+        };
+        let fname = after_open[..close_idx].trim();
+        if fname.is_empty()
+            || fname.contains('/')
+            || fname.contains('\\')
+            || fname.contains("..")
+        {
+            return CueParseOutcome::Unsupported(
+                "CUE sheet references relative or external path (left unchanged)".into(),
+            );
+        }
+        refs.push(fname.to_lowercase());
+    }
+    if refs.is_empty() {
+        CueParseOutcome::Unsupported("CUE sheet contains no FILE directive".into())
+    } else {
+        CueParseOutcome::SameFolderRefs(refs)
+    }
+}
+
 /// Computes a dry-run preview of moving `sources` into a validated `ingest_root` using `template`.
 pub fn preview_move(
     sources: &[String],
     ingest_root: &str,
     template: &str,
+) -> Result<MovePreviewResult, String> {
+    preview_move_with_catalog(sources, ingest_root, template, None)
+}
+
+/// Computes a dry-run preview with optional read-only catalog advisory duplicate/upgrade badges,
+/// conservative same-folder CUE filename preservation, and consistent whole-album multi-disc prefixing.
+pub fn preview_move_with_catalog(
+    sources: &[String],
+    ingest_root: &str,
+    template: &str,
+    catalog_index: Option<&CatalogDuplicateIndex>,
 ) -> Result<MovePreviewResult, String> {
     let dest_root_unc = paths::validate_ingest_root(ingest_root)?;
     let dest_root_clean = paths::display_path(&dest_root_unc.to_string_lossy());
@@ -344,18 +681,120 @@ pub fn preview_move(
     } else {
         template.trim().to_string()
     };
+    let tpl_has_disc = tpl.contains("{disc}");
 
     let (audio_files, companion_files) = collect_input_files(sources);
+
+    // Pre-read metadata and index audio basenames per source folder for conservative CUE
+    // validation and consistent whole-album multi-disc detection.
+    let mut audio_metas: Vec<TrackMeta> = Vec::with_capacity(audio_files.len());
+    let mut folder_audio_names: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut folder_discs: std::collections::HashMap<String, BTreeSet<u32>> =
+        std::collections::HashMap::new();
+
+    for src in &audio_files {
+        let meta = read_meta(src);
+        if let Some(parent) = src.parent() {
+            let pkey = paths::display_path(&parent.to_string_lossy()).to_lowercase();
+            if let Some(fname) = src.file_name().and_then(|n| n.to_str()) {
+                folder_audio_names
+                    .entry(pkey.clone())
+                    .or_default()
+                    .insert(fname.to_lowercase());
+            }
+            if let Some(d) = meta.disc_num {
+                folder_discs.entry(pkey).or_default().insert(d);
+            }
+        }
+        audio_metas.push(meta);
+    }
+
+    let multi_disc_folders: HashSet<String> = folder_discs
+        .into_iter()
+        .filter(|(_, discs)| discs.len() > 1 || discs.iter().any(|&d| d > 1))
+        .map(|(k, _)| k)
+        .collect();
+
+    // Conservative CUE handling: only preserve filenames for unambiguous same-folder CUE sets
+    // where every referenced audio file is present in the same source folder.
+    let mut cue_preserved_by_folder: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut cue_warnings: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for comp in &companion_files {
+        let is_cue = comp
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cue"));
+        if !is_cue {
+            continue;
+        }
+        let Some(parent) = comp.parent() else { continue };
+        let pkey = paths::display_path(&parent.to_string_lossy()).to_lowercase();
+        let comp_key = paths::display_path(&comp.to_string_lossy()).to_lowercase();
+        match parse_cue_same_folder_files(comp) {
+            CueParseOutcome::SameFolderRefs(refs) => {
+                let present = folder_audio_names.get(&pkey);
+                let all_present = present
+                    .is_some_and(|set| refs.iter().all(|r| set.contains(r)));
+                if all_present {
+                    let entry = cue_preserved_by_folder.entry(pkey).or_default();
+                    for r in refs {
+                        entry.insert(r);
+                    }
+                } else {
+                    cue_warnings.insert(
+                        comp_key,
+                        "CUE sheet references missing audio file in this folder".into(),
+                    );
+                }
+            }
+            CueParseOutcome::Unsupported(msg) => {
+                cue_warnings.insert(comp_key, msg);
+            }
+        }
+    }
+
     let mut items = Vec::new();
     let mut planned_dests: HashSet<String> = HashSet::new();
     let mut folder_dest_map: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
 
-    for src in &audio_files {
+    for (src, mut meta) in audio_files.iter().zip(audio_metas.into_iter()) {
         let src_disp = paths::display_path(&src.to_string_lossy());
         let size_bytes = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-        let meta = read_meta(src);
-        let segs = render_template(&tpl, &meta);
+        let pkey = src
+            .parent()
+            .map(|p| paths::display_path(&p.to_string_lossy()).to_lowercase())
+            .unwrap_or_default();
+        let orig_fname = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let is_cue_preserved = cue_preserved_by_folder
+            .get(&pkey)
+            .is_some_and(|set| set.contains(&orig_fname.to_lowercase()));
+
+        // Apply consistent whole-album multi-disc prefix (including disc 1) unless
+        // CUE preservation takes precedence or the template already uses {disc}.
+        if !is_cue_preserved
+            && !tpl_has_disc
+            && multi_disc_folders.contains(&pkey)
+            && !meta.track_num.is_empty()
+        {
+            let d = meta.disc_num.unwrap_or(1);
+            meta.track_num = format!("{d}-{}", meta.track_num);
+        }
+
+        let mut segs = render_template(&tpl, &meta);
+        if is_cue_preserved && !orig_fname.is_empty() {
+            if let Some(last) = segs.last_mut() {
+                *last = sanitize_segment(&orig_fname);
+            }
+        }
 
         let mut dst = dest_root_unc.clone();
         for seg in &segs {
@@ -364,8 +803,7 @@ pub fn preview_move(
         let dst_disp = paths::display_path(&dst.to_string_lossy());
         let dst_key = dst_disp.to_lowercase();
 
-        if let Some(parent) = src.parent() {
-            let pkey = paths::display_path(&parent.to_string_lossy()).to_lowercase();
+        if !pkey.is_empty() {
             if let Some(dst_parent) = dst.parent() {
                 folder_dest_map
                     .entry(pkey)
@@ -375,8 +813,7 @@ pub fn preview_move(
 
         let (status, reason) = if paths::assert_writable(&src_disp).is_err() {
             ("blocked".into(), Some("Source is inside a protected read-only archive".into()))
-        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err()
-        {
+        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err() {
             (
                 "blocked".into(),
                 Some("Destination resolves outside the approved ingestion folder".into()),
@@ -385,9 +822,37 @@ pub fn preview_move(
             ("conflict".into(), Some("Target file already exists (will not overwrite)".into()))
         } else if !planned_dests.insert(dst_key) {
             ("conflict".into(), Some("Duplicate target path in this batch".into()))
+        } else if is_cue_preserved {
+            ("ready".into(), Some("CUE-linked filename preserved".into()))
         } else {
             ("ready".into(), None)
         };
+
+        // Advisory-only catalog duplicate/upgrade lookup (requires non-placeholder tags).
+        let (catalog_match, catalog_match_detail, existing_path, existing_codec) =
+            if status == "ready"
+                && meta.has_artist_tag
+                && meta.has_album_tag
+                && meta.has_title_tag
+            {
+                match catalog_index.and_then(|idx| {
+                    idx.lookup_advisory(
+                        &meta.artist,
+                        &meta.album_artist,
+                        &meta.album,
+                        &meta.title,
+                        meta.duration_ms,
+                        &meta.ext,
+                    )
+                }) {
+                    Some((kind, detail, path, codec)) => {
+                        (Some(kind), Some(detail), Some(path), codec)
+                    }
+                    None => (None, None, None, None),
+                }
+            } else {
+                (None, None, None, None)
+            };
 
         items.push(MovePreviewItem {
             source: src_disp,
@@ -396,6 +861,10 @@ pub fn preview_move(
             size_bytes,
             status,
             reason,
+            catalog_match,
+            catalog_match_detail,
+            existing_path,
+            existing_codec,
         });
     }
 
@@ -406,6 +875,7 @@ pub fn preview_move(
         let Some(fname) = comp.file_name().and_then(|n| n.to_str()) else { continue };
 
         let src_disp = paths::display_path(&comp.to_string_lossy());
+        let src_key = src_disp.to_lowercase();
         let size_bytes = fs::metadata(comp).map(|m| m.len()).unwrap_or(0);
         let dst = dst_dir.join(sanitize_segment(fname));
         let dst_disp = paths::display_path(&dst.to_string_lossy());
@@ -413,14 +883,15 @@ pub fn preview_move(
 
         let (status, reason) = if paths::assert_writable(&src_disp).is_err() {
             ("blocked".into(), Some("Source is inside a protected read-only archive".into()))
-        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err()
-        {
+        } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err() {
             (
                 "blocked".into(),
                 Some("Destination resolves outside the approved ingestion folder".into()),
             )
         } else if dst.exists() || !planned_dests.insert(dst_key) {
             ("conflict".into(), Some("Target companion file already exists".into()))
+        } else if let Some(warn) = cue_warnings.get(&src_key) {
+            ("ready".into(), Some(warn.clone()))
         } else {
             ("ready".into(), None)
         };
@@ -432,12 +903,24 @@ pub fn preview_move(
             size_bytes,
             status,
             reason,
+            catalog_match: None,
+            catalog_match_detail: None,
+            existing_path: None,
+            existing_codec: None,
         });
     }
 
     let ready_count = items.iter().filter(|i| i.status == "ready").count();
     let conflict_count = items.iter().filter(|i| i.status == "conflict").count();
     let blocked_count = items.iter().filter(|i| i.status == "blocked").count();
+    let duplicate_count = items
+        .iter()
+        .filter(|i| i.catalog_match.as_deref() == Some("duplicate"))
+        .count();
+    let upgrade_count = items
+        .iter()
+        .filter(|i| i.catalog_match.as_deref() == Some("upgrade"))
+        .count();
     let total_bytes = items
         .iter()
         .filter(|i| i.status == "ready")
@@ -451,6 +934,8 @@ pub fn preview_move(
         ready_count,
         conflict_count,
         blocked_count,
+        duplicate_count,
+        upgrade_count,
         total_bytes,
     })
 }
@@ -555,6 +1040,20 @@ fn stage_verify_and_publish(
     idx: usize,
     output_root: Option<&str>,
 ) -> Result<(u64, String), String> {
+    stage_verify_and_publish_with_progress(src_unc, dst_unc, op_short, idx, output_root, |_| {})
+}
+
+fn stage_verify_and_publish_with_progress<F>(
+    src_unc: &Path,
+    dst_unc: &Path,
+    op_short: &str,
+    idx: usize,
+    output_root: Option<&str>,
+    mut on_bytes: F,
+) -> Result<(u64, String), String>
+where
+    F: FnMut(u64),
+{
     let dst_parent = dst_unc
         .parent()
         .ok_or_else(|| "destination has no parent directory".to_string())?;
@@ -584,6 +1083,8 @@ fn stage_verify_and_publish(
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
         let mut copied = 0u64;
+        let mut last_emit_bytes = 0u64;
+        let mut last_emit_at = std::time::Instant::now();
         loop {
             let n = src_file
                 .read(&mut buf)
@@ -596,6 +1097,13 @@ fn stage_verify_and_publish(
                 .map_err(|e| format!("write staging: {e}"))?;
             hasher.update(&buf[..n]);
             copied += n as u64;
+            if copied.saturating_sub(last_emit_bytes) >= 2 * 1024 * 1024
+                && last_emit_at.elapsed() >= std::time::Duration::from_millis(80)
+            {
+                on_bytes(copied);
+                last_emit_bytes = copied;
+                last_emit_at = std::time::Instant::now();
+            }
         }
         stage_file
             .sync_all()
@@ -675,14 +1183,37 @@ fn create_dirs_tracking_owned(
     Ok(())
 }
 
+fn short_file_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
 /// Executes a failsafe, journaled move into the validated `ingest_root`.
+#[allow(dead_code)]
 pub fn execute_move(
     sources: &[String],
     ingest_root: &str,
     template: &str,
 ) -> Result<MoveExecuteResult, String> {
     let journal_dir = paths::move_journals_dir();
-    execute_move_with_journal_dir(sources, ingest_root, template, &journal_dir)
+    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, |_| {})
+}
+
+#[allow(dead_code)]
+pub fn execute_move_with_progress<F>(
+    sources: &[String],
+    ingest_root: &str,
+    template: &str,
+    on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
+    let journal_dir = paths::move_journals_dir();
+    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, on_progress)
 }
 
 pub fn execute_move_with_journal_dir(
@@ -691,78 +1222,312 @@ pub fn execute_move_with_journal_dir(
     template: &str,
     journal_dir: &Path,
 ) -> Result<MoveExecuteResult, String> {
-    let preview = preview_move(sources, ingest_root, template)?;
-    let dest_root_unc = paths::validate_ingest_root(ingest_root)?;
+    execute_move_with_journal_dir_progress(sources, ingest_root, template, journal_dir, |_| {})
+}
+
+pub fn execute_move_with_journal_dir_progress<F>(
+    sources: &[String],
+    ingest_root: &str,
+    template: &str,
+    journal_dir: &Path,
+    mut on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
     let op_id = uuid::Uuid::new_v4().to_string();
-    let op_short = &op_id[..8];
+    on_progress(MoveProgress {
+        phase: "planning".into(),
+        operation_id: Some(op_id.clone()),
+        current: 0,
+        total: 0,
+        moved: 0,
+        skipped: 0,
+        failed: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        current_file: None,
+        message: "Scanning source files & building move plan…".into(),
+    });
+
+    let preview = preview_move(sources, ingest_root, template)?;
+    let pre_skipped = preview.items.iter().filter(|it| it.status != "ready").count();
+    let approved_pairs: Vec<ApprovedMovePair> = preview
+        .items
+        .into_iter()
+        .filter(|it| it.status == "ready")
+        .map(|it| ApprovedMovePair {
+            source: it.source,
+            destination: it.destination,
+            is_companion: it.is_companion,
+            expected_size_bytes: Some(it.size_bytes),
+        })
+        .collect();
+
+    let mut res = execute_approved_move_with_journal_dir_progress(
+        &approved_pairs,
+        ingest_root,
+        journal_dir,
+        op_id,
+        None,
+        on_progress,
+    )?;
+    res.skipped += pre_skipped;
+    Ok(res)
+}
+
+pub fn execute_approved_move_with_progress<F>(
+    approved_pairs: &[ApprovedMovePair],
+    ingest_root: &str,
+    op_id: String,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
+    let journal_dir = paths::move_journals_dir();
+    execute_approved_move_with_journal_dir_progress(
+        approved_pairs,
+        ingest_root,
+        &journal_dir,
+        op_id,
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn execute_approved_move_with_journal_dir_progress<F>(
+    approved_pairs: &[ApprovedMovePair],
+    ingest_root: &str,
+    journal_dir: &Path,
+    op_id: String,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
+    let dest_root_unc = paths::validate_ingest_root(ingest_root)?;
+    let dest_root_clean = paths::display_path(&dest_root_unc.to_string_lossy());
+    let op_short = &op_id[..8.min(op_id.len())];
+
+    on_progress(MoveProgress {
+        phase: "planning".into(),
+        operation_id: Some(op_id.clone()),
+        current: 0,
+        total: approved_pairs.len(),
+        moved: 0,
+        skipped: 0,
+        failed: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        current_file: None,
+        message: "Validating approved move plan…".into(),
+    });
+
+    // Validate every approved source/destination pair strictly against the approved plan
+    // without replanning or scanning unapproved files.
+    let mut entries = Vec::with_capacity(approved_pairs.len());
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut seen_dests: HashSet<String> = HashSet::new();
+    let mut total_ready = 0usize;
+    let mut bytes_total = 0u64;
+
+    for pair in approved_pairs {
+        let from_disp = paths::display_path(&pair.source);
+        let to_disp = paths::display_path(&pair.destination);
+        let src_key = from_disp.to_lowercase();
+        let dst_key = to_disp.to_lowercase();
+        let src_unc = paths::to_unc_path(&from_disp);
+        let dst_unc = paths::to_unc_path(&to_disp);
+
+        let (phase, detail, size_bytes) = if !seen_sources.insert(src_key) {
+            (
+                JournalPhase::Skipped,
+                Some("Duplicate source entry in approved batch".into()),
+                0,
+            )
+        } else if !seen_dests.insert(dst_key) {
+            (
+                JournalPhase::Skipped,
+                Some("Duplicate target path in approved batch".into()),
+                0,
+            )
+        } else if let Err(e) = paths::assert_writable(&from_disp) {
+            (JournalPhase::Skipped, Some(e), 0)
+        } else if let Err(e) = paths::assert_move_destination(&to_disp, &dest_root_clean) {
+            (JournalPhase::Skipped, Some(e), 0)
+        } else if !paths::is_inside_root(&to_disp, &dest_root_clean) {
+            (
+                JournalPhase::Skipped,
+                Some("Destination escaped ingestion root".into()),
+                0,
+            )
+        } else if !src_unc.exists() || !src_unc.is_file() {
+            (
+                JournalPhase::Skipped,
+                Some("Source file no longer exists since preview".into()),
+                0,
+            )
+        } else if dst_unc.exists() {
+            (
+                JournalPhase::Skipped,
+                Some("Target file already exists (will not overwrite)".into()),
+                0,
+            )
+        } else {
+            match fs::metadata(&src_unc) {
+                Ok(meta) => {
+                    let cur_len = meta.len();
+                    if let Some(exp) = pair.expected_size_bytes {
+                        if cur_len != exp {
+                            (
+                                JournalPhase::Skipped,
+                                Some("Source file size changed since preview".into()),
+                                cur_len,
+                            )
+                        } else {
+                            total_ready += 1;
+                            bytes_total = bytes_total.saturating_add(cur_len);
+                            (JournalPhase::Planned, None, cur_len)
+                        }
+                    } else {
+                        total_ready += 1;
+                        bytes_total = bytes_total.saturating_add(cur_len);
+                        (JournalPhase::Planned, None, cur_len)
+                    }
+                }
+                Err(e) => (
+                    JournalPhase::Skipped,
+                    Some(format!("Could not stat source file: {e}")),
+                    0,
+                ),
+            }
+        };
+
+        entries.push(JournalEntry {
+            from: from_disp,
+            to: to_disp,
+            is_companion: pair.is_companion,
+            size_bytes,
+            blake3: None,
+            phase,
+            detail,
+        });
+    }
 
     let mut journal = MoveJournal {
         version: 1,
         operation_id: op_id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        ingest_root: preview.destination_root.clone(),
+        ingest_root: dest_root_clean.clone(),
         created_dirs: Vec::new(),
-        entries: preview
-            .items
-            .iter()
-            .map(|it| JournalEntry {
-                from: it.source.clone(),
-                to: it.destination.clone(),
-                is_companion: it.is_companion,
-                size_bytes: it.size_bytes,
-                blake3: None,
-                phase: if it.status == "ready" {
-                    JournalPhase::Planned
-                } else {
-                    JournalPhase::Skipped
-                },
-                detail: it.reason.clone(),
-            })
-            .collect(),
+        entries,
     };
     persist_journal(journal_dir, &journal)?;
 
     let mut moved = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut processed_ready = 0usize;
+    let mut bytes_completed = 0u64;
     let mut moved_pairs = Vec::new();
     let mut locked_sources = Vec::new();
     let mut errors = Vec::new();
     let mut candidate_src_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut owned_dst_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut cancelled = false;
+    let mut recovery_needed = false;
 
     for idx in 0..journal.entries.len() {
         if journal.entries[idx].phase != JournalPhase::Planned {
             skipped += 1;
+            if let Some(ref reason) = journal.entries[idx].detail {
+                errors.push(format!("{}: {reason}", journal.entries[idx].from));
+            }
             continue;
         }
+
+        // Safe between-file cancel: check ONLY before starting the next file so no
+        // publish/unlink pair is ever interrupted mid-flight.
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            cancelled = true;
+            for rem in idx..journal.entries.len() {
+                if journal.entries[rem].phase == JournalPhase::Planned {
+                    journal.entries[rem].phase = JournalPhase::Skipped;
+                    journal.entries[rem].detail = Some("Cancelled by user".into());
+                    skipped += 1;
+                } else if journal.entries[rem].phase == JournalPhase::Skipped {
+                    skipped += 1;
+                }
+            }
+            if let Err(e) = persist_journal(journal_dir, &journal) {
+                recovery_needed = true;
+                errors.push(format!("journal write failed during cancel: {e}"));
+            }
+            break;
+        }
+
+        processed_ready += 1;
         let from_str = journal.entries[idx].from.clone();
         let to_str = journal.entries[idx].to.clone();
+        let planned_size = journal.entries[idx].size_bytes;
+        let file_label = short_file_label(&from_str);
+
+        on_progress(MoveProgress {
+            phase: "moving".into(),
+            operation_id: Some(op_id.clone()),
+            current: processed_ready,
+            total: total_ready,
+            moved,
+            skipped,
+            failed,
+            bytes_done: bytes_completed,
+            bytes_total,
+            current_file: Some(file_label.clone()),
+            message: format!("Moving {processed_ready}/{total_ready}: {file_label}"),
+        });
 
         // Re-verify BOTH source and destination boundaries at execution time.
         if let Err(e) = paths::assert_writable(&from_str) {
             journal.entries[idx].phase = JournalPhase::Skipped;
             journal.entries[idx].detail = Some(e.clone());
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
             errors.push(format!("{from_str}: {e}"));
-            let _ = persist_journal(journal_dir, &journal);
+            if let Err(je) = persist_journal(journal_dir, &journal) {
+                recovery_needed = true;
+                errors.push(format!("journal write failed for {from_str}: {je}"));
+                break;
+            }
             continue;
         }
-        if let Err(e) = paths::assert_move_destination(&to_str, &preview.destination_root) {
+        if let Err(e) = paths::assert_move_destination(&to_str, &dest_root_clean) {
             journal.entries[idx].phase = JournalPhase::Skipped;
             journal.entries[idx].detail = Some(e.clone());
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
             errors.push(format!("{to_str}: {e}"));
-            let _ = persist_journal(journal_dir, &journal);
+            if let Err(je) = persist_journal(journal_dir, &journal) {
+                recovery_needed = true;
+                errors.push(format!("journal write failed for {to_str}: {je}"));
+                break;
+            }
             continue;
         }
-        if !paths::is_inside_root(&to_str, &preview.destination_root) {
+        if !paths::is_inside_root(&to_str, &dest_root_clean) {
             let msg = "destination escaped ingestion root".to_string();
             journal.entries[idx].phase = JournalPhase::Skipped;
             journal.entries[idx].detail = Some(msg.clone());
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
             errors.push(format!("{to_str}: {msg}"));
-            let _ = persist_journal(journal_dir, &journal);
+            if let Err(je) = persist_journal(journal_dir, &journal) {
+                recovery_needed = true;
+                errors.push(format!("journal write failed for {to_str}: {je}"));
+                break;
+            }
             continue;
         }
 
@@ -775,22 +1540,52 @@ pub fn execute_move_with_journal_dir(
                 journal.entries[idx].phase = JournalPhase::Failed;
                 journal.entries[idx].detail = Some(e.clone());
                 failed += 1;
+                bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
                 errors.push(format!("mkdir {to_str}: {e}"));
-                let _ = persist_journal(journal_dir, &journal);
+                if let Err(je) = persist_journal(journal_dir, &journal) {
+                    recovery_needed = true;
+                    errors.push(format!("journal write failed after mkdir error: {je}"));
+                    break;
+                }
                 continue;
             }
             journal.created_dirs = owned_dst_dirs.iter().cloned().collect();
         }
 
-        let (verified_len, digest) = match stage_verify_and_publish(&src_unc, &dst_unc, op_short, idx, Some(ingest_root))
-        {
+        let (verified_len, digest) = match stage_verify_and_publish_with_progress(
+            &src_unc,
+            &dst_unc,
+            op_short,
+            idx,
+            Some(ingest_root),
+            |copied_in_file| {
+                on_progress(MoveProgress {
+                    phase: "moving".into(),
+                    operation_id: Some(op_id.clone()),
+                    current: processed_ready,
+                    total: total_ready,
+                    moved,
+                    skipped,
+                    failed,
+                    bytes_done: bytes_completed.saturating_add(copied_in_file).min(bytes_total),
+                    bytes_total,
+                    current_file: Some(file_label.clone()),
+                    message: format!("Copying {processed_ready}/{total_ready}: {file_label}"),
+                });
+            },
+        ) {
             Ok(v) => v,
             Err(e) => {
                 journal.entries[idx].phase = JournalPhase::Failed;
                 journal.entries[idx].detail = Some(e.clone());
                 failed += 1;
+                bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
                 errors.push(format!("{from_str}: {e}"));
-                let _ = persist_journal(journal_dir, &journal);
+                if let Err(je) = persist_journal(journal_dir, &journal) {
+                    recovery_needed = true;
+                    errors.push(format!("journal write failed after publish error: {je}"));
+                    break;
+                }
                 continue;
             }
         };
@@ -801,9 +1596,13 @@ pub fn execute_move_with_journal_dir(
         journal.entries[idx].phase = JournalPhase::Published;
         journal.entries[idx].detail = None;
         if let Err(e) = persist_journal(journal_dir, &journal) {
+            recovery_needed = true;
             failed += 1;
-            errors.push(format!("journal write failed after publish for {to_str}: {e}"));
-            continue;
+            bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
+            errors.push(format!(
+                "journal write failed after publish for {to_str} (source left intact; recovery needed): {e}"
+            ));
+            break;
         }
 
         // Remove verified source. If locked, record explicit recoverable SourceLocked state.
@@ -812,29 +1611,71 @@ pub fn execute_move_with_journal_dir(
             journal.entries[idx].phase = JournalPhase::SourceLocked;
             journal.entries[idx].detail = Some(msg.clone());
             failed += 1;
+            bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
             locked_sources.push(MovedPair {
                 from: from_str.clone(),
                 to: to_str.clone(),
             });
             errors.push(format!("{from_str}: {msg}"));
-            let _ = persist_journal(journal_dir, &journal);
+            if let Err(je) = persist_journal(journal_dir, &journal) {
+                recovery_needed = true;
+                errors.push(format!(
+                    "journal write failed after SourceLocked for {to_str} (recovery needed): {je}"
+                ));
+                break;
+            }
             continue;
         }
 
         journal.entries[idx].phase = JournalPhase::Completed;
-        let _ = persist_journal(journal_dir, &journal);
-
         moved += 1;
+        bytes_completed = bytes_completed.saturating_add(planned_size).min(bytes_total);
         moved_pairs.push(MovedPair {
             from: from_str,
-            to: to_str,
+            to: to_str.clone(),
         });
         if let Some(p) = src_unc.parent() {
             candidate_src_dirs.insert(p.to_path_buf());
         }
+        if let Err(je) = persist_journal(journal_dir, &journal) {
+            recovery_needed = true;
+            errors.push(format!(
+                "journal write failed after completing {to_str} (recovery needed): {je}"
+            ));
+            break;
+        }
+
+        on_progress(MoveProgress {
+            phase: "moving".into(),
+            operation_id: Some(op_id.clone()),
+            current: processed_ready,
+            total: total_ready,
+            moved,
+            skipped,
+            failed,
+            bytes_done: bytes_completed,
+            bytes_total,
+            current_file: Some(file_label),
+            message: format!("Moved {moved}/{total_ready} files"),
+        });
     }
 
     // Prune empty source directories deepest-first (only if writable & actually empty).
+    if !candidate_src_dirs.is_empty() {
+        on_progress(MoveProgress {
+            phase: "pruning".into(),
+            operation_id: Some(op_id.clone()),
+            current: processed_ready,
+            total: total_ready,
+            moved,
+            skipped,
+            failed,
+            bytes_done: bytes_completed,
+            bytes_total,
+            current_file: None,
+            message: "Cleaning up empty source folders…".into(),
+        });
+    }
     let mut dirs_vec: Vec<PathBuf> = candidate_src_dirs.into_iter().collect();
     dirs_vec.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
     let mut pruned_dirs = 0usize;
@@ -848,8 +1689,49 @@ pub fn execute_move_with_journal_dir(
         }
     }
 
+    // Emit exactly one terminal progress event AFTER final journal persistence & pruning.
+    let (terminal_phase, terminal_msg) = if recovery_needed {
+        (
+            "error",
+            format!(
+                "Stopped due to journal error after moving {moved} file{} (recovery needed)",
+                if moved == 1 { "" } else { "s" }
+            ),
+        )
+    } else if cancelled {
+        (
+            "cancelled",
+            format!(
+                "Cancelled after moving {moved} file{} ({skipped} skipped, {failed} failed)",
+                if moved == 1 { "" } else { "s" }
+            ),
+        )
+    } else {
+        (
+            "done",
+            format!(
+                "Moved {moved} file{} ({skipped} skipped, {failed} failed)",
+                if moved == 1 { "" } else { "s" }
+            ),
+        )
+    };
+
+    on_progress(MoveProgress {
+        phase: terminal_phase.into(),
+        operation_id: Some(op_id.clone()),
+        current: processed_ready,
+        total: total_ready,
+        moved,
+        skipped,
+        failed,
+        bytes_done: bytes_completed,
+        bytes_total,
+        current_file: None,
+        message: terminal_msg,
+    });
+
     Ok(MoveExecuteResult {
-        undo_available: !paths::is_read_only_root(ingest_root),
+        undo_available: !paths::is_read_only_root(ingest_root) && moved > 0,
         operation_id: op_id,
         moved,
         skipped,
@@ -858,27 +1740,66 @@ pub fn execute_move_with_journal_dir(
         moved_pairs,
         locked_sources,
         errors,
+        cancelled,
+        recovery_needed,
     })
 }
 
 /// Reverses a previous `execute_move` operation strictly by its server-issued `operation_id`.
 /// Verifies recorded `blake3` + byte length before restoring each file and prunes only
 /// verified operation-created directories.
+#[allow(dead_code)]
 pub fn undo_move_by_id(operation_id: &str) -> Result<MoveExecuteResult, String> {
     let journal_dir = paths::move_journals_dir();
-    undo_move_by_id_with_journal_dir(operation_id, &journal_dir)
+    undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, |_| {})
+}
+
+pub fn undo_move_by_id_with_progress<F>(
+    operation_id: &str,
+    on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
+    let journal_dir = paths::move_journals_dir();
+    undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, on_progress)
 }
 
 pub fn undo_move_by_id_with_journal_dir(
     operation_id: &str,
     journal_dir: &Path,
 ) -> Result<MoveExecuteResult, String> {
+    undo_move_by_id_with_journal_dir_progress(operation_id, journal_dir, |_| {})
+}
+
+pub fn undo_move_by_id_with_journal_dir_progress<F>(
+    operation_id: &str,
+    journal_dir: &Path,
+    mut on_progress: F,
+) -> Result<MoveExecuteResult, String>
+where
+    F: FnMut(MoveProgress),
+{
     let mut journal = load_journal(journal_dir, operation_id)?;
     let op_short = &journal.operation_id[..8.min(journal.operation_id.len())];
+
+    let total_undo = journal
+        .entries
+        .iter()
+        .filter(|e| e.phase == JournalPhase::Completed)
+        .count();
+    let bytes_total: u64 = journal
+        .entries
+        .iter()
+        .filter(|e| e.phase == JournalPhase::Completed)
+        .map(|e| e.size_bytes)
+        .sum();
 
     let mut moved = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut processed = 0usize;
+    let mut bytes_completed = 0u64;
     let mut moved_pairs = Vec::new();
     let mut locked_sources = Vec::new();
     let mut errors = Vec::new();
@@ -887,24 +1808,43 @@ pub fn undo_move_by_id_with_journal_dir(
         if journal.entries[idx].phase != JournalPhase::Completed {
             continue;
         }
+        processed += 1;
         let from_str = journal.entries[idx].from.clone();
         let to_str = journal.entries[idx].to.clone();
         let expected_len = journal.entries[idx].size_bytes;
         let expected_hash = journal.entries[idx].blake3.clone();
+        let file_label = short_file_label(&to_str);
+
+        on_progress(MoveProgress {
+            phase: "undoing".into(),
+            operation_id: Some(journal.operation_id.clone()),
+            current: processed,
+            total: total_undo,
+            moved,
+            skipped,
+            failed,
+            bytes_done: bytes_completed,
+            bytes_total,
+            current_file: Some(file_label.clone()),
+            message: format!("Restoring {processed}/{total_undo}: {file_label}"),
+        });
 
         // Both original source and moved destination MUST be writable (never touch read-only archives).
         if let Err(e) = paths::assert_writable(&from_str) {
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("{from_str}: {e}"));
             continue;
         }
         if let Err(e) = paths::assert_writable(&to_str) {
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("{to_str}: {e}"));
             continue;
         }
         if !paths::is_inside_root(&to_str, &journal.ingest_root) {
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("{to_str}: outside recorded ingestion root"));
             continue;
         }
@@ -914,11 +1854,13 @@ pub fn undo_move_by_id_with_journal_dir(
 
         if !to_unc.exists() {
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("{to_str}: file no longer exists"));
             continue;
         }
         if from_unc.exists() {
             skipped += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("{from_str}: original path already occupied"));
             continue;
         }
@@ -930,6 +1872,7 @@ pub fn undo_move_by_id_with_journal_dir(
                     || expected_hash.as_deref() != Some(actual_hash.as_str())
                 {
                     skipped += 1;
+                    bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
                     errors.push(format!(
                         "{to_str}: file content changed since move (refusing to undo)"
                     ));
@@ -938,6 +1881,7 @@ pub fn undo_move_by_id_with_journal_dir(
             }
             Err(e) => {
                 failed += 1;
+                bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
                 errors.push(format!("verify {to_str}: {e}"));
                 continue;
             }
@@ -947,24 +1891,49 @@ pub fn undo_move_by_id_with_journal_dir(
             let p_disp = paths::display_path(&parent.to_string_lossy());
             if let Err(e) = paths::assert_writable(&p_disp) {
                 skipped += 1;
+                bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
                 errors.push(format!("{from_str}: {e}"));
                 continue;
             }
             if let Err(e) = fs::create_dir_all(parent) {
                 failed += 1;
+                bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
                 errors.push(format!("mkdir {from_str}: {e}"));
                 continue;
             }
         }
 
-        if let Err(e) = stage_verify_and_publish(&to_unc, &from_unc, op_short, idx, None) {
+        if let Err(e) = stage_verify_and_publish_with_progress(
+            &to_unc,
+            &from_unc,
+            op_short,
+            idx,
+            None,
+            |copied_in_file| {
+                on_progress(MoveProgress {
+                    phase: "undoing".into(),
+                    operation_id: Some(journal.operation_id.clone()),
+                    current: processed,
+                    total: total_undo,
+                    moved,
+                    skipped,
+                    failed,
+                    bytes_done: bytes_completed.saturating_add(copied_in_file).min(bytes_total),
+                    bytes_total,
+                    current_file: Some(file_label.clone()),
+                    message: format!("Restoring {processed}/{total_undo}: {file_label}"),
+                });
+            },
+        ) {
             failed += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             errors.push(format!("restore {from_str}: {e}"));
             continue;
         }
 
         if let Err(e) = fs::remove_file(&to_unc) {
             failed += 1;
+            bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
             locked_sources.push(MovedPair {
                 from: to_str.clone(),
                 to: from_str.clone(),
@@ -976,6 +1945,7 @@ pub fn undo_move_by_id_with_journal_dir(
         journal.entries[idx].phase = JournalPhase::Undone;
         let _ = persist_journal(journal_dir, &journal);
         moved += 1;
+        bytes_completed = bytes_completed.saturating_add(expected_len).min(bytes_total);
         moved_pairs.push(MovedPair {
             from: to_str,
             to: from_str,
@@ -1002,6 +1972,20 @@ pub fn undo_move_by_id_with_journal_dir(
         }
     }
 
+    on_progress(MoveProgress {
+        phase: "done".into(),
+        operation_id: Some(journal.operation_id.clone()),
+        current: total_undo,
+        total: total_undo,
+        moved,
+        skipped,
+        failed,
+        bytes_done: bytes_total,
+        bytes_total,
+        current_file: None,
+        message: format!("Restored {moved} file{}", if moved == 1 { "" } else { "s" }),
+    });
+
     Ok(MoveExecuteResult {
         undo_available: false,
         operation_id: journal.operation_id,
@@ -1012,6 +1996,8 @@ pub fn undo_move_by_id_with_journal_dir(
         moved_pairs,
         locked_sources,
         errors,
+        cancelled: false,
+        recovery_needed: false,
     })
 }
 
@@ -1037,12 +2023,20 @@ mod tests {
             disc: "".into(),
             filename: "01 Recovery".into(),
             ext: "flac".into(),
+            ..TrackMeta::default()
         };
         let segs = render_template(DEFAULT_MOVE_TEMPLATE, &m);
         assert_eq!(segs, vec!["2814", "Rain_ Temple_", "01 - Recovery.flac"]);
 
         let segs_year = render_template("{artist}/[{year}] {album}/{track_num} - {title}", &m);
         assert_eq!(segs_year, vec!["2814", "Rain_ Temple_", "01 - Recovery.flac"]);
+
+        // NTFS 255 UTF-16 code-unit component limit & Windows reserved device names.
+        let zalgo = format!("A{}", "\u{0301}".repeat(300));
+        let sanitized = sanitize_segment(&zalgo);
+        assert!(sanitized.encode_utf16().count() <= 180);
+        assert_eq!(sanitize_segment("CON"), "CON_");
+        assert_eq!(sanitize_segment("nul."), "nul_");
     }
 
     #[test]
@@ -1229,6 +2223,7 @@ mod tests {
         .unwrap();
         assert_eq!(res.moved, 0);
         assert_eq!(res.failed, 1);
+        assert!(!res.undo_available, "locked-only move must not advertise undo");
         assert_eq!(res.locked_sources.len(), 1);
         // Both published copy and locked source must remain intact!
         assert!(src_audio.exists());
@@ -1238,6 +2233,442 @@ mod tests {
         assert_eq!(journal.entries[0].phase, JournalPhase::SourceLocked);
 
         drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_and_undo_emit_progress_updates() {
+        let root = test_root("move_progress");
+        let src_dir = root.join("Incoming").join("Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        fs::write(src_dir.join("01 Track A.flac"), b"aaaa-12345").unwrap();
+        fs::write(src_dir.join("02 Track B.flac"), b"bbbb-67890-extra").unwrap();
+
+        let mut events = Vec::new();
+        let res = execute_move_with_journal_dir_progress(
+            &[src_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+            &journal_dir,
+            |p| events.push(p),
+        )
+        .unwrap();
+        assert_eq!(res.moved, 2);
+        assert!(events.iter().any(|e| e.phase == "planning"));
+        assert!(events.iter().any(|e| e.phase == "moving" && e.total == 2));
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, "done");
+        assert_eq!(last.moved, 2);
+        assert_eq!(last.bytes_done, last.bytes_total);
+        assert!(last.bytes_total > 0);
+
+        let mut undo_events = Vec::new();
+        let undone = undo_move_by_id_with_journal_dir_progress(
+            &res.operation_id,
+            &journal_dir,
+            |p| undo_events.push(p),
+        )
+        .unwrap();
+        assert_eq!(undone.moved, 2);
+        assert!(undo_events.iter().any(|e| e.phase == "undoing" && e.total == 2));
+        assert_eq!(undo_events.last().unwrap().phase, "done");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_before_first_moves_nothing_and_disables_undo() {
+        let root = test_root("cancel_before_first");
+        let src_dir = root.join("Incoming").join("Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        let src_a = src_dir.join("01 A.flac");
+        let src_b = src_dir.join("02 B.flac");
+        fs::write(&src_a, b"aaaa").unwrap();
+        fs::write(&src_b, b"bbbb").unwrap();
+
+        let preview = preview_move(
+            &[src_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+        )
+        .unwrap();
+        let pairs: Vec<ApprovedMovePair> = preview
+            .items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| ApprovedMovePair {
+                source: i.source.clone(),
+                destination: i.destination.clone(),
+                is_companion: i.is_companion,
+                expected_size_bytes: Some(i.size_bytes),
+            })
+            .collect();
+
+        let cancel = AtomicBool::new(true);
+        let mut events = Vec::new();
+        let res = execute_approved_move_with_journal_dir_progress(
+            &pairs,
+            &ingest_dir.to_string_lossy(),
+            &journal_dir,
+            uuid::Uuid::new_v4().to_string(),
+            Some(&cancel),
+            |p| events.push(p),
+        )
+        .unwrap();
+
+        assert!(res.cancelled);
+        assert!(!res.recovery_needed);
+        assert_eq!(res.moved, 0);
+        assert_eq!(res.skipped, 2);
+        assert!(!res.undo_available);
+        assert!(src_a.exists() && src_b.exists());
+        assert_eq!(events.last().unwrap().phase, "cancelled");
+        let terminal_count = events
+            .iter()
+            .filter(|e| matches!(e.phase.as_str(), "done" | "cancelled" | "error"))
+            .count();
+        assert_eq!(terminal_count, 1);
+
+        let journal = load_journal(&journal_dir, &res.operation_id).unwrap();
+        assert!(journal.entries.iter().all(|e| e.phase == JournalPhase::Skipped));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_mid_batch_preserves_partial_journal_and_allows_undo() {
+        let root = test_root("cancel_mid_batch");
+        let src_dir = root.join("Incoming").join("Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        let src_a = src_dir.join("01 A.flac");
+        let src_b = src_dir.join("02 B.flac");
+        fs::write(&src_a, b"track-one-bytes").unwrap();
+        fs::write(&src_b, b"track-two-bytes").unwrap();
+
+        let preview = preview_move(
+            &[src_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+        )
+        .unwrap();
+        let pairs: Vec<ApprovedMovePair> = preview
+            .items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| ApprovedMovePair {
+                source: i.source.clone(),
+                destination: i.destination.clone(),
+                is_companion: i.is_companion,
+                expected_size_bytes: Some(i.size_bytes),
+            })
+            .collect();
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let res = execute_approved_move_with_journal_dir_progress(
+            &pairs,
+            &ingest_dir.to_string_lossy(),
+            &journal_dir,
+            uuid::Uuid::new_v4().to_string(),
+            Some(&cancel),
+            |p| {
+                if p.moved == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(p);
+            },
+        )
+        .unwrap();
+
+        assert!(res.cancelled);
+        assert!(!res.recovery_needed);
+        assert_eq!(res.moved, 1);
+        assert_eq!(res.skipped, 1);
+        assert!(res.undo_available);
+        assert!(!src_a.exists());
+        assert!(src_b.exists());
+        assert!(src_dir.exists(), "non-empty source dir must not be pruned");
+        assert_eq!(events.last().unwrap().phase, "cancelled");
+
+        let journal = load_journal(&journal_dir, &res.operation_id).unwrap();
+        assert_eq!(journal.entries[0].phase, JournalPhase::Completed);
+        assert_eq!(journal.entries[1].phase, JournalPhase::Skipped);
+
+        // Undo must restore the 1 completed file cleanly without touching the untouched 2nd file.
+        let undone = undo_move_by_id_with_journal_dir(&res.operation_id, &journal_dir).unwrap();
+        assert_eq!(undone.moved, 1);
+        assert!(src_a.exists());
+        assert!(src_b.exists());
+        assert_eq!(fs::read(&src_a).unwrap(), b"track-one-bytes");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approved_pairs_ignore_unapproved_new_files_and_skip_stale_size() {
+        let root = test_root("approved_parity");
+        let src_dir = root.join("Incoming").join("Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        let src_a = src_dir.join("01 A.flac");
+        let src_b = src_dir.join("02 B.flac");
+        fs::write(&src_a, b"good-bytes").unwrap();
+        fs::write(&src_b, b"stale-bytes").unwrap();
+
+        let preview = preview_move(
+            &[src_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+        )
+        .unwrap();
+        let pairs: Vec<ApprovedMovePair> = preview
+            .items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| ApprovedMovePair {
+                source: i.source.clone(),
+                destination: i.destination.clone(),
+                is_companion: i.is_companion,
+                expected_size_bytes: Some(i.size_bytes),
+            })
+            .collect();
+
+        // After preview: a new unapproved file appears AND src_b changes size.
+        let unapproved = src_dir.join("03 Surprise.flac");
+        fs::write(&unapproved, b"not-approved").unwrap();
+        fs::write(&src_b, b"mutated-longer-bytes-after-preview").unwrap();
+
+        let res = execute_approved_move_with_journal_dir_progress(
+            &pairs,
+            &ingest_dir.to_string_lossy(),
+            &journal_dir,
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.moved, 1);
+        assert_eq!(res.skipped, 1);
+        assert!(!src_a.exists());
+        assert!(src_b.exists(), "stale file whose size changed must be skipped");
+        assert!(unapproved.exists(), "unapproved file added after preview must not be moved");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_write_failure_after_publish_stops_and_flags_recovery_needed() {
+        let root = test_root("journal_fail");
+        let src_dir = root.join("Incoming").join("Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        let src_a = src_dir.join("01 A.flac");
+        let src_b = src_dir.join("02 B.flac");
+        fs::write(&src_a, b"first-bytes").unwrap();
+        fs::write(&src_b, b"second-bytes").unwrap();
+
+        let preview = preview_move(
+            &[src_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            DEFAULT_MOVE_TEMPLATE,
+        )
+        .unwrap();
+        let pairs: Vec<ApprovedMovePair> = preview
+            .items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| ApprovedMovePair {
+                source: i.source.clone(),
+                destination: i.destination.clone(),
+                is_companion: i.is_companion,
+                expected_size_bytes: Some(i.size_bytes),
+            })
+            .collect();
+
+        // Replace journal_dir with a regular file after the initial planning write so the
+        // post-publish journal write fails deterministically.
+        let mut broke_journal = false;
+        let journal_dir_clone = journal_dir.clone();
+        let mut events = Vec::new();
+        let res = execute_approved_move_with_journal_dir_progress(
+            &pairs,
+            &ingest_dir.to_string_lossy(),
+            &journal_dir,
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            |p| {
+                if !broke_journal && p.phase == "moving" && p.current == 1 {
+                    broke_journal = true;
+                    let _ = fs::remove_dir_all(&journal_dir_clone);
+                    let _ = fs::write(&journal_dir_clone, b"not-a-dir");
+                }
+                events.push(p);
+            },
+        )
+        .unwrap();
+
+        assert!(res.recovery_needed);
+        assert_eq!(res.failed, 1);
+        assert!(src_a.exists(), "source must remain intact when Published journal fails");
+        assert!(src_b.exists(), "loop must halt before touching remaining files");
+        assert_eq!(events.last().unwrap().phase, "error");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_advisory_distinguishes_duplicate_upgrade_m4a_ambiguity_and_duration() {
+        let idx = CatalogDuplicateIndex::from_entries(vec![
+            CatalogTrackEntry {
+                path: r"D:\Music\Artist\Album\01 Track.mp3".into(),
+                artist: "Artist".into(),
+                album_artist: None,
+                album: "Album".into(),
+                title: "Track One".into(),
+                codec: Some("mp3".into()),
+                duration_ms: Some(180_000),
+            },
+            CatalogTrackEntry {
+                path: r"D:\Music\Artist\Album\02 Track.flac".into(),
+                artist: "Artist".into(),
+                album_artist: None,
+                album: "Album".into(),
+                title: "Track Two".into(),
+                codec: Some("flac".into()),
+                duration_ms: Some(200_000),
+            },
+            CatalogTrackEntry {
+                path: r"D:\Music\Artist\Album\03 Track.m4a".into(),
+                artist: "Artist".into(),
+                album_artist: None,
+                album: "Album".into(),
+                title: "Track Three".into(),
+                codec: Some("m4a".into()),
+                duration_ms: Some(210_000),
+            },
+            // Ambiguous: two different paths for same metadata.
+            CatalogTrackEntry {
+                path: r"D:\Music\Artist\Dup\01 Intro.flac".into(),
+                artist: "Artist".into(),
+                album_artist: None,
+                album: "Dup".into(),
+                title: "Intro".into(),
+                codec: Some("flac".into()),
+                duration_ms: Some(60_000),
+            },
+            CatalogTrackEntry {
+                path: r"D:\Music\Artist\Dup Deluxe\01 Intro.flac".into(),
+                artist: "Artist".into(),
+                album_artist: None,
+                album: "Dup".into(),
+                title: "Intro".into(),
+                codec: Some("flac".into()),
+                duration_ms: Some(60_000),
+            },
+        ]);
+
+        // Lossy MP3 -> FLAC is flagged as advisory upgrade.
+        let up = idx
+            .lookup_advisory("Artist", "Artist", "Album", "Track One", Some(181_500), "flac")
+            .expect("should match MP3 -> FLAC upgrade");
+        assert_eq!(up.0, "upgrade");
+
+        // Same-quality FLAC -> FLAC is flagged as advisory duplicate.
+        let dup = idx
+            .lookup_advisory("Artist", "Artist", "Album", "Track Two", Some(200_000), "flac")
+            .expect("should match FLAC duplicate");
+        assert_eq!(dup.0, "duplicate");
+
+        // .m4a container is ambiguous (could be ALAC) -> never blindly flagged as lossy->FLAC upgrade.
+        let m4a = idx
+            .lookup_advisory("Artist", "Artist", "Album", "Track Three", Some(210_000), "flac")
+            .expect("should match .m4a entry");
+        assert_eq!(m4a.0, "duplicate");
+
+        // Duration mismatch (>4s) must NOT match.
+        assert!(idx
+            .lookup_advisory("Artist", "Artist", "Album", "Track One", Some(195_000), "flac")
+            .is_none());
+
+        // Ambiguous >1 distinct catalog entries must NOT match.
+        assert!(idx
+            .lookup_advisory("Artist", "Artist", "Dup", "Intro", Some(60_000), "flac")
+            .is_none());
+    }
+
+    #[test]
+    fn cue_same_folder_preserves_audio_filename_and_flags_unsupported_relative_cue() {
+        let root = test_root("cue_preserve");
+        let ok_dir = root.join("GoodCue");
+        let bad_dir = root.join("BadCue");
+        let ingest_dir = root.join("Ingest");
+        fs::create_dir_all(&ok_dir).unwrap();
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        fs::write(ok_dir.join("AlbumImage.flac"), b"fake-image-flac").unwrap();
+        fs::write(
+            ok_dir.join("AlbumImage.cue"),
+            "PERFORMER \"Test\"\nFILE \"AlbumImage.flac\" WAVE\n  TRACK 01 AUDIO\n",
+        )
+        .unwrap();
+
+        fs::write(bad_dir.join("image.flac"), b"fake-bad-flac").unwrap();
+        fs::write(
+            bad_dir.join("bad.cue"),
+            "FILE \"CD1\\image.flac\" WAVE\n  TRACK 01 AUDIO\n",
+        )
+        .unwrap();
+
+        let prev_ok = preview_move(
+            &[ok_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            "{artist}/{album}/{track_num} - {title}",
+        )
+        .unwrap();
+        let audio_ok = prev_ok.items.iter().find(|i| !i.is_companion).unwrap();
+        assert!(
+            audio_ok.destination.ends_with("AlbumImage.flac"),
+            "CUE-linked audio must preserve original filename, got {}",
+            audio_ok.destination
+        );
+        assert_eq!(audio_ok.reason.as_deref(), Some("CUE-linked filename preserved"));
+
+        let prev_bad = preview_move(
+            &[bad_dir.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            "{artist}/{album}/{track_num} - {title}",
+        )
+        .unwrap();
+        let cue_bad = prev_bad.items.iter().find(|i| i.is_companion).unwrap();
+        assert!(
+            cue_bad
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("relative or external path")),
+            "unsupported CUE directive must surface warning, got {:?}",
+            cue_bad.reason
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

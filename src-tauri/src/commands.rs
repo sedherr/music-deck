@@ -37,6 +37,7 @@ pub struct AppState {
     pub path_index: Mutex<Option<std::collections::HashMap<String, String>>>,
     pub external_tracks: Mutex<std::collections::HashMap<String, Track>>,
     pub radio_intent_gen: AtomicU64,
+    pub active_move: Mutex<Option<(String, Arc<AtomicBool>)>>,
 }
 
 impl AppState {
@@ -53,6 +54,7 @@ impl AppState {
             path_index: Mutex::new(None),
             external_tracks: Mutex::new(std::collections::HashMap::new()),
             radio_intent_gen: AtomicU64::new(0),
+            active_move: Mutex::new(None),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -1318,7 +1320,20 @@ pub async fn geodesic(
 #[tauri::command]
 pub async fn core_sync(state: State<'_, AppState>) -> R<Value> {
     let core = state.core.clone();
+    core.ensure_daemon_running().await;
     core.sync_incremental().await
+}
+
+#[tauri::command]
+pub async fn core_health(state: State<'_, AppState>) -> R<Value> {
+    let core = state.core.clone();
+    core.health().await
+}
+
+#[tauri::command]
+pub async fn core_enrich_delta(state: State<'_, AppState>) -> R<Value> {
+    let core = state.core.clone();
+    core.enrich_delta().await
 }
 
 #[tauri::command]
@@ -2565,14 +2580,35 @@ fn resolve_approved_ingest_root(requested: &str) -> R<String> {
 
 #[tauri::command]
 pub async fn preview_move_to_library(
+    state: State<'_, AppState>,
     sources: Vec<String>,
     destination_root: String,
     template: String,
 ) -> R<MovePreviewResult> {
     let approved_root = resolve_approved_ingest_root(&destination_root)?;
-    tokio::task::spawn_blocking(move || file_ops::preview_move(&sources, &approved_root, &template))
-        .await
-        .map_err(|e| format!("preview join failed: {e}"))?
+    let catalog_entries: Option<Vec<file_ops::CatalogTrackEntry>> = state
+        .with_catalog(|cat| {
+            let tracks = cat.tracks()?;
+            Ok(tracks
+                .into_iter()
+                .map(|t| file_ops::CatalogTrackEntry {
+                    path: t.path,
+                    artist: t.artist,
+                    album_artist: t.album_artist,
+                    album: t.album,
+                    title: t.title,
+                    codec: t.codec,
+                    duration_ms: t.duration_ms,
+                })
+                .collect())
+        })
+        .ok();
+    tokio::task::spawn_blocking(move || {
+        let index = catalog_entries.map(file_ops::CatalogDuplicateIndex::from_entries);
+        file_ops::preview_move_with_catalog(&sources, &approved_root, &template, index.as_ref())
+    })
+    .await
+    .map_err(|e| format!("preview join failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2582,6 +2618,42 @@ pub struct MoveExecuteResponse {
     pub moved_tracks: Vec<Track>,
 }
 
+struct ActiveMoveGuard<'a> {
+    slot: &'a Mutex<Option<(String, Arc<AtomicBool>)>>,
+    op_id: String,
+}
+
+impl Drop for ActiveMoveGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_ref().is_some_and(|(id, _)| id == &self.op_id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_move_to_library(
+    state: State<'_, AppState>,
+    operation_id: Option<String>,
+) -> R<bool> {
+    let guard = state
+        .active_move
+        .lock()
+        .map_err(|_| "active move lock poisoned".to_string())?;
+    let Some((active_id, flag)) = guard.as_ref() else {
+        return Ok(false);
+    };
+    if let Some(req_id) = operation_id.as_deref() {
+        if !req_id.is_empty() && req_id != active_id {
+            return Ok(false);
+        }
+    }
+    flag.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn execute_move_to_library(
     app: AppHandle,
@@ -2589,14 +2661,82 @@ pub async fn execute_move_to_library(
     sources: Vec<String>,
     destination_root: String,
     template: String,
+    approved_pairs: Option<Vec<file_ops::ApprovedMovePair>>,
 ) -> R<MoveExecuteResponse> {
     let approved_root = resolve_approved_ingest_root(&destination_root)?;
+    let op_id = uuid::Uuid::new_v4().to_string();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state
+            .active_move
+            .lock()
+            .map_err(|_| "active move lock poisoned".to_string())?;
+        if active.is_some() {
+            return Err("A move operation is already in progress".into());
+        }
+        *active = Some((op_id.clone(), cancel_flag.clone()));
+    }
+    let _active_guard = ActiveMoveGuard {
+        slot: &state.active_move,
+        op_id: op_id.clone(),
+    };
+
     let tpl_save = template.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        file_ops::execute_move(&sources, &approved_root, &template)
+    let app_emit = app.clone();
+    let op_id_for_worker = op_id.clone();
+    let cancel_for_worker = cancel_flag.clone();
+    let move_res = tokio::task::spawn_blocking(move || {
+        let pairs = match approved_pairs {
+            Some(p) => p,
+            None => {
+                let preview = file_ops::preview_move(&sources, &approved_root, &template)?;
+                preview
+                    .items
+                    .into_iter()
+                    .filter(|it| it.status == "ready")
+                    .map(|it| file_ops::ApprovedMovePair {
+                        source: it.source,
+                        destination: it.destination,
+                        is_companion: it.is_companion,
+                        expected_size_bytes: Some(it.size_bytes),
+                    })
+                    .collect()
+            }
+        };
+        file_ops::execute_approved_move_with_progress(
+            &pairs,
+            &approved_root,
+            op_id_for_worker,
+            Some(cancel_for_worker.as_ref()),
+            |prog| {
+                let _ = app_emit.emit("file-ops://move-progress", prog);
+            },
+        )
     })
     .await
-    .map_err(|e| format!("move join failed: {e}"))??;
+    .map_err(|e| format!("move join failed: {e}"))?;
+    let res = match move_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = app.emit(
+                "file-ops://move-progress",
+                file_ops::MoveProgress {
+                    phase: "error".into(),
+                    operation_id: Some(op_id),
+                    current: 0,
+                    total: 0,
+                    moved: 0,
+                    skipped: 0,
+                    failed: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    current_file: None,
+                    message: e.clone(),
+                },
+            );
+            return Err(e);
+        }
+    };
 
     // Persist the user's preferred move template.
     let mut cfg = crate::config::get();
@@ -2605,10 +2745,10 @@ pub async fn execute_move_to_library(
         let _ = crate::config::save(cfg.clone());
     }
 
-    // Build instant playable Track entries for moved audio files so they can be queued
-    // immediately while music-core / standalone indexer updates in the background.
+    // Build instant playable Track entries for ALL published audio files (both fully
+    // moved pairs and SourceLocked pairs whose verified destination copy was published).
     let mut moved_tracks = Vec::new();
-    for pair in &res.moved_pairs {
+    for pair in res.moved_pairs.iter().chain(res.locked_sources.iter()) {
         let p = std::path::Path::new(&pair.to);
         let is_audio = p
             .extension()
@@ -2627,8 +2767,10 @@ pub async fn execute_move_to_library(
         }
     }
 
-    // Automatically trigger incremental sync / library rescan so moved files appear immediately.
-    if res.moved > 0 {
+    // Trigger incremental sync / library rescan whenever ANY file was published to the
+    // destination (including SourceLocked entries whose copy was published safely).
+    let any_published = res.moved > 0 || !res.locked_sources.is_empty();
+    if any_published {
         if cfg.mode == crate::config::CatalogMode::ExternalCore {
             let core = state.core.clone();
             tauri::async_runtime::spawn(async move {
@@ -2650,14 +2792,39 @@ pub async fn execute_move_to_library(
 }
 
 #[tauri::command]
-pub async fn undo_move_to_library(operation_id: String) -> R<MoveExecuteResult> {
+pub async fn undo_move_to_library(app: AppHandle, operation_id: String) -> R<MoveExecuteResult> {
     let cfg = crate::config::get();
     if !cfg.move_to_library_enabled {
         return Err("Move Files is disabled in Settings".into());
     }
-    tokio::task::spawn_blocking(move || file_ops::undo_move_by_id(&operation_id))
-        .await
-        .map_err(|e| format!("undo join failed: {e}"))?
+    let app_emit = app.clone();
+    let op_for_worker = operation_id.clone();
+    let undo_res = tokio::task::spawn_blocking(move || {
+        file_ops::undo_move_by_id_with_progress(&op_for_worker, |prog| {
+            let _ = app_emit.emit("file-ops://move-progress", prog);
+        })
+    })
+    .await
+    .map_err(|e| format!("undo join failed: {e}"))?;
+    if let Err(ref e) = undo_res {
+        let _ = app.emit(
+            "file-ops://move-progress",
+            file_ops::MoveProgress {
+                phase: "error".into(),
+                operation_id: Some(operation_id),
+                current: 0,
+                total: 0,
+                moved: 0,
+                skipped: 0,
+                failed: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                current_file: None,
+                message: e.clone(),
+            },
+        );
+    }
+    undo_res
 }
 
 // ------------------------------------------------------------------ cross-OS shell context menu

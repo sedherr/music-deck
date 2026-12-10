@@ -29,6 +29,7 @@ import {
   toastAction,
   togglePlay,
   triggerLastUndo,
+  refreshCoreHealth,
 } from "./store";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
@@ -537,7 +538,36 @@ document.addEventListener("pointerdown", (e) => {
 const daemonPill = $<HTMLButtonElement>("#daemon-pill");
 const daemonLabel = $("#daemon-label");
 
+function isMoveActive(mp: typeof store.moveProgress): boolean {
+  return Boolean(
+    mp && (mp.phase === "planning" || mp.phase === "moving" || mp.phase === "pruning" || mp.phase === "undoing"),
+  );
+}
+
 function renderDaemonPill() {
+  const mp = store.moveProgress;
+  if (isMoveActive(mp) && mp) {
+    const pct =
+      mp.bytes_total > 0
+        ? Math.min(100, Math.round((mp.bytes_done / mp.bytes_total) * 100))
+        : mp.total > 0
+          ? Math.min(100, Math.round((mp.current / mp.total) * 100))
+          : 0;
+    daemonPill.dataset.state = "connecting";
+    daemonPill.disabled = false;
+    if (mp.phase === "planning") {
+      daemonLabel.textContent = "Planning move…";
+    } else if (mp.phase === "pruning") {
+      daemonLabel.textContent = "Cleaning folders…";
+    } else if (mp.phase === "undoing") {
+      daemonLabel.textContent = mp.total > 0 ? `Undoing ${mp.current}/${mp.total} · ${pct}%` : "Undoing…";
+    } else {
+      daemonLabel.textContent = mp.total > 0 ? `Moving ${mp.current}/${mp.total} · ${pct}%` : "Moving…";
+    }
+    daemonPill.title = `${mp.message} — click to view progress`;
+    return;
+  }
+
   if (store.isStandalone) {
     const sp = store.scanProgress;
     if (sp && (sp.phase === "scanning" || sp.phase === "covers")) {
@@ -560,6 +590,20 @@ function renderDaemonPill() {
   }
 
   const d = store.daemon;
+  const sync = store.coreSync;
+  if (d.status === "online" && sync && (sync.state === "scanning" || sync.state === "projecting")) {
+    daemonPill.dataset.state = "connecting";
+    daemonPill.disabled = false;
+    if (sync.state === "projecting") {
+      daemonLabel.textContent =
+        sync.delta_files > 0 ? `Indexing ${sync.delta_files.toLocaleString()} new…` : "Indexing…";
+    } else {
+      daemonLabel.textContent =
+        sync.files_scanned > 0 ? `Scanning ${sync.files_scanned.toLocaleString()}…` : "Scanning…";
+    }
+    daemonPill.title = `music-core ${sync.state} (${sync.files_scanned.toLocaleString()} scanned, ${sync.delta_files.toLocaleString()} new/changed)`;
+    return;
+  }
   daemonPill.dataset.state = d.status;
   if (d.status === "online") {
     daemonPill.disabled = false;
@@ -580,15 +624,17 @@ function renderDaemonPill() {
 }
 
 daemonPill.addEventListener("click", () => {
-  if (store.isStandalone) {
+  if (isMoveActive(store.moveProgress) || store.isStandalone) {
     void settings.open("library", daemonPill);
   } else {
     void reconnectDaemon();
   }
 });
 store.sub("daemon", renderDaemonPill);
+store.sub("core-health", renderDaemonPill);
 store.sub("config", renderDaemonPill);
 store.sub("scan", renderDaemonPill);
+store.sub("move-progress", renderDaemonPill);
 
 // ---------------------------------------------------------------------------- mini spectrum
 
@@ -1357,10 +1403,44 @@ async function boot() {
     if (!store.isStandalone) console.warn("music-core:", e);
   });
   on("core://event", (ev) => {
-    const kind = String((ev as { type?: string; event?: string })?.type ?? (ev as { event?: string })?.event ?? "");
+    const obj = ev as Record<string, unknown> | null;
+    const kind = String(obj?.event ?? obj?.type ?? "");
+    if (kind === "sync_progress") {
+      if (obj) {
+        store.coreSync = {
+          state: String(obj.state ?? "idle"),
+          files_scanned: Number(obj.files_scanned ?? 0),
+          delta_files: Number(obj.delta_files ?? 0),
+          started_at: (obj.started_at as string | null) ?? null,
+          finished_at: (obj.finished_at as string | null) ?? null,
+          last_error: (obj.last_error as string | null) ?? null,
+        };
+        store.emit("core-health");
+      }
+      return;
+    }
+    if (kind === "enrich_updated") {
+      if (obj?.enrich && typeof obj.enrich === "object") {
+        store.coreEnrich = obj.enrich as typeof store.coreEnrich;
+        store.emit("core-health");
+      }
+      return;
+    }
+    if (kind === "catalog_updated") {
+      if (obj?.sync && typeof obj.sync === "object") {
+        store.coreSync = obj.sync as typeof store.coreSync;
+        store.emit("core-health");
+      }
+      scheduleLibraryReload(kind);
+      void refreshCoreHealth();
+      return;
+    }
     if (/semantic|catalog|sync|ingest|tracks?_(added|updated|removed)/i.test(kind)) {
       scheduleLibraryReload(kind);
-      if (/semantic/i.test(kind)) store.emit("tracks-meta");
+      if (/semantic/i.test(kind)) {
+        store.emit("tracks-meta");
+        void refreshCoreHealth();
+      }
     }
   });
   on("indexer://progress", (prog) => {
@@ -1373,6 +1453,10 @@ async function boot() {
     }
   });
   on("library://updated", () => scheduleLibraryReload("local scan"));
+  on("file-ops://move-progress", (prog) => {
+    store.moveProgress = prog;
+    store.emit("move-progress");
+  });
 
   const savedPrefs = uiPrefs.load();
   const savedTab = savedPrefs.activeTab;

@@ -334,6 +334,44 @@ export interface MovedPair {
   to: string;
 }
 
+export interface CoreSyncStatus {
+  state: "idle" | "scanning" | "projecting" | "done" | "error" | string;
+  files_scanned: number;
+  delta_files: number;
+  started_at: string | null;
+  finished_at: string | null;
+  last_error: string | null;
+}
+
+export interface CoreEnrichStatus {
+  running: boolean;
+  pending: number;
+  done?: number;
+  total?: number;
+  pct?: number;
+  stage?: string | null;
+  last_run_at: string | null;
+  last_processed: number;
+  last_added: number;
+  deferred_gpu_busy: boolean;
+  last_error: string | null;
+}
+
+export interface CoreHealth {
+  status: string;
+  tracks: number;
+  releases: number;
+  semantic_ready: boolean;
+  sync?: CoreSyncStatus | null;
+  enrich?: CoreEnrichStatus | null;
+}
+
+export interface CoreEnrichTriggerResponse {
+  status: string;
+  triggered: boolean;
+  enrich: CoreEnrichStatus | null;
+}
+
 export interface MovePreviewItem {
   source: string;
   destination: string;
@@ -341,6 +379,10 @@ export interface MovePreviewItem {
   size_bytes: number;
   status: "ready" | "conflict" | "blocked" | "error";
   reason: string | null;
+  catalog_match?: "duplicate" | "upgrade" | string | null;
+  catalog_match_detail?: string | null;
+  existing_path?: string | null;
+  existing_codec?: string | null;
 }
 
 export interface MovePreviewResult {
@@ -350,7 +392,16 @@ export interface MovePreviewResult {
   ready_count: number;
   conflict_count: number;
   blocked_count: number;
+  duplicate_count?: number;
+  upgrade_count?: number;
   total_bytes: number;
+}
+
+export interface ApprovedMovePair {
+  source: string;
+  destination: string;
+  is_companion: boolean;
+  expected_size_bytes: number | null;
 }
 
 export interface MoveExecuteResult {
@@ -364,6 +415,22 @@ export interface MoveExecuteResult {
   locked_sources?: MovedPair[];
   moved_tracks?: Track[];
   errors: string[];
+  cancelled?: boolean;
+  recovery_needed?: boolean;
+}
+
+export interface MoveProgress {
+  phase: "planning" | "moving" | "pruning" | "undoing" | "done" | "cancelled" | "error" | string;
+  operation_id?: string | null;
+  current: number;
+  total: number;
+  moved: number;
+  skipped: number;
+  failed: number;
+  bytes_done: number;
+  bytes_total: number;
+  current_file: string | null;
+  message: string;
 }
 
 export interface ShellMenuStatus {
@@ -712,6 +779,7 @@ export interface EventMap {
   "indexer://progress": ScanProgress;
   "library://updated": ScanProgress;
   "scout://progress": ScoutProgress;
+  "file-ops://move-progress": MoveProgress;
 }
 
 export type Unlisten = () => void;
@@ -792,6 +860,8 @@ export const api = {
     backend.call<string[]>("geodesic", { from, to, hops, avoidNegativePoles }),
   coreSync: () => backend.call<unknown>("core_sync"),
   coreStatus: () => backend.call<CoreStatus>("core_status"),
+  coreHealth: () => backend.call<CoreHealth>("core_health"),
+  coreEnrichDelta: () => backend.call<CoreEnrichTriggerResponse>("core_enrich_delta"),
   radioStart: (params?: Partial<RadioParams>) => backend.call<void>("radio_start", { params: params ?? null }),
   radioStop: () => backend.call<void>("radio_stop"),
   radioUpdateParams: (params: RadioParams) => backend.call<void>("radio_update_params", { params }),
@@ -866,8 +936,20 @@ export const api = {
   pickMoveSources: (pickFiles = false) => backend.call<string[]>("pick_move_sources", { pickFiles }),
   previewMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
     backend.call<MovePreviewResult>("preview_move_to_library", { sources, destinationRoot, template }),
-  executeMoveToLibrary: (sources: string[], destinationRoot: string, template: string) =>
-    backend.call<MoveExecuteResult>("execute_move_to_library", { sources, destinationRoot, template }),
+  executeMoveToLibrary: (
+    sources: string[],
+    destinationRoot: string,
+    template: string,
+    approvedPairs?: ApprovedMovePair[],
+  ) =>
+    backend.call<MoveExecuteResult>("execute_move_to_library", {
+      sources,
+      destinationRoot,
+      template,
+      approvedPairs: approvedPairs ?? null,
+    }),
+  cancelMoveToLibrary: (operationId?: string | null) =>
+    backend.call<boolean>("cancel_move_to_library", { operationId: operationId ?? null }),
   undoMoveToLibrary: (operationId: string) =>
     backend.call<MoveExecuteResult>("undo_move_to_library", { operationId }),
   getShellMenuStatus: () => backend.call<ShellMenuStatus>("get_shell_menu_status"),
@@ -1682,6 +1764,19 @@ function createPreviewBackend(): Backend {
     },
     core_sync: () => ({ preview: true }),
     core_status: () => ({ reachable: false, ws_connected: false, last_sync: null, last_sync_at: null, last_error: "preview" }),
+    core_health: (): CoreHealth => ({
+      status: "ok",
+      tracks: tracks.length,
+      releases: 0,
+      semantic_ready: false,
+      sync: { state: "idle", files_scanned: 0, delta_files: 0, started_at: null, finished_at: null, last_error: null },
+      enrich: { running: false, pending: 0, last_run_at: null, last_processed: 0, last_added: 0, deferred_gpu_busy: false, last_error: null },
+    }),
+    core_enrich_delta: (): CoreEnrichTriggerResponse => ({
+      status: "ok",
+      triggered: false,
+      enrich: { running: false, pending: 0, last_run_at: null, last_processed: 0, last_added: 0, deferred_gpu_busy: false, last_error: null },
+    }),
     list_radio_crates: () => {
       const count = <K extends "scene" | "label" | "genre">(k: K) => {
         const m = new Map<string, { count: number; unheard: number }>();
@@ -1961,7 +2056,10 @@ function createPreviewBackend(): Backend {
       moved_pairs: [],
       locked_sources: [],
       errors: [],
+      cancelled: false,
+      recovery_needed: false,
     }),
+    cancel_move_to_library: () => true,
     undo_move_to_library: (): MoveExecuteResult => ({
       undo_available: true,
       operation_id: "preview-op",
@@ -1972,6 +2070,8 @@ function createPreviewBackend(): Backend {
       moved_pairs: [],
       locked_sources: [],
       errors: [],
+      cancelled: false,
+      recovery_needed: false,
     }),
     get_shell_menu_status: (): ShellMenuStatus => ({
       enabled: false,

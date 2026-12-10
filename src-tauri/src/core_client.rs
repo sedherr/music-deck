@@ -224,11 +224,31 @@ impl CoreClient {
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.post_with_timeout(path, body, None).await
+    }
+
+    pub async fn post_with_timeout(
+        &self,
+        path: &str,
+        body: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
         let url = format!("{}{path}", core_base());
-        let res = self.authed_post(&url).json(&body).send().await;
+        let mut rb = self.authed_post(&url).json(&body);
+        if let Some(t) = timeout {
+            rb = rb.timeout(t);
+        }
+        let res = rb.send().await;
         let res = match res {
             Ok(r) => r,
             Err(e) => {
+                if e.is_timeout() && !e.is_connect() {
+                    let msg = format!("music-core timed out ({url}) — still indexing in background: {e}");
+                    self.note(|s| {
+                        s.last_error = Some(msg.clone());
+                    });
+                    return Err(msg);
+                }
                 let msg = format!("music-core unreachable ({url}): {e}");
                 self.note(|s| {
                     s.reachable = false;
@@ -248,13 +268,42 @@ impl CoreClient {
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
+    pub async fn health(&self) -> Result<Value, String> {
+        let url = format!("{}/health", core_base());
+        let res = self
+            .authed_get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("music-core unreachable: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!(
+                "/health -> {status}: {}",
+                text.chars().take(200).collect::<String>()
+            ));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
     pub async fn sync_incremental(&self) -> Result<Value, String> {
-        let v = self.post("/sync/incremental", json!({ "source": "music-deck" })).await?;
+        let v = self
+            .post_with_timeout(
+                "/sync/incremental",
+                json!({ "source": "music-deck" }),
+                Some(Duration::from_secs(300)),
+            )
+            .await?;
         self.note(|s| {
             s.last_sync = Some(v.clone());
             s.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
         });
         Ok(v)
+    }
+
+    pub async fn enrich_delta(&self) -> Result<Value, String> {
+        self.post("/enrich/delta", json!({})).await
     }
 
     pub async fn semantic_search(&self, query: &str, k: usize) -> Result<Vec<SearchHit>, String> {

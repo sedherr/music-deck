@@ -4,8 +4,11 @@ import {
   api,
   on,
   type AppConfigPayload,
+  type CoreEnrichStatus,
   type CoreStatus,
+  type CoreSyncStatus,
   type EngineStatus,
+  type MoveProgress,
   type RadioStatePayload,
   type ScanProgress,
   type Track,
@@ -41,8 +44,10 @@ export type StoreEvent =
   | "radio"
   | "radio-seed"
   | "daemon"
+  | "core-health"
   | "config"
   | "scan"
+  | "move-progress"
   | "update";
 
 class Store extends EventTarget {
@@ -66,8 +71,11 @@ class Store extends EventTarget {
   surpriseScope: "library" | "filter" = uiPrefs.load().surpriseScope === "filter" ? "filter" : "library";
   radio: RadioStatePayload | null = null;
   daemon: DaemonState = { status: "connecting", attempt: 1 };
+  coreSync: CoreSyncStatus | null = null;
+  coreEnrich: CoreEnrichStatus | null = null;
   appConfig: AppConfigPayload | null = null;
   scanProgress: ScanProgress | null = null;
+  moveProgress: MoveProgress | null = null;
   updateInfo: UpdateInfo | null = null;
   updateProgress: UpdateProgressEvent | null = null;
   updateInstalling = false;
@@ -163,13 +171,31 @@ export function setSurpriseScope(scope: "library" | "filter"): void {
   store.emit("prefs");
 }
 
+export async function refreshCoreHealth(): Promise<void> {
+  if (store.isStandalone) return;
+  try {
+    const h = await api.coreHealth();
+    if (h.sync) store.coreSync = h.sync;
+    if (h.enrich) store.coreEnrich = h.enrich;
+    store.emit("core-health");
+  } catch {
+    // Non-fatal: daemon offline or not yet ready.
+  }
+}
+
 export function applyCoreStatus(s: CoreStatus): void {
+  const wasOnline = store.daemon.status === "online";
+  const wasWs = store.daemon.status === "online" && store.daemon.wsConnected;
   lastCoreStatus = s;
   if (s.reachable) {
     clearTimeout(coldStartTimer);
     coldStartUntil = 0;
     daemonAttempt = 0;
     store.daemon = { status: "online", wsConnected: s.ws_connected, lastSyncAt: s.last_sync_at };
+    // Hydrate cached sync/enrich status on initial connect or WS reconnect.
+    if (!wasOnline || (!wasWs && s.ws_connected)) {
+      void refreshCoreHealth();
+    }
   } else if (performance.now() < coldStartUntil && !s.last_error) {
     // Hold connecting state during the cold-start boot grace window to prevent offline flash.
     store.daemon = { status: "connecting", attempt: Math.max(1, daemonAttempt) };
