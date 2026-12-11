@@ -475,27 +475,37 @@ pub fn load_waveform_peaks(state: State<'_, AppState>, track_id: String) -> R<Re
 
 #[derive(Serialize)]
 pub struct Diagnostics {
-    anomalies: Vec<Value>,
-    taste_gaps: Vec<Value>,
-    engine: EngineStatus,
-    core: CoreStatus,
-    catalog: Value,
-    telemetry: Value,
-    log: Vec<super::LogEntry>,
+    pub anomalies: Vec<Value>,
+    pub taste_gaps: Vec<Value>,
+    pub engine: EngineStatus,
+    pub core: CoreStatus,
+    pub catalog: Value,
+    pub telemetry: Value,
+    pub log: Vec<super::LogEntry>,
+}
+
+/// `Diagnostics.catalog`: one shape when the catalog opens, another when it doesn't.
+pub(crate) fn catalog_diag<P: Serialize, N: Serialize, T: Serialize>(cat_path: &P, r: R<(N, T)>) -> Value {
+    match r {
+        Ok((n, tables)) => json!({ "path": cat_path, "mode": "read-only", "tracks": n, "tables": tables }),
+        Err(e) => json!({ "path": cat_path, "error": e }),
+    }
+}
+
+/// `Diagnostics.telemetry`, likewise for the telemetry database.
+pub(crate) fn telemetry_diag<P: Serialize, M: Serialize>(tel_path: &P, r: R<M>) -> Value {
+    match r {
+        Ok(m) => json!({ "path": tel_path, "journal_mode": m, "writer": "music-deck (single writer)" }),
+        Err(e) => json!({ "path": tel_path, "error": e }),
+    }
 }
 
 #[tauri::command]
 pub fn get_diagnostics(state: State<'_, AppState>) -> R<Diagnostics> {
     let cat_path = catalog_db();
     let tel_path = telemetry_db();
-    let catalog = match state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))) {
-        Ok((n, tables)) => json!({ "path": cat_path, "mode": "read-only", "tracks": n, "tables": tables }),
-        Err(e) => json!({ "path": cat_path, "error": e }),
-    };
-    let telemetry = match state.with_telemetry(|t| Ok(t.journal_mode.clone())) {
-        Ok(m) => json!({ "path": tel_path, "journal_mode": m, "writer": "music-deck (single writer)" }),
-        Err(e) => json!({ "path": tel_path, "error": e }),
-    };
+    let catalog = catalog_diag(&cat_path, state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))));
+    let telemetry = telemetry_diag(&tel_path, state.with_telemetry(|t| Ok(t.journal_mode.clone())));
     Ok(Diagnostics {
         anomalies: state.with_catalog(|c| c.quarantine_anomalies()).unwrap_or_default(),
         taste_gaps: state.with_catalog(|c| c.taste_gaps()).unwrap_or_default(),
