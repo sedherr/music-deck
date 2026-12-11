@@ -2,27 +2,51 @@
 
 A fast, cross-platform desktop music player and optional AI crate-digging studio built with **Tauri v2**, **Rust** (`symphonia` + `wasapi` / `cpal` + `rusqlite`), and **TypeScript** (`Vite` + `Three.js`).
 
-`music-deck` runs **100% standalone out of the box** on **Windows, macOS, and Linux**—just pick your music folders and start listening within seconds—and optionally connects to local AI (`music-core`) and **Ableton Live 12** (`ableton-sample-roulette`) whenever you want 3D sonic mapping, autonomous DJ mixing, or stem-pack export.
+**What it does:** plays your local library through a bit-perfect native audio engine, lets you audition new downloads and move the keepers into your library safely, fixes tags from MusicBrainz / Discogs, and — if you add the optional `music-core` AI engine — maps your collection into a 3D sonic galaxy and mixes it for you.
 
-## Quickstart (Standalone — No Python / No GPU Required)
+It runs **standalone out of the box** on **Windows, macOS, and Linux**. No Python, no GPU, no account.
 
-1. **Install & Launch** `music-deck` (Windows `.exe` per-user NSIS installer, macOS `.dmg`, or Linux `.AppImage` / `.deb`).
-2. **Pick Your Music Folders** in the First-Run Welcome dialog (multi-folder support).
-   - **Strictly Read-Only Guarantee:** `music-deck` never renames, moves, retags, or writes files inside your music folders. Your index and play history live safely in your OS app data directory.
-3. **Play Immediately:** The built-in Rust scanner streams tags, `.cue` sheets, and audio headers into the 120 FPS Library in seconds while extracting album-art sprite atlases quietly in the background and computing waveform scrubber peaks on play.
+## Standalone setup (5 minutes)
 
-### Core Player Features (Always Included)
-- **120 FPS Virtualized Library** — Instant search (`Ctrl+K` / `⌘+K`), Artist/Album/Label/Genre/Scene filters, Smart Crates, Recently Played, `.cue` disc slices, `.m3u`/`.m3u8` + foobar2000 `.fplite` playlist import, Likes/Dislikes, and **Surprise Me** discovery.
-- **Native Hardware Audio Engine** — Single-owner Rust audio engine (zero browser `<audio>` or WebAudio):
-  - **Windows:** Native **WASAPI Exclusive** (bit-perfect integer DAC lock) + Shared 32-bit float DSP with varispeed pitch & SMTC media controls.
-  - **macOS & Linux:** Native CoreAudio / PipeWire / ALSA via `cpal` + OS media controls (`MPNowPlayingInfoCenter` / MPRIS).
-- **Configurable Shortcuts** — Rebind both in-window shortcuts and system-wide global transport hotkeys (`Play/Pause`, `Previous`, `Next`) in **Settings → Shortcuts** (`Ctrl+,` / `⌘+,`) with live conflict detection and `?` sheet sync.
+1. **Install & launch** `music-deck` (Windows `.exe` per-user installer, macOS `.dmg`, or Linux `.AppImage` / `.deb`).
+2. **Pick your music folders** in the welcome dialog (several folders are fine).
+3. **Play.** The built-in scanner reads tags, `.cue` sheets and audio headers in seconds; album art and waveforms fill in quietly in the background.
+4. **Close it any time.** Next launch reopens the last playlist with the last-played track highlighted and stopped — press Play to resume (turn this off in **Settings → Playback**).
 
-### Optional AI & Studio Features (Tier-2 `music-core` + Ableton Live)
-When you want AI-powered crate digging, open **Settings → AI Engine & Studio** to connect `music-core` (CUDA, Apple Silicon MPS, or CPU). Because the standalone Rust indexer uses the exact same content-addressed `track_id` fingerprints (`flac_<md5>` / `b3_<hex32>`), all of your likes, dislikes, play counts, and crates carry over automatically:
-- **3D Sonic Galaxy** — 120 FPS WebGL 3D star-chart built from 512-D CLAP embeddings & UMAP, hover auditioning, and sonic flight paths.
-- **DJ Mode** — Autonomous 2-deck harmonic mixer with `< 120 Hz` bass swaps, dynamic Camelot key tracking, and vocal-clash avoidance.
-- **Sample Jar** — Loop Scout + local GPU/CPU stem separation + Ableton Live 12 `.als` / `.adg` pack export.
+**Your files are safe.** `music-deck` never renames, moves or deletes files inside your music folders. Two things only happen when *you* confirm them in a preview: **Move to Library** (from Incoming, below) and **Find Tags** (edits tags in place, with Undo). Your index and play history live in your OS app data folder.
+
+### What works standalone vs. what needs Music Core
+
+| Feature | Standalone | Needs `music-core` |
+| :--- | :---: | :---: |
+| Library, search, filters, Smart Crates, playlists (`.m3u`, foobar2000 import) | ✅ | |
+| Bit-perfect playback (WASAPI Exclusive on Windows), gapless, media keys, configurable shortcuts | ✅ | |
+| Likes / Dislikes, play counts, Recently Played, Surprise Me | ✅ | |
+| Incoming: audition downloads, Move to Library, Undo | ✅ | |
+| Find Tags (MusicBrainz, optional Discogs) | ✅ | |
+| 3D Sonic Galaxy (CLAP embeddings + UMAP) | | ✅ |
+| DJ Mode (autonomous harmonic mixing) | | ✅ |
+| Sample Jar (stem separation, Ableton Live 12 pack export) | | ✅ (+ Ableton) |
+
+Connect `music-core` any time in **Settings → AI Engine & Studio** (CUDA, Apple Silicon MPS, or CPU). Both sides use the same content-addressed `track_id` (`flac_<md5>` / `b3_<hex32>`), so likes, plays and crates carry over.
+
+## Incoming quickstart: from downloads to library
+
+1. **Choose a downloads folder.** Click **Incoming** in the left rail → **Choose Incoming Folder…** (your Soulseek, Bandcamp or Downloads folder).
+2. **Audition.** Everything in that folder is listed but *not* in your library yet. Double-click to listen; send duds to the Recycle Bin with **Recycle Bin**.
+3. **Fix tags (optional).** **Find Tags…** looks the album up on MusicBrainz / Discogs and shows every change before writing it.
+4. **Preview the move.** Select tracks (or nothing, for everything) and click **Move to Library…**. The preview groups files by album, renames them with your template (default `{artist}/{album}/{track_num} - {title}`), flags conflicts, possible duplicates and lossy→FLAC upgrades, and warns if the destination drive is short on space. Uncheck anything you want to keep out. When a whole album folder is selected, its `.cue`, cover art and `.log` files travel with it.
+5. **Confirm.** Files are copied, verified (BLAKE3), published without ever overwriting an existing file, and only then removed from the downloads folder; emptied download folders are cleaned up. Playlists that pointed at the old locations are relinked.
+6. **Undo Last Move** is offered right after a move (in the toast and in the Move panel) until you start another move. It puts every moved file back under its original name and folder — but only if the file is unchanged since the move — reverts relinked playlist entries, and refreshes Incoming. Journals live in `<index_root>/move_journals`.
+
+## Find Tags (auto-tagger)
+
+Right-click tracks → **Find Tags…** (or **Incoming → Find Tags…**). Pick a release, review the per-file *current → proposed* diff, untick anything you disagree with, **Apply**. Undo restores the previous tags (unless a file was retagged elsewhere since).
+
+- Tags are edited **in place** through the open file — no rename, no copy-and-replace — so hardlinked copies (e.g. a `D:\Music_Canonical` projection) see the change. Canonical projection paths themselves are refused.
+- **Library tracks need a stable audio ID.** Today that is FLAC files with a `flac_` ID. Other files (MP3/M4A/WAV and FLACs without an MD5) are keyed by a whole-file hash that a retag would change, orphaning ratings and plays; they show "needs an ID upgrade" until `music-core` moves them to audio-only IDs. Incoming files can always be tagged.
+- Writes: FLAC and MP3. Ogg/Opus and M4A are preview-only for now. A file that is playing or open in another app is skipped.
+- **Discogs** is optional: paste a personal access token (discogs.com → Settings → Developers) in **Settings → Library → Tagging**. It is stored in the OS credential store (Windows Credential Manager / macOS Keychain / Secret Service), never in `config.json`.
 
 ## Build, Check & Run from Source
 
@@ -47,7 +71,7 @@ npm run tauri build
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `MUSIC_CORE_INDEX_ROOT` | OS AppData (`D:\Music_Index` if auto-detected) | Directory holding `catalog.sqlite`, `telemetry.sqlite`, and cover atlases |
-| `MUSIC_CORE_RAW_ROOT` | Configured music folders (`D:\Music` on Windows) | Read-only write-protection guard for raw audio folders |
+| `MUSIC_CORE_RAW_ROOT` | Configured music folders (`D:\Music` on Windows) | Guarded music folders: no file operations (tag edits only via Find Tags) |
 | `MUSIC_CORE_CANONICAL_ROOT` | `D:\Music_Canonical` (Windows) | Read-only write-protection guard for projected hardlinks |
 | `MUSIC_CORE_URL` | Default local `music-core` server | Base URL for the optional `music-core` HTTP & WebSocket daemon |
 | `MUSIC_CORE_DIR` | Managed sidecar or sibling `../music-core` | Path to a `music-core` checkout for auto-starting the daemon |
