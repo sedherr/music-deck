@@ -1,5 +1,6 @@
 // Auto-tagger dialog (v0.5.7 Step 1): search MusicBrainz/Discogs → pick a release → per-file,
-// per-field diff → Apply (in-place tag edits, journaled) → Undo from the toast.
+// per-field diff → Apply (in-place tag edits, journaled) → Undo from the toast, or later from
+// the banner this dialog shows when the selected files hold tags it wrote earlier.
 
 import {
   api,
@@ -7,10 +8,18 @@ import {
   type TagApplyFile,
   type TagField,
   type TagPreview,
+  type TagUndoCandidate,
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
 import { store, toast, toastAction } from "../store";
-import { fmtTrackLength, selectedTagEdits, TAG_FIELD_LABELS, tagChangeKey, tagPathKey } from "../tagOps";
+import {
+  fmtTrackLength,
+  selectedTagEdits,
+  TAG_FIELD_LABELS,
+  tagChangeKey,
+  tagPathKey,
+  undoBannerText,
+} from "../tagOps";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -31,6 +40,8 @@ export class TaggerDialog {
   private searchErrors: string[] = [];
   private discogsEnabled = false;
   private preview: TagPreview | null = null;
+  /** Earlier tag operations Undo would still accept on the selected files (newest first). */
+  private undoCands: TagUndoCandidate[] = [];
   /** `tagChangeKey(path, field)` keys the user unchecked. */
   private excluded = new Set<string>();
   private excludedFiles = new Set<string>();
@@ -68,6 +79,7 @@ export class TaggerDialog {
       if (act === "close") this.close(true);
       else if (act === "apply") void this.apply();
       else if (act === "search") void this.search();
+      else if (act === "undo-prev" && !this.busy) void this.undoPrevious(t.closest<HTMLElement>("[data-op]")?.dataset.op);
       else if (act === "back") {
         this.preview = null;
         this.render();
@@ -110,6 +122,7 @@ export class TaggerDialog {
     this.artist = this.album = "";
     this.candidates = [];
     this.preview = null;
+    this.undoCands = [];
     this.excluded.clear();
     this.excludedFiles.clear();
     this.body.innerHTML = ""; // drop the previous session's search inputs
@@ -121,6 +134,42 @@ export class TaggerDialog {
       if (this.preview && !this.busy) this.render();
     });
     void this.search();
+    void this.loadUndoCandidates();
+  }
+
+  private async loadUndoCandidates() {
+    const session = this.session;
+    let cands: TagUndoCandidate[] = [];
+    try {
+      cands = await api.taggerUndoCandidates(this.paths);
+    } catch {
+      // No banner when the catalog/journals can't be read; the search still works.
+    }
+    if (session !== this.session || this.backdrop.hidden) return;
+    this.undoCands = cands;
+    if (!this.busy && !this.preview) this.render();
+  }
+
+  /** Restores the earlier tags on just the selected files that operation can restore. */
+  private async undoPrevious(op: string | undefined) {
+    const cand = this.undoCands.find((c) => c.operation_id === op);
+    if (!cand) return;
+    const session = this.session;
+    this.busy = WRITING;
+    this.render();
+    try {
+      const u = await api.taggerUndo(cand.operation_id, cand.paths);
+      if (u.applied) store.emit("incoming");
+      toast(`Restored previous tags on ${u.applied} file${u.applied === 1 ? "" : "s"}`);
+      if (u.halted) toast("Undo stopped: a file could not be restored; its original is kept in the tag journal folder.", "error");
+      else if (u.errors.length) toast(u.errors[0], "error");
+    } catch (e) {
+      toast(`Tag undo failed: ${e}`, "error");
+    }
+    this.busy = null;
+    if (session !== this.session) return;
+    this.render();
+    await this.loadUndoCandidates();
   }
 
   /** Closing is refused while tags are being written (the result must land in this dialog). */
@@ -217,7 +266,7 @@ export class TaggerDialog {
     this.busy = WRITING;
     this.render();
     try {
-      const res = await api.taggerApply(edits, release.source, release.id);
+      const res = await api.taggerApply(edits, release.source, release.id, `${release.artist} – ${release.title}`);
       this.busy = null;
       if (session === this.session) this.close(true, true);
       if (res.applied) store.emit("incoming"); // Incoming rows show the new tags
@@ -297,7 +346,15 @@ export class TaggerDialog {
           )
           .join("")
       : `<div class="prop-hint">No releases found. Adjust artist/album and search again.</div>`;
-    this.body.innerHTML = `${head}${notes}<div class="tagger-list">${rows}</div>
+    const undo = this.undoCands
+      .map(
+        (c) => `<div class="tagger-undo" role="status" data-op="${esc(c.operation_id)}">
+          <span>${esc(undoBannerText(c, this.paths.length))}</span>
+          <button type="button" class="crate-btn" data-act="undo-prev">Undo tag changes</button>
+        </div>`,
+      )
+      .join("");
+    this.body.innerHTML = `${undo}${head}${notes}<div class="tagger-list">${rows}</div>
       <div class="prop-hint">${this.paths.length} file${this.paths.length === 1 ? "" : "s"} selected</div>`;
     this.updateApply();
   }

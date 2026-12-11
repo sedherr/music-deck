@@ -199,6 +199,7 @@ fn main() {
             tagger::commands::tagger_preview,
             tagger::commands::tagger_apply,
             tagger::commands::tagger_undo,
+            tagger::commands::tagger_undo_candidates,
             tagger::commands::discogs_token_status,
             tagger::commands::discogs_token_set,
             tagger::commands::discogs_token_clear,

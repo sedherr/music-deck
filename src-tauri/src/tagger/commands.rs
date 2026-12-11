@@ -8,7 +8,7 @@ use tauri::{AppHandle, State};
 
 use super::matcher::{self, ReleaseCandidate, ReleaseDetail};
 use super::targets::TagTargets;
-use super::{secret, sources, TagApplyFile, TagApplyResult, TagPreview};
+use super::{secret, sources, JournalMeta, TagApplyFile, TagApplyResult, TagPreview, TagUndoCandidate};
 use crate::commands::AppState;
 use crate::paths;
 
@@ -146,11 +146,13 @@ pub async fn tagger_apply(
     files: Vec<TagApplyFile>,
     source: Option<String>,
     release_id: Option<String>,
+    release_label: Option<String>,
 ) -> R<TagApplyResult> {
     let resolve = make_targets(&state)?;
     let op = uuid::Uuid::new_v4().to_string();
     let dir = paths::tag_journals_dir();
-    let res = tokio::task::spawn_blocking(move || super::apply_tags(&files, &dir, op, source, release_id, resolve))
+    let meta = JournalMeta { source, release_id, release_label };
+    let res = tokio::task::spawn_blocking(move || super::apply_tags_with(&files, &dir, op, meta, resolve))
         .await
         .map_err(|e| e.to_string())??;
     if res.applied > 0 {
@@ -159,13 +161,31 @@ pub async fn tagger_apply(
     Ok(res)
 }
 
+/// Earlier tag operations that can still be undone on the selected files (Find Tags banner).
 #[tauri::command]
-pub async fn tagger_undo(app: AppHandle, state: State<'_, AppState>, operation_id: String) -> R<TagApplyResult> {
+pub async fn tagger_undo_candidates(state: State<'_, AppState>, paths_in: Vec<String>) -> R<Vec<TagUndoCandidate>> {
     let resolve = make_targets(&state)?;
     let dir = paths::tag_journals_dir();
-    let res = tokio::task::spawn_blocking(move || super::undo_tags(&operation_id, &dir, resolve))
+    tokio::task::spawn_blocking(move || super::undo_candidates(&paths_in, &dir, resolve))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+}
+
+/// Undoes a tag operation; with `paths_in`, only on those files (the rest stay undoable).
+#[tauri::command]
+pub async fn tagger_undo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    operation_id: String,
+    paths_in: Option<Vec<String>>,
+) -> R<TagApplyResult> {
+    let resolve = make_targets(&state)?;
+    let dir = paths::tag_journals_dir();
+    let res = tokio::task::spawn_blocking(move || {
+        super::undo_tags_scoped(&operation_id, &dir, paths_in.as_deref(), resolve)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if res.applied > 0 {
         trigger_resync(&app, &state);
     }

@@ -508,6 +508,7 @@ fn canonical_paths_resolve_to_raw_originals_and_whole_file_ids_stay_refused() {
             created_at: String::new(),
             source: None,
             release_id: None,
+            release_label: None,
             entries: vec![TagJournalEntry { path: s(&raw_mp3), before, after, phase: TagEntryPhase::Applied, detail: None }],
         };
         persist(&jdir, &journal).unwrap();
@@ -604,5 +605,107 @@ fn mp3_audio_range_excludes_trailing_tags_and_rejects_bogus_sizes() {
     b.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0]);
     fs::write(&bad, &b).unwrap();
     assert!(mpeg_audio_range(&mut File::open(&bad).unwrap()).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn tag_one(jdir: &Path, paths: &[&str], title: &str, label: &str) -> String {
+    let op = uuid::Uuid::new_v4().to_string();
+    let files: Vec<TagApplyFile> =
+        paths.iter().map(|p| TagApplyFile { path: p.to_string(), set: set(&[(TagField::Title, title)]) }).collect();
+    let meta = JournalMeta { source: Some("musicbrainz".into()), release_id: None, release_label: Some(label.into()) };
+    let res = apply_tags_with(&files, jdir, op.clone(), meta, ok).unwrap();
+    assert_eq!(res.applied, paths.len(), "{:?}", res.errors);
+    op
+}
+
+#[test]
+fn undo_candidates_offer_only_the_newest_restorable_operation_per_file() {
+    let dir = temp_dir("undo_cands");
+    let jdir = dir.join("journals");
+    let (fa, fb) = (dir.join("a.flac"), dir.join("b.flac"));
+    write_flac(&fa, "A0");
+    write_flac(&fb, "B0");
+    let (a, b) = (fa.to_string_lossy().to_string(), fb.to_string_lossy().to_string());
+
+    assert!(undo_candidates(&[a.clone()], &jdir, ok).is_empty(), "no journals yet");
+    let op1 = tag_one(&jdir, &[&a, &b], "One", "Artist – First");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let op2 = tag_one(&jdir, &[&a], "Two", "Artist – Second");
+
+    let c = undo_candidates(&[a.clone(), b.clone()], &jdir, ok);
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!((c[0].operation_id.as_str(), c[0].paths.clone()), (op2.as_str(), vec![a.clone()]), "a: newest op only");
+    assert_eq!(c[0].release_label.as_deref(), Some("Artist – Second"));
+    assert_eq!((c[1].operation_id.as_str(), c[1].paths.clone(), c[1].total_pending), (op1.as_str(), vec![b.clone()], 2));
+
+    // Undo op2 on a: op1 becomes offerable for a again.
+    assert_eq!(undo_tags_scoped(&op2, &jdir, Some(&[a.clone()]), ok).unwrap().applied, 1);
+    assert_eq!(read_current(&a).unwrap()[&TagField::Title].display().as_deref(), Some("One"));
+    let c = undo_candidates(&[a.clone()], &jdir, ok);
+    assert_eq!((c.len(), c[0].operation_id.as_str()), (1, op1.as_str()));
+
+    // Edited elsewhere since: nothing is offered for that file.
+    let mut other = FieldMap::new();
+    other.insert(TagField::Title, Values::one("Theirs"));
+    write_and_verify(&b, &other, &dir.join("scratch.safety-copy")).unwrap();
+    let c = undo_candidates(&[b.clone()], &jdir, ok);
+    assert!(c.is_empty(), "{c:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scoped_undo_leaves_unselected_files_applied_and_undoable() {
+    let dir = temp_dir("undo_scoped");
+    let jdir = dir.join("journals");
+    let (fa, fb) = (dir.join("a.flac"), dir.join("b.flac"));
+    write_flac(&fa, "A0");
+    write_flac(&fb, "B0");
+    let (a, b) = (fa.to_string_lossy().to_string(), fb.to_string_lossy().to_string());
+    let op = tag_one(&jdir, &[&a, &b], "New", "X – Y");
+
+    let u = undo_tags_scoped(&op, &jdir, Some(&[b.clone()]), ok).unwrap();
+    assert_eq!(u.applied, 1, "{:?}", u.errors);
+    assert_eq!(read_current(&a).unwrap()[&TagField::Title].display().as_deref(), Some("New"));
+    assert_eq!(read_current(&b).unwrap()[&TagField::Title].display().as_deref(), Some("B0"));
+    let j = load_journal(&jdir, &op).unwrap();
+    let phase = |p: &str| j.entries.iter().find(|e| e.path == p).unwrap().phase;
+    assert_eq!((phase(&a), phase(&b)), (TagEntryPhase::Applied, TagEntryPhase::Undone));
+
+    // An empty scope touches nothing; the remaining file is still undoable later.
+    assert_eq!(undo_tags_scoped(&op, &jdir, Some(&[]), ok).unwrap().applied, 0);
+    let c = undo_candidates(&[a.clone(), b.clone()], &jdir, ok);
+    assert_eq!((c.len(), c[0].paths.clone(), c[0].total_pending), (1, vec![a.clone()], 1));
+    assert_eq!(undo_tags(&op, &jdir, ok).unwrap().applied, 1);
+    assert_eq!(read_current(&a).unwrap()[&TagField::Title].display().as_deref(), Some("A0"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_candidates_map_canonical_paths_to_the_journaled_original_and_load_old_journals() {
+    let dir = temp_dir("undo_canon");
+    let jdir = dir.join("journals");
+    let fa = dir.join("orig.flac");
+    write_flac(&fa, "A0");
+    let raw = fa.to_string_lossy().to_string();
+    let canon = dir.join("canonical").join("view.flac").to_string_lossy().to_string();
+    let resolve = |p: &str| -> Result<String, String> { Ok(if p == canon { raw.clone() } else { p.to_string() }) };
+    let op = tag_one(&jdir, &[&raw], "New", "X – Y");
+
+    let c = undo_candidates(&[canon.clone()], &jdir, resolve);
+    assert_eq!((c.len(), c[0].paths.clone()), (1, vec![canon.clone()]), "returned as selected");
+    let u = undo_tags_scoped(&op, &jdir, Some(&[canon.clone()]), resolve).unwrap();
+    assert_eq!(u.applied, 1, "{:?}", u.errors);
+    // A file the gate refuses (e.g. playing now) is neither offered nor undone.
+    let refuse = |_: &str| -> Result<String, String> { Err("playing".into()) };
+    assert!(undo_candidates(&[raw.clone()], &jdir, refuse).is_empty());
+
+    // Journals written before release_label existed still load.
+    let path = jdir.join(format!("{op}.json"));
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("release_label");
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(load_journal(&jdir, &op).unwrap().release_label.is_none());
+    fs::write(jdir.join("garbage.json"), b"not json").unwrap();
+    assert!(undo_candidates(&[raw.clone()], &jdir, ok).is_empty(), "already undone; garbage ignored");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,6 @@
 // Pure helpers for the auto-tagger dialog (unit-tested without the WebView).
 
-import type { TagApplyFile, TagField, TagPreviewFile } from "./api";
+import type { TagApplyFile, TagField, TagPreviewFile, TagUndoCandidate } from "./api";
 
 export const TAG_FIELD_LABELS: Record<TagField, string> = {
   artist: "Artist",
@@ -61,4 +61,31 @@ export function selectedTagEdits(
     if (Object.keys(set).length) out.push({ path: f.path, set });
   }
   return out;
+}
+
+/** "just now" / "5 min ago" / "3 h ago" / "2 days ago" / a date, for the undo banner. */
+export function fmtAgo(iso: string, now = Date.now()): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "earlier";
+  const min = Math.floor(Math.max(0, now - t) / 60_000);
+  if (min < 1) return "just now";
+  if (min < 60) return `${min} min ago`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 14) return `${d} day${d === 1 ? "" : "s"} ago`;
+  return `on ${new Date(t).toISOString().slice(0, 10)}`;
+}
+
+/** Banner line for one undoable earlier operation on the selected files. */
+export function undoBannerText(c: TagUndoCandidate, selectedCount: number, now = Date.now()): string {
+  const src = c.source === "discogs" ? "Discogs" : c.source === "musicbrainz" ? "MusicBrainz" : null;
+  const n = c.paths.length;
+  return [
+    `Tagged ${fmtAgo(c.created_at, now)}${src ? ` from ${src}` : ""}`,
+    c.release_label,
+    `${n} of ${selectedCount} selected file${selectedCount === 1 ? "" : "s"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }

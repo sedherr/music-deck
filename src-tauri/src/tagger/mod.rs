@@ -620,7 +620,31 @@ pub struct TagJournal {
     pub created_at: String,
     pub source: Option<String>,
     pub release_id: Option<String>,
+    /// "Artist – Title" of the release, for the Find Tags undo banner (absent in older journals).
+    #[serde(default)]
+    pub release_label: Option<String>,
     pub entries: Vec<TagJournalEntry>,
+}
+
+/// Where a tag operation's values came from, recorded in its journal.
+#[derive(Debug, Clone, Default)]
+pub struct JournalMeta {
+    pub source: Option<String>,
+    pub release_id: Option<String>,
+    pub release_label: Option<String>,
+}
+
+/// One earlier tag operation that can still be undone on some of the selected files.
+#[derive(Debug, Clone, Serialize)]
+pub struct TagUndoCandidate {
+    pub operation_id: String,
+    pub created_at: String,
+    pub source: Option<String>,
+    pub release_label: Option<String>,
+    /// The selected paths (as given) this operation can restore.
+    pub paths: Vec<String>,
+    /// Files of the whole operation still in the Applied phase.
+    pub total_pending: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -918,12 +942,26 @@ fn backup_path(journal_dir: &Path, op: &str, kind: &str, idx: usize) -> PathBuf 
 
 /// Applies tag edits with a journal. `resolve` re-checks the stable-id gate at apply time and
 /// returns the file to write (the library original for a canonical path).
+#[cfg(test)]
 pub fn apply_tags<G>(
     files: &[TagApplyFile],
     journal_dir: &Path,
     op_id: String,
     source: Option<String>,
     release_id: Option<String>,
+    resolve: G,
+) -> Result<TagApplyResult, String>
+where
+    G: Fn(&str) -> Result<String, String>,
+{
+    apply_tags_with(files, journal_dir, op_id, JournalMeta { source, release_id, release_label: None }, resolve)
+}
+
+pub fn apply_tags_with<G>(
+    files: &[TagApplyFile],
+    journal_dir: &Path,
+    op_id: String,
+    meta: JournalMeta,
     resolve: G,
 ) -> Result<TagApplyResult, String>
 where
@@ -937,8 +975,9 @@ where
         version: 2,
         operation_id: op_id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        source,
-        release_id,
+        source: meta.source,
+        release_id: meta.release_id,
+        release_label: meta.release_label.filter(|s| !s.trim().is_empty()),
         entries: Vec::new(),
     };
     let mut res = TagApplyResult { operation_id: op_id, ..Default::default() };
@@ -1037,16 +1076,45 @@ where
 /// Restores the journaled "before" values for files whose tags still match what we wrote.
 /// Every entry passes the same `resolve` gate as Apply (a file re-indexed with a whole-file
 /// id since, or a hand-edited journal path, is refused) and must resolve to itself.
+#[cfg(test)]
 pub fn undo_tags<G>(op_id: &str, journal_dir: &Path, resolve: G) -> Result<TagApplyResult, String>
+where
+    G: Fn(&str) -> Result<String, String>,
+{
+    undo_tags_scoped(op_id, journal_dir, None, resolve)
+}
+
+/// Current tags still hold every value this entry wrote (the only state Undo will restore from).
+fn still_as_written(entry: &TagJournalEntry, current: &FieldMap) -> bool {
+    entry.after.iter().all(|(f, want)| norm_values(*f, current.get(f)) == norm_values(*f, Some(want)))
+}
+
+/// Like [`undo_tags`], but with `only` set it restores just the entries for those files (given
+/// as the user selected them; each passes `resolve` to its library original). Other entries stay
+/// Applied and can be undone later.
+pub fn undo_tags_scoped<G>(
+    op_id: &str,
+    journal_dir: &Path,
+    only: Option<&[String]>,
+    resolve: G,
+) -> Result<TagApplyResult, String>
 where
     G: Fn(&str) -> Result<String, String>,
 {
     let mut journal = load_journal(journal_dir, op_id)?;
     prepare_journal_dir(journal_dir)?;
+    let scope: Option<std::collections::HashSet<String>> = only.map(|ps| {
+        ps.iter().filter_map(|p| resolve(p).ok()).map(|t| paths::compare_key(&t)).collect()
+    });
     let mut res = TagApplyResult { operation_id: op_id.to_string(), ..Default::default() };
     for i in 0..journal.entries.len() {
         if journal.entries[i].phase != TagEntryPhase::Applied {
             continue;
+        }
+        if let Some(s) = &scope {
+            if !s.contains(&paths::compare_key(&journal.entries[i].path)) {
+                continue;
+            }
         }
         let entry = journal.entries[i].clone();
         let refuse = |res: &mut TagApplyResult, why: String| {
@@ -1076,11 +1144,7 @@ where
                 continue;
             }
         };
-        let untouched = entry
-            .after
-            .iter()
-            .all(|(f, want)| norm_values(*f, current.get(f)) == norm_values(*f, Some(want)));
-        if !untouched {
+        if !still_as_written(&entry, &current) {
             refuse(&mut res, "tags changed since tagging; left as is".into());
             continue;
         }
@@ -1112,6 +1176,65 @@ where
         }
     }
     Ok(res)
+}
+
+/// Earlier tag operations that Undo would accept for the selected files, newest first.
+/// Per file only the newest Applied journal entry counts, and only while the file still holds
+/// what that entry wrote: an older operation buried under a newer one is offered once the newer
+/// one is undone. Unreadable journals are ignored.
+pub fn undo_candidates<G>(selected: &[String], journal_dir: &Path, resolve: G) -> Vec<TagUndoCandidate>
+where
+    G: Fn(&str) -> Result<String, String>,
+{
+    // compare key of the library original -> the path as the user selected it
+    let mut pending: BTreeMap<String, String> = BTreeMap::new();
+    for p in selected {
+        if let Ok(t) = resolve(p) {
+            pending.entry(paths::compare_key(&t)).or_insert_with(|| p.clone());
+        }
+    }
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let Ok(dir) = fs::read_dir(journal_dir) else { return Vec::new() };
+    let mut journals: Vec<TagJournal> = dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let op = name.strip_suffix(".json")?;
+            load_journal(journal_dir, op).ok()
+        })
+        .collect();
+    let stamp = |j: &TagJournal| chrono::DateTime::parse_from_rfc3339(&j.created_at).map(|d| d.timestamp_micros()).unwrap_or(0);
+    journals.sort_by(|a, b| stamp(b).cmp(&stamp(a)).then_with(|| b.operation_id.cmp(&a.operation_id)));
+
+    let mut out = Vec::new();
+    for j in &journals {
+        if pending.is_empty() {
+            break;
+        }
+        let mut hits = Vec::new();
+        for e in j.entries.iter().filter(|e| e.phase == TagEntryPhase::Applied) {
+            let Some(selected_path) = pending.remove(&paths::compare_key(&e.path)) else { continue };
+            let restorable = !e.after.is_empty()
+                && e.after.keys().all(|k| e.before.contains_key(k))
+                && read_current(&e.path).map(|cur| still_as_written(e, &cur)).unwrap_or(false);
+            if restorable {
+                hits.push(selected_path);
+            }
+        }
+        if !hits.is_empty() {
+            out.push(TagUndoCandidate {
+                operation_id: j.operation_id.clone(),
+                created_at: j.created_at.clone(),
+                source: j.source.clone(),
+                release_label: j.release_label.clone(),
+                paths: hits,
+                total_pending: j.entries.iter().filter(|e| e.phase == TagEntryPhase::Applied).count(),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -5871,6 +5871,22 @@ input[type="range"].rd-slider:focus-visible {
   gap: 8px;
   overflow: auto;
 }
+.tagger-undo {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border: 1px solid var(--active-border);
+  border-radius: 5px;
+  font-size: 12px;
+}
+.tagger-undo > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tagger-search {
   display: grid;
   grid-template-columns: 1fr 1fr auto;

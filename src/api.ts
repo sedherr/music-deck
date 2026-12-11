@@ -481,6 +481,19 @@ export interface TagApplyResult {
   halted?: boolean;
 }
 
+/** An earlier tag operation that can still be undone on some of the selected files. */
+export interface TagUndoCandidate {
+  operation_id: string;
+  created_at: string;
+  source: string | null;
+  /** "Artist – Title" of the release (absent in journals older than this field). */
+  release_label: string | null;
+  /** The selected paths this operation can restore. */
+  paths: string[];
+  /** Files of the whole operation still undoable. */
+  total_pending: number;
+}
+
 export interface MovePreviewResult {
   destination_root: string;
   template: string;
@@ -1073,9 +1086,13 @@ export const api = {
   taggerRelease: (source: string, id: string) => backend.call<ReleaseDetail>("tagger_release", { source, id }),
   taggerPreview: (paths: string[], release: ReleaseDetail) =>
     backend.call<TagPreview>("tagger_preview", { pathsIn: paths, release }),
-  taggerApply: (files: TagApplyFile[], source: string | null, releaseId: string | null) =>
-    backend.call<TagApplyResult>("tagger_apply", { files, source, releaseId }),
-  taggerUndo: (operationId: string) => backend.call<TagApplyResult>("tagger_undo", { operationId }),
+  taggerApply: (files: TagApplyFile[], source: string | null, releaseId: string | null, releaseLabel: string | null) =>
+    backend.call<TagApplyResult>("tagger_apply", { files, source, releaseId, releaseLabel }),
+  /** Undo a tag operation; with `paths`, only on those files (the rest stay undoable). */
+  taggerUndo: (operationId: string, paths?: string[]) =>
+    backend.call<TagApplyResult>("tagger_undo", { operationId, pathsIn: paths ?? null }),
+  taggerUndoCandidates: (paths: string[]) =>
+    backend.call<TagUndoCandidate[]>("tagger_undo_candidates", { pathsIn: paths }),
   discogsTokenStatus: () => backend.call<boolean>("discogs_token_status"),
   discogsTokenSet: (token: string) => backend.call<boolean>("discogs_token_set", { token }),
   discogsTokenClear: () => backend.call<void>("discogs_token_clear"),
@@ -2201,6 +2218,7 @@ function createPreviewBackend(): Backend {
     tagger_undo: (): TagApplyResult => ({
       operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [],
     }),
+    tagger_undo_candidates: (): TagUndoCandidate[] => [],
     discogs_token_status: () => false,
     undo_move_to_library: (): MoveExecuteResult => ({
       undo_available: true,

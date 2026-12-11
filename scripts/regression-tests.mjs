@@ -448,3 +448,28 @@ test("v0.5.7 tagger wiring: Find Tags in the context menu and Incoming bar; toke
   assert.match(section, /type="password"/);
   assert.doesNotMatch(section, /localStorage|saveConfigPatch|uiPrefs/, "token goes only to the OS credential store");
 });
+
+test("v0.5.7 tag undo banner: Find Tags offers Undo for earlier tag writes on the selected files, scoped to them", async () => {
+  const { fmtAgo, undoBannerText } = await loadPureModule("src/tagOps.ts");
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  assert.equal(fmtAgo("2026-12-11T11:59:30Z", now), "just now");
+  assert.equal(fmtAgo("2026-12-11T11:55:00Z", now), "5 min ago");
+  assert.equal(fmtAgo("2026-12-11T10:00:00+00:00", now), "2 h ago");
+  assert.equal(fmtAgo("2026-12-10T12:00:00Z", now), "1 day ago");
+  assert.equal(fmtAgo("2026-10-01T12:00:00Z", now), "on 2026-10-01");
+  assert.equal(fmtAgo("garbage", now), "earlier");
+  const c = { operation_id: "op", created_at: "2026-12-11T10:00:00Z", source: "musicbrainz", release_label: "Aphex Twin – SAW", paths: ["a", "b"], total_pending: 3 };
+  assert.equal(undoBannerText(c, 3, now), "Tagged 2 h ago from MusicBrainz · Aphex Twin – SAW · 2 of 3 selected files");
+  assert.equal(undoBannerText({ ...c, source: null, release_label: null, paths: ["a"] }, 1, now), "Tagged 2 h ago · 1 of 1 selected file");
+
+  const api = read("src/api.ts");
+  assert.match(api, /"tagger_undo", \{ operationId, pathsIn: paths \?\? null \}/, "undo can be scoped to the selection");
+  assert.match(api, /"tagger_undo_candidates", \{ pathsIn: paths \}/);
+  const dlg = read("src/views/TaggerDialog.ts");
+  assert.match(dlg, /api\.taggerUndo\(cand\.operation_id, cand\.paths\)/, "banner undo touches only the selected files");
+  assert.match(dlg, /void this\.loadUndoCandidates\(\);/, "candidates load when the dialog opens");
+  assert.match(dlg, /act === "undo-prev" && !this\.busy/, "no undo while another action runs");
+  assert.match(dlg, /release\.artist\} – \$\{release\.title\}/, "apply journals the release label");
+  const main = read("src-tauri/src/main.rs");
+  assert.match(main, /tagger::commands::tagger_undo_candidates/, "command is registered");
+});
