@@ -150,7 +150,7 @@ export class OnboardingModal {
       this.busy = true;
       this.render(canDismiss);
       try {
-        const base: AppConfig = store.appConfig?.config ?? {
+        const base: Partial<AppConfig> = store.appConfig?.config ?? {
           version: 1,
           mode: "standalone",
           library_folders: [],

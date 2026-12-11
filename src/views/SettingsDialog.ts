@@ -438,7 +438,7 @@ export class SettingsController {
   }
 
   private async saveConfigPatch(patch: Partial<AppConfig>): Promise<boolean> {
-    const base: AppConfig = store.appConfig?.config ?? {
+    const base: Partial<AppConfig> = store.appConfig?.config ?? {
       version: 1,
       mode: "standalone",
       library_folders: [],

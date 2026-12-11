@@ -86,6 +86,7 @@ fn export_all(out_dir: &Path) {
         crate::commands::TrackPropertiesReport,
         crate::commands::InspectTrackInput,
         crate::commands::ResolvedShellBatch,
+        crate::commands::ResolvedShellOpen,
         crate::db::indexer::ScanProgress,
     );
 }

@@ -362,7 +362,7 @@ export class RadioView {
     const known = new Set<string>(["none"]);
     const groups: string[] = [];
     if (c) {
-      const grp = (label: string, type: string, items: { id: string; label: string; count: number; unheard_count?: number }[]) => {
+      const grp = (label: string, type: string, items: { id: string; label: string; count: number; unheard_count?: number | null }[]) => {
         if (!items.length) return;
         groups.push(
           `<optgroup label="${esc(label)}">${items

@@ -11,6 +11,7 @@ import type {
   EngineStatus,
   EventMap,
   IncomingScanResult,
+  MoveExecuteResponse,
   MoveExecuteResult,
   MovePreviewResult,
   OutputMode,
@@ -141,6 +142,7 @@ export function createPreviewBackend(): Backend {
     channels: null,
     container: null,
     device: "Preview (no audio output)",
+    preferred_device: null,
     dac_locked: false,
     volume: 0.8,
     pitch: 0,
@@ -252,11 +254,12 @@ export function createPreviewBackend(): Backend {
   const emptyDeck = (): RadioDeckSnapshot => ({
     track_id: null, title: "", artist: "", album: "", base_bpm: 0, effective_bpm: 0, pitch_pct: 0, half_time: false,
     base_key: "", shifted_key: "", semitones: 0, position_ms: 0, duration_ms: 0, cue_in_ms: 0, cue_out_ms: 0,
-    hold: false, is_5star: false, is_unheard: false,
+    hold: false, is_5star: false, is_unheard: false, next_chop_ms: null,
   });
   const radio: RadioStatePayload = {
     active: false, playing: false, planner: "preview", params: { ...RADIO_DEFAULTS },
-    deck_a: emptyDeck(), deck_b: emptyDeck(), active_deck: "A", auto_mix: true, chop_active: false, peaks_seq: 0,
+    deck_a: emptyDeck(), deck_b: emptyDeck(), active_deck: "A", auto_mix: true, chop_active: false,
+    chop_pattern: null, chop_delay_ms: 0, chop_seq: 0, peaks_seq: 0,
     crossfader: 0, bass_owner: "A", lufs_out: -14, limiter_gr_db: 0, vocal_clash: 0, queue: [], played: [],
   };
   const radioItems = new Map<string, RadioArcItem>();
@@ -321,6 +324,7 @@ export function createPreviewBackend(): Backend {
     hold: false,
     is_5star: it.is_5star,
     is_unheard: it.is_unheard,
+    next_chop_ms: null,
   });
   const crateMatch = (t: Track, p: RadioParams) => {
     if (!p.crate_value || p.crate_type === "none") return true;
@@ -1018,6 +1022,11 @@ export function createPreviewBackend(): Backend {
         global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
         check_updates: true,
         onboarding_completed: true,
+        move_template: "{artist}/{album}/{track_num} - {title}",
+        move_to_library_enabled: false,
+        ingest_root: null,
+        incoming_folders: [],
+        context_menu_enabled: false,
       },
       platform: "windows",
       app_version: "0.1.0",
@@ -1120,9 +1129,15 @@ export function createPreviewBackend(): Backend {
       ready_count: 0,
       conflict_count: 0,
       blocked_count: 0,
+      duplicate_count: 0,
+      upgrade_count: 0,
       total_bytes: 0,
+      same_volume: true,
+      required_bytes: 0,
     }),
-    execute_move_to_library: (): MoveExecuteResult => ({
+    execute_move_to_library: (): MoveExecuteResponse => ({
+      moved_tracks: [],
+      relinked_playlist_entries: 0,
       undo_available: true,
       operation_id: "preview-op",
       moved: 0,
@@ -1140,10 +1155,10 @@ export function createPreviewBackend(): Backend {
       artist: "", album: "", file_count: 0, candidates: [], discogs_enabled: false, errors: [],
     }),
     tagger_apply: (): TagApplyResult => ({
-      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [],
+      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [], halted: false,
     }),
     tagger_undo: (): TagApplyResult => ({
-      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [],
+      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [], halted: false,
     }),
     tagger_undo_candidates: (): TagUndoCandidate[] => [],
     discogs_token_status: () => false,
@@ -1156,7 +1171,6 @@ export function createPreviewBackend(): Backend {
       pruned_dirs: 0,
       moved_pairs: [],
       locked_sources: [],
-      relinked_playlist_entries: 0,
       errors: [],
       cancelled: false,
       recovery_needed: false,

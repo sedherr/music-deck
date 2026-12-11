@@ -8,132 +8,188 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+// IPC types generated from the Rust definitions (src/bindings/, `npm run gen:bindings`; see
+// docs/ipc-types-plan.md). Only types with no Rust twin are written by hand below.
+import type { AiReadiness } from "./bindings/AiReadiness";
+import type { AppConfig } from "./bindings/AppConfig";
+import type { AppConfigPayload } from "./bindings/AppConfigPayload";
+import type { ApprovedMovePair } from "./bindings/ApprovedMovePair";
+import type { AudioDeviceInfo } from "./bindings/AudioDeviceInfo";
+import type { CatalogMode } from "./bindings/CatalogMode";
+import type { CoreStatus } from "./bindings/CoreStatus";
+import type { Diagnostics as DiagnosticsWire } from "./bindings/Diagnostics";
+import type { EngineStatus } from "./bindings/EngineStatus";
+import type { IncomingScanResult } from "./bindings/IncomingScanResult";
+import type { InspectedTrackProperties } from "./bindings/InspectedTrackProperties";
+import type { InspectTrackInput } from "./bindings/InspectTrackInput";
+import type { MovedPair } from "./bindings/MovedPair";
+import type { MoveExecuteResponse } from "./bindings/MoveExecuteResponse";
+import type { MoveExecuteResult } from "./bindings/MoveExecuteResult";
+import type { MovePreviewItem } from "./bindings/MovePreviewItem";
+import type { MovePreviewResult } from "./bindings/MovePreviewResult";
+import type { MoveProgress } from "./bindings/MoveProgress";
+import type { OmakasePick } from "./bindings/OmakasePick";
+import type { PlaylistCapabilities } from "./bindings/PlaylistCapabilities";
+import type { PlaylistDetail } from "./bindings/PlaylistDetail";
+import type { PlaylistEntry } from "./bindings/PlaylistEntry";
+import type { PlaylistItemInput } from "./bindings/PlaylistItemInput";
+import type { PlaylistMutationOp } from "./bindings/PlaylistMutationOp";
+import type { PlaylistMutationResult } from "./bindings/PlaylistMutationResult";
+import type { PlaylistSummary } from "./bindings/PlaylistSummary";
+import type { AudioPositionEvent as PositionEvent } from "./bindings/AudioPositionEvent";
+import type { PreviewResolved } from "./bindings/PreviewResolved";
+import type { RadioArcItem } from "./bindings/RadioArcItem";
+import type { RadioCrate } from "./bindings/RadioCrate";
+import type { RadioCrates } from "./bindings/RadioCrates";
+import type { RadioDeckAction } from "./bindings/RadioDeckAction";
+import type { RadioDeckSnapshot } from "./bindings/RadioDeckSnapshot";
+import type { RadioParams } from "./bindings/RadioParams";
+import type { RadioPlayedItem } from "./bindings/RadioPlayedItem";
+import type { RadioStatePayload } from "./bindings/RadioStatePayload";
+import type { RecentPlayItem } from "./bindings/RecentPlayItem";
+import type { RecycleBinResult } from "./bindings/RecycleBinResult";
+import type { ReleaseCandidate } from "./bindings/ReleaseCandidate";
+import type { ReleaseDetail } from "./bindings/ReleaseDetail";
+import type { ReleaseTrack } from "./bindings/ReleaseTrack";
+import type { ResolvedShellBatch } from "./bindings/ResolvedShellBatch";
+import type { ResolvedShellOpen } from "./bindings/ResolvedShellOpen";
+import type { RevealResult } from "./bindings/RevealResult";
+import type { RoulettePackSummary as RoulettePackSummaryWire } from "./bindings/RoulettePackSummary";
+import type { ScanProgress } from "./bindings/ScanProgress";
+import type { ScoutItem } from "./bindings/ScoutItem";
+import type { ScoutMute } from "./bindings/ScoutMute";
+import type { ScoutProgress } from "./bindings/ScoutProgress";
+import type { ScoutSnapshot } from "./bindings/ScoutSnapshot";
+import type { SearchHit } from "./bindings/SearchHit";
+import type { ShellMenuStatus } from "./bindings/ShellMenuStatus";
+import type { StagedRouletteItem } from "./bindings/StagedRouletteItem";
+import type { StemCacheStats } from "./bindings/StemCacheStats";
+import type { TagApplyFile } from "./bindings/TagApplyFile";
+import type { TagApplyResult } from "./bindings/TagApplyResult";
+import type { TagField } from "./bindings/TagField";
+import type { FieldChange as TagFieldChange } from "./bindings/FieldChange";
+import type { TagPreview } from "./bindings/TagPreview";
+import type { TagPreviewFile } from "./bindings/TagPreviewFile";
+import type { TagSearchResponse } from "./bindings/TagSearchResponse";
+import type { TagUndoCandidate } from "./bindings/TagUndoCandidate";
+import type { TailscaleStatus } from "./bindings/TailscaleStatus";
+import type { TasteProfile } from "./bindings/TasteProfile";
+import type { TasteSeed } from "./bindings/TasteSeed";
+import type { Track } from "./bindings/Track";
+import type { TrackEndedEvent } from "./bindings/TrackEndedEvent";
+import type { TrackPropertiesReport } from "./bindings/TrackPropertiesReport";
+import type { TrackPropertiesSummary } from "./bindings/TrackPropertiesSummary";
+import type { TrackStartedEvent } from "./bindings/TrackStartedEvent";
+import type { UmapPoint } from "./bindings/UmapPoint";
+import type { UpdateInfo } from "./bindings/UpdateInfo";
+import type { UpdateProgressEvent } from "./bindings/UpdateProgressEvent";
+import type { WantlistItem } from "./bindings/WantlistItem";
+export type {
+  AiReadiness,
+  AppConfig,
+  AppConfigPayload,
+  ApprovedMovePair,
+  AudioDeviceInfo,
+  CatalogMode,
+  CoreStatus,
+  EngineStatus,
+  IncomingScanResult,
+  InspectedTrackProperties,
+  InspectTrackInput,
+  MovedPair,
+  MoveExecuteResponse,
+  MoveExecuteResult,
+  MovePreviewItem,
+  MovePreviewResult,
+  MoveProgress,
+  OmakasePick,
+  PlaylistCapabilities,
+  PlaylistDetail,
+  PlaylistEntry,
+  PlaylistItemInput,
+  PlaylistMutationOp,
+  PlaylistMutationResult,
+  PlaylistSummary,
+  PositionEvent,
+  PreviewResolved,
+  RadioArcItem,
+  RadioCrate,
+  RadioCrates,
+  RadioDeckAction,
+  RadioDeckSnapshot,
+  RadioParams,
+  RadioPlayedItem,
+  RadioStatePayload,
+  RecentPlayItem,
+  RecycleBinResult,
+  ReleaseCandidate,
+  ReleaseDetail,
+  ReleaseTrack,
+  ResolvedShellBatch,
+  ResolvedShellOpen,
+  RevealResult,
+  ScanProgress,
+  ScoutItem,
+  ScoutMute,
+  ScoutProgress,
+  ScoutSnapshot,
+  SearchHit,
+  ShellMenuStatus,
+  StagedRouletteItem,
+  StemCacheStats,
+  TagApplyFile,
+  TagApplyResult,
+  TagField,
+  TagFieldChange,
+  TagPreview,
+  TagPreviewFile,
+  TagSearchResponse,
+  TagUndoCandidate,
+  TailscaleStatus,
+  TasteProfile,
+  TasteSeed,
+  Track,
+  TrackEndedEvent,
+  TrackPropertiesReport,
+  TrackPropertiesSummary,
+  TrackStartedEvent,
+  UmapPoint,
+  UpdateInfo,
+  UpdateProgressEvent,
+  WantlistItem,
+};
+
 export const IS_TAURI = "__TAURI_INTERNALS__" in window;
 
 export type Stars = number;
 
-export interface Track {
-  id: string;
-  path: string;
-  title: string;
-  artist: string;
-  album: string;
-  album_artist: string | null;
-  track_no: number | null;
-  year: number | null;
-  genre: string | null;
-  scene: string | null;
-  label: string | null;
-  moniker: string | null;
-  creator: string | null;
-  duration_ms: number | null;
-  sample_rate: number | null;
-  bit_depth: number | null;
-  channels: number | null;
-  codec: string | null;
-  bpm: number | null;
-  musical_key: string | null;
-  dr: number | null;
-  rg_track_gain: number | null;
-  rg_track_peak: number | null;
-  cue_start_sample: number | null;
-  cue_end_sample: number | null;
-  script_variants_json: string | null;
-  atlas_id: number | null;
-  atlas_uv: [number, number, number, number] | null;
-  taste_prior: number | null;
-  release_id: string | null;
-  nearest_neg_pole_sim: number | null;
-  catalog_number: string | null;
-  discogs_release_id: number | null;
-  play_count: number;
-  rating: Stars | null;
-}
+// Fields Rust passes through as untyped JSON (`JsonValue`), narrowed here to what the UI reads.
+// They are deliberate exceptions (docs/ipc-types-plan.md §16); every other field is generated.
 
-export interface UmapPoint {
-  id: string;
-  x: number;
-  y: number;
-  z: number;
-}
+/** `get_diagnostics`: the free-form sections are always objects (or arrays of row objects). */
+export type Diagnostics = Omit<DiagnosticsWire, "anomalies" | "taste_gaps" | "catalog" | "telemetry"> & {
+  anomalies: Record<string, unknown>[];
+  taste_gaps: Record<string, unknown>[];
+  catalog: Record<string, unknown>;
+  telemetry: Record<string, unknown>;
+};
 
-export type OutputMode = "Shared" | "Bit-Perfect" | "DSP Pitch" | "32f DJ";
+/** `provenance` is the pack's own JSON file (written by ableton-sample-roulette), passed through. */
+export type RoulettePackSummary = Omit<RoulettePackSummaryWire, "provenance"> & {
+  provenance: {
+    schema_version?: number;
+    target_bpm?: number;
+    bars?: number;
+    lanes?: RoulettePackLane[];
+  };
+};
+
+/** Narrowed in Rust (`#[ts(type)]`, checked against its producers); derived so it can't drift. */
+export type OutputMode = EngineStatus["mode"];
 
 export type RadioCrateType = "none" | "scene" | "label" | "cohort";
 
-export interface RadioParams {
-  station: string;
-  crate_type: string; // RadioCrateType
-  crate_value: string | null;
-  seed_track_id: string | null;
-  seed_query: string | null;
-  screw_bias_pct: number;
-  arc_drift: number;
-  anchor_gravity: number;
-  unheard_ratio: number;
-  bumper_mode: string;
-  auto_chop: boolean;
-}
-
-export interface RadioArcItem {
-  track_id: string;
-  title: string;
-  artist: string;
-  album: string;
-  bpm: number;
-  pitch_pct: number;
-  half_time: boolean;
-  effective_bpm: number;
-  base_key: string;
-  shifted_key: string;
-  delta_camelot: number;
-  fold_mode: string;
-  cue_in_ms: number;
-  cue_out_ms: number;
-  lufs_integrated: number;
-  is_5star: boolean;
-  is_unheard: boolean;
-  needs_bumper: boolean;
-  transition_style: string;
-}
-
-export interface RadioPlayedItem {
-  track_id: string;
-  title: string;
-  artist: string;
-  album: string;
-  effective_bpm: number;
-  pitch_pct: number;
-  shifted_key: string;
-  is_5star: boolean;
-}
-
-export interface RadioCrate {
-  id: string;
-  label: string;
-  count: number;
-}
-
 export type RouletteLaneName = "drums" | "harmonic" | "bass" | "vocal";
-
-export interface StagedRouletteItem {
-  item_id: string;
-  track_id: string;
-  start_bar: number;
-  end_bar: number;
-  start_ms?: number | null;
-  end_ms?: number | null;
-  lane_hint: string;
-  created_at: string;
-}
-
-export interface RecentPlayItem {
-  track_id: string;
-  started_at: string;
-  listen_mode: string;
-  listened_ms: number;
-  completion_ratio: number;
-}
 
 export interface RoulettePackLane {
   lane: RouletteLaneName;
@@ -156,20 +212,8 @@ export interface RoulettePackLane {
   duration_s: number;
 }
 
-export interface RoulettePackSummary {
-  pack_name: string;
-  pack_dir: string;
-  als_path: string | null;
-  adg_path: string | null;
-  preview_path: string | null;
-  modified_ms: number;
-  provenance: {
-    schema_version?: number;
-    target_bpm?: number;
-    bars?: number;
-    lanes?: RoulettePackLane[];
-  };
-}
+// music-core contract types: commands that proxy music-core responses unchanged (Rust passes them
+// through as JSON). Checked by hand against music-core's server code; docs/ipc-types-plan.md §16.
 
 export interface LoopSearchItem {
   track_id: string;
@@ -201,138 +245,6 @@ export interface StemJobResponse {
   stem: string;
   result: Record<string, unknown> | null;
   error: string | null;
-}
-
-export interface RadioCrates {
-  scenes: RadioCrate[];
-  labels: RadioCrate[];
-  cohorts: (RadioCrate & { unheard_count: number })[];
-}
-
-export interface RadioDeckSnapshot {
-  track_id: string | null;
-  title: string;
-  artist: string;
-  album: string;
-  base_bpm: number;
-  effective_bpm: number;
-  pitch_pct: number;
-  half_time: boolean;
-  base_key: string;
-  shifted_key: string;
-  semitones: number;
-  position_ms: number;
-  duration_ms: number;
-  cue_in_ms: number;
-  cue_out_ms: number;
-  hold: boolean;
-  is_5star: boolean;
-  is_unheard: boolean;
-  next_chop_ms?: number | null;
-}
-
-export interface RadioStatePayload {
-  active: boolean;
-  playing: boolean;
-  planner: string;
-  params: RadioParams;
-  deck_a: RadioDeckSnapshot;
-  deck_b: RadioDeckSnapshot;
-  active_deck: "A" | "B";
-  auto_mix: boolean;
-  chop_active: boolean;
-  chop_pattern?: string | null;
-  chop_delay_ms?: number;
-  chop_seq?: number;
-  peaks_seq: number;
-  crossfader: number;
-  bass_owner: string;
-  lufs_out: number;
-  limiter_gr_db: number;
-  vocal_clash: number;
-  queue: RadioArcItem[];
-  played: RadioPlayedItem[];
-}
-
-export type RadioDeckAction =
-  | { action: "set_pitch"; deck: "A" | "B"; pitch_pct: number }
-  | { action: "toggle_half_time"; deck: "A" | "B" }
-  | { action: "toggle_hold_a" }
-  | { action: "toggle_hold"; deck: "A" | "B" }
-  | { action: "set_auto_mix"; enabled: boolean }
-  | { action: "trigger_chop"; beats?: number }
-  | { action: "reroll_cued" }
-  | { action: "set_crossfader"; value: number }
-  | { action: "set_bass_owner"; deck: "A" | "B" }
-  | { action: "drop_next" }
-  | { action: "reroll_b" }
-  | { action: "dislike_cut"; track_id?: string | null }
-  | { action: "eject_queue"; index: number }
-  | { action: "set_auto_chop"; enabled: boolean }
-  | { action: "seek_deck"; deck: "A" | "B"; position_ms: number };
-
-export interface EngineStatus {
-  playing: boolean;
-  track_id: string | null;
-  mode: OutputMode;
-  codec: string | null;
-  lossless: boolean;
-  sample_rate: number | null;
-  bit_depth: number | null;
-  channels: number | null;
-  container: string | null;
-  device: string | null;
-  preferred_device?: string | null;
-  dac_locked: boolean;
-  volume: number;
-  pitch: number;
-  position_ms: number;
-  duration_ms: number | null;
-  note: string | null;
-  omakase_session: string | null;
-}
-
-export interface AudioDeviceInfo {
-  name: string;
-  is_default: boolean;
-  is_virtual: boolean;
-}
-
-export interface StemCacheStats {
-  path: string;
-  bytes: number;
-  cap_bytes: number;
-  file_count: number;
-}
-
-export type CatalogMode = "standalone" | "external_core";
-
-export interface AppConfig {
-  version: number;
-  mode: CatalogMode;
-  library_folders: string[];
-  external_index_root: string | null;
-  core_url: string | null;
-  core_dir: string | null;
-  core_bearer_token?: string | null;
-  core_tailscale_enabled?: boolean;
-  core_tailscale_ip?: string | null;
-  stems_root: string | null;
-  packs_root: string | null;
-  ableton_path: string | null;
-  global_hotkeys: Record<string, string>;
-  check_updates: boolean;
-  onboarding_completed: boolean;
-  move_template?: string;
-  move_to_library_enabled?: boolean;
-  ingest_root?: string | null;
-  incoming_folders?: string[];
-  context_menu_enabled?: boolean;
-}
-
-export interface MovedPair {
-  from: string;
-  to: string;
 }
 
 export interface CoreSyncStatus {
@@ -371,522 +283,6 @@ export interface CoreEnrichTriggerResponse {
   status: string;
   triggered: boolean;
   enrich: CoreEnrichStatus | null;
-}
-
-export interface MovePreviewItem {
-  source: string;
-  destination: string;
-  is_companion: boolean;
-  size_bytes: number;
-  status: "ready" | "conflict" | "blocked" | "error";
-  reason: string | null;
-  catalog_match?: "duplicate" | "upgrade" | string | null;
-  catalog_match_detail?: string | null;
-  existing_path?: string | null;
-  existing_codec?: string | null;
-  /** Source shares the destination volume (v0.5.7). */
-  same_volume?: boolean;
-}
-
-// ---------------------------------------------------------------- auto-tagger (v0.5.7 Step 1)
-
-export type TagField =
-  | "artist" | "album_artist" | "album" | "title" | "track_number" | "track_total"
-  | "disc_number" | "disc_total" | "date" | "label" | "catalog_number" | "genre" | "style"
-  | "musicbrainz_release_id" | "musicbrainz_recording_id" | "musicbrainz_release_group_id"
-  | "discogs_release_id";
-
-export interface ReleaseCandidate {
-  source: "musicbrainz" | "discogs";
-  id: string;
-  title: string;
-  artist: string;
-  year: string | null;
-  country: string | null;
-  label: string | null;
-  catalog_no: string | null;
-  format: string | null;
-  track_count: number | null;
-  score: number;
-}
-
-export interface ReleaseTrack {
-  disc: number;
-  position: number;
-  title: string;
-  artist: string | null;
-  length_ms: number | null;
-  recording_id: string | null;
-}
-
-export interface ReleaseDetail {
-  source: "musicbrainz" | "discogs";
-  id: string;
-  title: string;
-  artist: string;
-  date: string | null;
-  label: string | null;
-  catalog_no: string | null;
-  genre: string | null;
-  style: string | null;
-  release_group_id: string | null;
-  disc_total: number;
-  tracks: ReleaseTrack[];
-}
-
-export interface TagSearchResponse {
-  artist: string;
-  album: string;
-  file_count: number;
-  candidates: ReleaseCandidate[];
-  discogs_enabled: boolean;
-  errors: string[];
-}
-
-export interface TagFieldChange {
-  field: TagField;
-  current: string | null;
-  proposed: string;
-}
-
-export interface TagPreviewFile {
-  path: string;
-  taggable: boolean;
-  reason: string | null;
-  matched: { disc: number; position: number; title: string; length_ms: number | null } | null;
-  duration_warning: boolean;
-  changes: TagFieldChange[];
-}
-
-export interface TagPreview {
-  release: ReleaseDetail;
-  files: TagPreviewFile[];
-  unmatched_tracks: number;
-}
-
-export interface TagApplyFile {
-  path: string;
-  set: Partial<Record<TagField, string>>;
-}
-
-export interface TagApplyResult {
-  operation_id: string;
-  applied: number;
-  skipped: number;
-  failed: number;
-  undo_available: boolean;
-  changed_paths: string[];
-  errors: string[];
-  /** The batch stopped: a file could not be restored after a failed write (safety copy kept). */
-  halted?: boolean;
-}
-
-/** An earlier tag operation that can still be undone on some of the selected files. */
-export interface TagUndoCandidate {
-  operation_id: string;
-  created_at: string;
-  source: string | null;
-  /** "Artist – Title" of the release (absent in journals older than this field). */
-  release_label: string | null;
-  /** The selected paths this operation can restore. */
-  paths: string[];
-  /** Files of the whole operation still undoable. */
-  total_pending: number;
-}
-
-export interface MovePreviewResult {
-  destination_root: string;
-  template: string;
-  items: MovePreviewItem[];
-  ready_count: number;
-  conflict_count: number;
-  blocked_count: number;
-  duplicate_count?: number;
-  upgrade_count?: number;
-  total_bytes: number;
-  /** Free bytes on the destination volume, when the OS reports it. */
-  free_bytes?: number | null;
-  /** All ready sources already live on the destination volume. */
-  same_volume?: boolean;
-  required_bytes?: number;
-  space_warning?: string | null;
-}
-
-export interface ApprovedMovePair {
-  source: string;
-  destination: string;
-  is_companion: boolean;
-  expected_size_bytes: number | null;
-}
-
-export interface MoveExecuteResult {
-  undo_available: boolean;
-  operation_id: string;
-  moved: number;
-  skipped: number;
-  failed: number;
-  pruned_dirs: number;
-  moved_pairs: MovedPair[];
-  locked_sources?: MovedPair[];
-  moved_tracks?: Track[];
-  relinked_playlist_entries?: number;
-  errors: string[];
-  cancelled?: boolean;
-  recovery_needed?: boolean;
-}
-
-export interface IncomingScanResult {
-  folders: string[];
-  tracks: Track[];
-  album_count: number;
-}
-
-export interface RecycleBinResult {
-  trashed: string[];
-  skipped: string[];
-  errors: string[];
-}
-
-export interface MoveProgress {
-  phase: "planning" | "moving" | "pruning" | "undoing" | "done" | "cancelled" | "error" | string;
-  operation_id?: string | null;
-  current: number;
-  total: number;
-  moved: number;
-  skipped: number;
-  failed: number;
-  bytes_done: number;
-  bytes_total: number;
-  current_file: string | null;
-  message: string;
-}
-
-export interface ShellMenuStatus {
-  enabled: boolean;
-  supported: boolean;
-  platform: string;
-  detail: string;
-}
-
-export interface ResolvedShellOpen {
-  action: "play" | "enqueue" | string;
-  track_ids: string[];
-  external_tracks: Track[];
-  unmatched_paths: string[];
-}
-
-export interface ResolvedShellBatch extends ResolvedShellOpen {
-  seq: number;
-}
-
-export interface AppConfigPayload {
-  config: AppConfig;
-  platform: string;
-  app_version: string;
-  index_root: string;
-  catalog_exists: boolean;
-  scan_running: boolean;
-  supports_wasapi_exclusive: boolean;
-}
-
-export interface ScanProgress {
-  phase: "scanning" | "covers" | "done" | "error";
-  scanned: number;
-  total: number;
-  added: number;
-  updated: number;
-  message: string;
-}
-
-export interface AiReadiness {
-  platform: string;
-  accelerator: "cuda" | "mps" | "cpu";
-  gpu_name: string | null;
-  uv_available: boolean;
-  core_detected: boolean;
-  core_reachable: boolean;
-  ableton_detected: boolean;
-  ableton_path: string | null;
-  m4l_bridge_installed?: boolean;
-}
-
-export interface TailscaleStatus {
-  installed: boolean;
-  ipv4: string | null;
-  mobile_url: string | null;
-}
-
-export interface UpdateInfo {
-  current_version: string;
-  latest_version: string | null;
-  update_available: boolean;
-  can_auto_install: boolean;
-  release_url: string | null;
-  release_notes: string | null;
-  note: string | null;
-}
-
-export interface UpdateProgressEvent {
-  stage: string;
-  downloaded: number;
-  total: number | null;
-}
-
-export interface TasteSeed {
-  name: string;
-  score: number;
-  plays: number;
-  avg_completion: number;
-  likes: number;
-  track_count: number;
-}
-
-export interface TasteProfile {
-  top_artists: TasteSeed[];
-  top_labels: TasteSeed[];
-  top_genres: TasteSeed[];
-  avoided_artists: string[];
-  signal_source: string;
-  total_play_events: number;
-}
-
-export interface ScoutItem {
-  item_id: string;
-  source: string;
-  kind: string;
-  artist: string;
-  title: string;
-  label: string | null;
-  release_date: string | null;
-  cover_url: string | null;
-  external_url: string | null;
-  preview_url: string | null;
-  seed_reason: string;
-  score: number;
-  fetched_at: string;
-  dismissed_at: string | null;
-}
-
-export interface WantlistItem {
-  want_id: string;
-  artist: string;
-  title: string;
-  label: string | null;
-  release_date: string | null;
-  cover_url: string | null;
-  external_url: string | null;
-  source: string;
-  status: string;
-  matched_release_id: string | null;
-  added_at: string;
-  acquired_at: string | null;
-}
-
-export interface ScoutMute {
-  kind: string;
-  name_norm: string;
-  display_name: string;
-  created_at: string;
-}
-
-export interface ScoutProgress {
-  phase: string;
-  done: number;
-  total: number;
-  message: string;
-  found: number;
-}
-
-export interface ScoutSnapshot {
-  items: ScoutItem[];
-  wantlist: WantlistItem[];
-  mutes: ScoutMute[];
-  last_fetched_at: string | null;
-  refreshing: boolean;
-}
-
-export interface PreviewResolved {
-  local_path: string;
-  track_id: string;
-  preview_url: string;
-  cover_url: string | null;
-}
-
-export interface PlaylistCapabilities {
-  can_reorder: boolean;
-  can_append: boolean;
-  can_remove: boolean;
-  can_rename: boolean;
-  can_delete: boolean;
-  can_hide: boolean;
-  can_reset: boolean;
-}
-
-export interface PlaylistSummary {
-  id: string;
-  name: string;
-  source_kind: "native" | "fb2k" | "m3u" | string;
-  mode: "live_import" | "snapshot" | "native" | string;
-  source_status: "native" | "live" | "unchanged" | "source_changed" | "source_missing" | string;
-  hidden: boolean;
-  revision: number;
-  item_count: number;
-  unresolved_count: number;
-  capabilities: PlaylistCapabilities;
-}
-
-export interface PlaylistEntry {
-  entry_id: string;
-  ordinal: number;
-  locator: string;
-  cue_locator: string | null;
-  track_id: string | null;
-  resolution: "catalog" | "external" | "missing" | string;
-  display_name: string;
-  added_at: string;
-}
-
-export interface PlaylistDetail {
-  summary: PlaylistSummary;
-  entries: PlaylistEntry[];
-  extra_tracks: Track[];
-}
-
-export interface PlaylistItemInput {
-  locator: string;
-  cue_locator?: string | null;
-  track_id_hint?: string | null;
-}
-
-export type PlaylistMutationOp =
-  | { op: "append"; items: PlaylistItemInput[]; skip_existing?: boolean }
-  | { op: "remove"; entry_ids: string[] }
-  | { op: "move"; entry_ids: string[]; before_entry_id: string | null }
-  | { op: "permanent_sort"; ordered_entry_ids: string[] }
-  | { op: "rename"; name: string }
-  | { op: "set_hidden"; hidden: boolean }
-  | { op: "delete" }
-  | { op: "reset" }
-  | { op: "undo"; operation_id: string };
-
-export interface PlaylistMutationResult {
-  playlist_id: string;
-  revision: number;
-  operation_id: string | null;
-  inserted_count: number;
-  skipped_count: number;
-  removed_count: number;
-  moved_count: number;
-  summary: PlaylistSummary | null;
-  entries: PlaylistEntry[];
-  extra_tracks: Track[];
-}
-
-export interface RevealResult {
-  revealed: number;
-  errors: string[];
-}
-
-export interface InspectTrackInput {
-  track_id?: string | null;
-  locator?: string | null;
-  cue_locator?: string | null;
-}
-
-export interface InspectedTrackProperties {
-  track_id: string | null;
-  display_path: string;
-  exists: boolean;
-  resolution: "catalog" | "external" | "missing" | string;
-  file_size_bytes: number | null;
-  modified_at: string | null;
-  codec: string | null;
-  sample_rate: number | null;
-  bit_depth: number | null;
-  channels: number | null;
-  bitrate_kbps: number | null;
-  duration_ms: number | null;
-  title: string | null;
-  artist: string | null;
-  album: string | null;
-  album_artist: string | null;
-  track_no: number | null;
-  disc_no: number | null;
-  year: number | null;
-  genre: string | null;
-  comment: string | null;
-  cue_locator: string | null;
-  cue_start_sample: number | null;
-  cue_end_sample: number | null;
-  error: string | null;
-}
-
-export interface TrackPropertiesSummary {
-  total_entries: number;
-  unique_files: number;
-  existing_files: number;
-  missing_files: number;
-  total_size_bytes: number;
-  total_duration_ms: number;
-  unique_folders: number;
-  codecs: Record<string, number>;
-}
-
-export interface TrackPropertiesReport {
-  items: InspectedTrackProperties[];
-  summary: TrackPropertiesSummary;
-}
-
-export interface SearchHit {
-  track_id: string;
-  score: number | null;
-}
-
-export interface OmakasePick {
-  session_id: string;
-  track_id: string;
-  prior_score: number;
-}
-
-export interface CoreStatus {
-  reachable: boolean;
-  ws_connected: boolean;
-  last_sync: unknown;
-  last_sync_at: string | null;
-  last_error: string | null;
-}
-
-export interface Diagnostics {
-  anomalies: Record<string, unknown>[];
-  taste_gaps: Record<string, unknown>[];
-  engine: EngineStatus;
-  core: CoreStatus;
-  catalog: Record<string, unknown>;
-  telemetry: Record<string, unknown>;
-  log: { at: string; source: string; message: string }[];
-}
-
-export interface PositionEvent {
-  trackId: string;
-  positionMs: number;
-  durationMs: number | null;
-}
-
-export interface TrackStartedEvent {
-  playbackSeq?: number;
-  trackId: string;
-  title?: string | null;
-  artist?: string | null;
-  outputMode: OutputMode;
-  omakaseSession: string | null;
-}
-
-export interface TrackEndedEvent {
-  playbackSeq?: number;
-  trackId: string;
-  listenedMs: number;
-  durationMs: number;
-  completed: boolean;
 }
 
 export interface EventMap {
@@ -1009,7 +405,8 @@ export const api = {
   loadRadioPeaks: (trackId: string) => backend.call<ArrayBuffer>("load_radio_peaks", { trackId }),
   listRadioCrates: () => backend.call<RadioCrates>("list_radio_crates"),
   getAppConfig: () => backend.call<AppConfigPayload>("get_app_config"),
-  saveAppConfig: (config: AppConfig) => backend.call<AppConfigPayload>("save_app_config", { config }),
+  // Rust fills absent fields from AppConfig::default() (container #[serde(default)]).
+  saveAppConfig: (config: Partial<AppConfig>) => backend.call<AppConfigPayload>("save_app_config", { config }),
   pickMusicFolder: () => backend.call<string | null>("pick_music_folder"),
   startLibraryScan: () => backend.call<void>("start_library_scan"),
   getScanStatus: () => backend.call<boolean>("get_scan_status"),
@@ -1081,7 +478,7 @@ export const api = {
     template: string,
     approvedPairs?: ApprovedMovePair[],
   ) =>
-    backend.call<MoveExecuteResult>("execute_move_to_library", {
+    backend.call<MoveExecuteResponse>("execute_move_to_library", {
       sources,
       destinationRoot,
       template,

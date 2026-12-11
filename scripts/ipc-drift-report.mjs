@@ -112,9 +112,15 @@ vf.forEachChild((n) => {
 const apiSf = program.getSourceFile(apiPath);
 const apiTypes = new Map();
 const apiSym = checker.getSymbolAtLocation(apiSf);
+const apiReexports = new Set(); // api.ts names that are the generated type itself (step 6)
 for (const s of checker.getExportsOfModule(apiSym)) {
-  const d = s.declarations?.[0];
-  if (d && (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d))) apiTypes.set(s.name, checker.getDeclaredTypeOfSymbol(s));
+  let t = s;
+  if (t.flags & ts.SymbolFlags.Alias) {
+    t = checker.getAliasedSymbol(t);
+    if (t.declarations?.some((d) => norm(d.getSourceFile().fileName).includes("/src/bindings/"))) apiReexports.add(s.name);
+  }
+  const d = t.declarations?.[0];
+  if (d && (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d))) apiTypes.set(s.name, checker.getDeclaredTypeOfSymbol(t));
 }
 // backend.call<T>("cmd") sites
 const apiCalls = [];
@@ -156,7 +162,7 @@ function stripUndef(t) {
   const rest = t.types.filter((x) => !isUndef(x));
   return rest.length === 1 ? rest[0] : checker.getUnionType ? checker.getUnionType(rest) : t;
 }
-const isPlainObject = (t) => !!(t.flags & ts.TypeFlags.Object) && !checker.isArrayType(t) && t.getProperties().length > 0 && !t.getCallSignatures().length;
+const isPlainObject = (t) => !!(t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) && !checker.isArrayType(t) && t.getProperties().length > 0 && !t.getCallSignatures().length;
 
 function compare(gen, api, at, out, depth = 0) {
   gen = stripUndef(gen); api = stripUndef(api);
@@ -253,4 +259,5 @@ for (const c of report.commands.filter((c) => shown(c.findings).length)) {
 console.log(`\n## unpaired\n  generated only: ${report.genOnly.join(", ") || "-"}\n  api.ts only: ${report.apiOnly.join(", ") || "-"}`);
 console.log(`  commands not compared (untyped Rust return): ${report.skipped.map((s) => s.cmd).join(", ") || "-"}`);
 console.log(`  Rust commands with no api.ts call site: ${report.uncalled.join(", ") || "-"}`);
+console.log(`  api.ts types that are re-exported generated types: ${apiReexports.size}`);
 console.log(`\n${total} findings`);

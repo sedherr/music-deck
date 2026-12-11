@@ -89,6 +89,7 @@ const NESTED_COVERAGE: &[(&str, &str)] = &[
     ("TasteSeed", "taste_profile"),
     ("InspectedTrackProperties", "track_properties_report"),
     ("RadioCrate", "radio_crates"),
+    ("ResolvedShellOpen", "resolved_shell_batch"),
     ("RadioCohortCrate", "radio_crates"),
 ];
 
