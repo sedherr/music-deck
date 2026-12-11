@@ -235,6 +235,51 @@ pub fn parse_discogs_position(raw: &str) -> Option<(u32, u32)> {
     Some((disc.max(1), track))
 }
 
+/// Track number without a disc part: `7`, `07`, `DVD-1`, `CD-3` (a media prefix with a dash).
+/// Vinyl sides (`A1`, `B2`) are not numbers: their order is the sequence.
+fn parse_plain_position(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    let digits = match t.find(|c: char| !c.is_ascii_alphabetic()) {
+        Some(i) if i > 0 => t[i..].strip_prefix(['-', '.'])?,
+        Some(_) => t,
+        None => return None,
+    };
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Disc number from a heading such as `CD 2`, `Disc 3: Remixes`, `CD2`.
+fn heading_disc(title: &str) -> Option<u32> {
+    let lower = title.trim().to_ascii_lowercase();
+    let rest = ["cd", "disc", "disk"].iter().find_map(|p| lower.strip_prefix(p))?;
+    let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Discogs tracklist entries that are files: plain tracks, plus the sub-tracks of an index
+/// track that has no position of its own (an index track with a position is one file).
+fn discogs_file_tracks(list: &[Value]) -> Vec<(Option<u32>, Value)> {
+    let mut out = Vec::new();
+    let mut heading: Option<u32> = None;
+    for t in list {
+        match t.get("type_").and_then(Value::as_str).unwrap_or("track") {
+            "heading" => heading = str_of(t, "title").as_deref().and_then(heading_disc).or(heading),
+            "index" => {
+                let own = str_of(t, "position").filter(|p| !p.trim().is_empty());
+                if own.is_some() {
+                    out.push((heading, t.clone()));
+                } else {
+                    for sub in t.get("sub_tracks").and_then(Value::as_array).into_iter().flatten() {
+                        out.push((heading, sub.clone()));
+                    }
+                }
+            }
+            "track" => out.push((heading, t.clone())),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parses `GET /database/search?type=release`.
 pub fn parse_discogs_search(v: &Value) -> Vec<ReleaseCandidate> {
     let Some(arr) = v.get("results").and_then(Value::as_array) else { return Vec::new() };
@@ -279,20 +324,29 @@ pub fn parse_discogs_release(v: &Value) -> Option<ReleaseDetail> {
     };
     let mut tracks = Vec::new();
     let mut seq_by_disc: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
-    for t in v.get("tracklist").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let kind = t.get("type_").and_then(Value::as_str).unwrap_or("track");
-        if kind != "track" {
-            continue; // headings and index tracks are not files
-        }
+    let mut used = std::collections::HashSet::new();
+    let list = v.get("tracklist").and_then(Value::as_array).cloned().unwrap_or_default();
+    for (heading, t) in discogs_file_tracks(&list) {
         let pos_raw = t.get("position").and_then(Value::as_str).unwrap_or("");
-        let (disc, position) = match parse_discogs_position(pos_raw) {
-            Some(dp) => dp,
-            None => {
-                let n = seq_by_disc.entry(1).or_insert(0);
+        let cur_disc = heading.unwrap_or(1);
+        let explicit = parse_discogs_position(pos_raw)
+            .or_else(|| parse_plain_position(pos_raw).map(|n| (cur_disc, n)));
+        let (disc, position) = match explicit {
+            // Never hand out the same (disc, position) twice (e.g. "1-1" mixed with "A1").
+            Some(dp) if !used.contains(&dp) => dp,
+            other => {
+                let disc = other.map_or(cur_disc, |(d, _)| d);
+                let n = seq_by_disc.entry(disc).or_insert(0);
                 *n += 1;
-                (1, *n)
+                while used.contains(&(disc, *n)) {
+                    *n += 1;
+                }
+                (disc, *n)
             }
         };
+        used.insert((disc, position));
+        let seq = seq_by_disc.entry(disc).or_insert(0);
+        *seq = (*seq).max(position);
         let track_artist = discogs_artists(&t).filter(|a| a != &artist);
         tracks.push(ReleaseTrack {
             disc,
@@ -496,5 +550,38 @@ mod tests {
         assert_eq!(clean_discogs_name("Prince*"), "Prince");
         assert_eq!(clean_discogs_name("Live (Band)"), "Live (Band)");
         assert_eq!(lucene_escape("AC/DC: \"Back\""), "AC\\/DC\\: \\\"Back\\\"");
+        assert_eq!(redact(r#"{"token":"ab\"cd1234"}"#, Some("ab\"cd1234")), r#"{"token":"[redacted]"}"#);
+        assert_eq!(redact("url?token=ab%2Bcd1234", Some("ab+cd1234")), "url?token=[redacted]");
+        assert_eq!(redact("k=ab", Some("ab")), "k=[redacted]", "short secrets are scrubbed too");
+    }
+
+    #[test]
+    fn discogs_tracklists_with_headings_index_tracks_and_mixed_positions() {
+        let t = |pos: &str, title: &str| json!({"type_": "track", "position": pos, "title": title});
+        let rel = json!({
+            "id": 1, "title": "Box", "artists": [{"name": "X"}],
+            "tracklist": [
+                {"type_": "heading", "title": "CD 1", "position": ""},
+                t("1", "One"),
+                {"type_": "index", "title": "Suite", "position": "", "sub_tracks": [t("2", "Suite I"), t("3", "Suite II")]},
+                {"type_": "index", "title": "Medley", "position": "4", "sub_tracks": [t("4.a", "a"), t("4.b", "b")]},
+                {"type_": "heading", "title": "Disc 2: Remixes", "position": ""},
+                t("1", "R1"),
+                t("DVD-1", "Video"),
+                t("1-1", "Dup"),
+                t("A1", "Side A"),
+            ]
+        });
+        let d = parse_discogs_release(&rel).unwrap();
+        let got: Vec<(u32, u32, &str)> = d.tracks.iter().map(|x| (x.disc, x.position, x.title.as_str())).collect();
+        assert_eq!(got[0], (1, 1, "One"));
+        assert_eq!(got[1].2, "Suite I", "index sub-tracks without an own position are files");
+        assert_eq!(got[2], (1, 3, "Suite II"));
+        assert_eq!(got[3], (1, 4, "Medley"), "an index track with a position is one file");
+        assert_eq!(got[4], (2, 1, "R1"), "CD/Disc headings set the disc");
+        assert_eq!(got[5], (2, 2, "Video"), "DVD-1 parses; taken (2,1) moves on");
+        let mut seen = std::collections::HashSet::new();
+        assert!(d.tracks.iter().all(|x| seen.insert((x.disc, x.position))), "no duplicate positions: {got:?}");
+        assert_eq!(d.disc_total, 2);
     }
 }

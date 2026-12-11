@@ -168,16 +168,29 @@ pub fn assign_files(locals: &[LocalTrackInfo], tracks: &[ReleaseTrack]) -> Vec<O
         return vec![None; locals.len()];
     }
 
+    let multi_disc = tracks.iter().any(|t| t.disc != tracks[0].disc);
+
     if locals.iter().all(|l| l.track_no.is_some()) {
         let mut out = Vec::with_capacity(locals.len());
         let mut used = std::collections::HashSet::new();
         for l in locals {
-            let disc = l.disc_no.unwrap_or(1).max(1);
-            let pos = l.track_no.unwrap_or(0);
-            let hit = tracks
+            let n = l.track_no.unwrap_or(0);
+            // `101`, `201` = disc 1/2 track 1 when the file has no disc tag.
+            let (disc, pos) = match l.disc_no {
+                Some(d) => (Some(d.max(1)), n),
+                None if multi_disc && n >= 100 => (Some(n / 100), n % 100),
+                None => (None, n),
+            };
+            let mut cands = tracks
                 .iter()
-                .position(|t| t.disc == disc && t.position == pos)
-                .filter(|i| used.insert(*i));
+                .enumerate()
+                .filter(|(_, t)| t.position == pos && disc.is_none_or(|d| t.disc == d));
+            // A bare track number that exists on several discs is ambiguous (e.g. only CD2's
+            // files selected, untagged discs): never guess disc 1.
+            let hit = match (cands.next(), cands.next()) {
+                (Some((i, _)), None) => Some(i).filter(|i| used.insert(*i)),
+                _ => None,
+            };
             out.push(hit);
         }
         if out.iter().all(Option::is_some) {
@@ -187,16 +200,32 @@ pub fn assign_files(locals: &[LocalTrackInfo], tracks: &[ReleaseTrack]) -> Vec<O
 
     if locals.len() == tracks.len() {
         let mut order: Vec<usize> = (0..locals.len()).collect();
+        let all_discs = locals.iter().all(|l| l.disc_no.is_some());
         order.sort_by(|&a, &b| {
             let (la, lb) = (&locals[a], &locals[b]);
-            (la.disc_no.unwrap_or(1), la.track_no.unwrap_or(u32::MAX), la.path.to_lowercase())
-                .cmp(&(lb.disc_no.unwrap_or(1), lb.track_no.unwrap_or(u32::MAX), lb.path.to_lowercase()))
+            if all_discs {
+                (la.disc_no, la.track_no.unwrap_or(u32::MAX), la.path.to_lowercase())
+                    .cmp(&(lb.disc_no, lb.track_no.unwrap_or(u32::MAX), lb.path.to_lowercase()))
+            } else {
+                // Without disc tags the folder layout (`CD1\01`, `CD2\01`) carries the order.
+                (la.path.to_lowercase(), la.track_no).cmp(&(lb.path.to_lowercase(), lb.track_no))
+            }
         });
         let mut out = vec![None; locals.len()];
         for (rank, &li) in order.iter().enumerate() {
             out[li] = Some(rank);
         }
-        return out;
+        // Same count is not proof: if most known lengths disagree, use titles/lengths instead.
+        let (known, off) = out.iter().enumerate().fold((0, 0), |(k, o), (li, ti)| {
+            let (a, b) = (locals[li].duration_ms, tracks[ti.unwrap()].length_ms);
+            match (a, b) {
+                (Some(_), Some(_)) => (k + 1, o + usize::from(duration_mismatch(a, b))),
+                _ => (k, o),
+            }
+        });
+        if known == 0 || off * 2 <= known {
+            return out;
+        }
     }
 
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
@@ -304,6 +333,30 @@ mod tests {
         ];
         assert_eq!(assign_files(&partial, &tracks), vec![Some(1), None]);
         assert!(duration_mismatch(Some(100_000), Some(115_000)));
+
+        // Only CD2's files, numbered 1..2 without disc tags: never mapped onto disc 1.
+        let two_disc = vec![
+            track(1, 1, "Alpha", 100_000),
+            track(1, 2, "Beta", 200_000),
+            track(2, 1, "Gamma", 300_000),
+            track(2, 2, "Delta", 400_000),
+        ];
+        let cd2 = vec![
+            LocalTrackInfo { path: "CD2/01".into(), track_no: Some(1), title: Some("Gamma".into()), duration_ms: Some(300_500), ..Default::default() },
+            LocalTrackInfo { path: "CD2/02".into(), track_no: Some(2), title: Some("Delta".into()), duration_ms: Some(399_000), ..Default::default() },
+        ];
+        assert_eq!(assign_files(&cd2, &two_disc), vec![Some(2), Some(3)]);
+        // `101`/`201` numbering without disc tags.
+        let combined = vec![
+            LocalTrackInfo { path: "x".into(), track_no: Some(201), ..Default::default() },
+            LocalTrackInfo { path: "y".into(), track_no: Some(102), ..Default::default() },
+        ];
+        assert_eq!(assign_files(&combined, &two_disc), vec![Some(2), Some(1)]);
+        // Equal counts but the lengths say it is another album: no blind order mapping.
+        let wrong = (0..4)
+            .map(|i| LocalTrackInfo { path: format!("{i:02}"), duration_ms: Some(30_000 + i * 1000), ..Default::default() })
+            .collect::<Vec<_>>();
+        assert_eq!(assign_files(&wrong, &two_disc), vec![None; 4]);
         assert!(!duration_mismatch(Some(100_000), None));
     }
 }
