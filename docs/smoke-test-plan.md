@@ -96,8 +96,26 @@ Every row passed or partly passed except these two. Per-row notes go in the PR d
   (`mountTier2Gate`). A full pass needs the real index and real telemetry, which is out of scope
   for a sandbox run. Both producers' wire shapes are covered by Layer A goldens
   (`music_core_radio_arc_item`, `radio_crates`, `music_core_radio_crates`).
-- **Tagger: still open.** MusicBrainz returned 503 during the run and again in a later check.
-  Re-run when it's back.
+- **Tagger: passed (re-run 2026-12-11 evening, `.smoke\launch.ps1`, core dead).** MusicBrainz
+  was still flapping (about half of all requests got 503, including a plain `curl` probe), so
+  several searches and release loads needed a retry. The 503 showed as an inline error in the
+  dialog and as a "Could not load release" toast, and the app kept working.
+  - *Playing file, long path:* Find Tags on `Deep Track` (a 313-character path, over MAX_PATH,
+    so the OS needs the `\\?\` form), playing then paused. The preview diff was correct (11
+    fields), and the file showed "Playing now: stop playback to tag this file" with its
+    checkboxes disabled, so the path-key match between the engine's busy path and the UI path
+    works on a long path.
+  - *Library tracks are gated:* the library's hardlinked `01 - Linked.flac` is refused with
+    "Tagging needs an ID upgrade (Step 2)…" (whole-file-hash id). This is expected
+    (`STEP2_REASON`), so the write test used an Incoming file.
+  - *Write + hardlink:* a sandbox copy `incoming\Tagger Smoke\01 - Tag Me.flac`, hardlinked to
+    `canonical\01 - Tag Me twin.flac`. Applied 11 changes from MusicBrainz *Loveless*. After
+    the write: hardlink count still 2, the twin has the same new hash (edited in place), and
+    the file length is unchanged (padding reused).
+  - *Undo:* "Undo tag changes" restored 1 file. Both names are back to the original SHA-256,
+    and the hardlink count is still 2. The library's `01 - Linked.flac` stayed untouched.
+  - Restore afterwards: `EBWebView` restored (401 files), `config.json` unchanged, real
+    telemetry intact (605 `play_events`; the main DB and WAL were last written before the run).
 - Non-IPC findings to file separately: the transport stays stale after a failed corrupt-file
   play, and there's a first-run `catalog open (\\?\…)` log line.
 - Restore checks passed after both runs: `EBWebView` restored, `config.json` unchanged, real
@@ -190,3 +208,14 @@ neither blocks the merge.
 - Every layer-D item is ticked.
 - `list_tracks` size/time is unchanged.
 - The backups were restored and the real library was never opened by the sandbox run.
+
+### Exit-criteria status, 2026-12-11 (HEAD `1342c66` + this note)
+
+| Criterion | Status |
+|---|---|
+| Layer A green on all three CI OSes | **Not met yet.** `npm run check` is green locally on Windows, but nothing is pushed, so `build.yml` hasn't run on macOS/Linux. This also blocks Layer D 22b. |
+| Layer B: no console errors | **Not recorded.** There's no record of a scripted browser-preview run after step 8. Run it before merge. |
+| Layer C: every row passes, results in the PR | **Met with one accepted exception.** Tagger passed (above). Radio is accepted as a sandbox limitation. Per-row text is drafted in `G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_layerC-pr-rows_DRAFT.md`; the rows from the first run need their pass/partial notes confirmed. |
+| Every Layer D item ticked | **Not fully.** All ✓A items are covered by `npm run check`. Gaps: 15b's ✓C half (radio online/offline) rests on the accepted Radio limitation plus the A goldens; 18 isn't measured (next row); 22b needs CI. |
+| `list_tracks` size/time unchanged | **Unchanged by construction, not measured.** `Track` keeps its serde attributes (only a `ts_rs::TS` derive was added). The `list_tracks` body is identical to `release/v0.5.7`, and `api.listTracks` changed only its TS type. The one wire-visible change: a non-finite `uv` now gives `null` (W4). A timing on the 18k index needs the real catalog, which the sandbox mustn't open. Do it as a read-only snapshot measurement, or waive it. |
+| Backups restored; the real library never opened | **Met** for both runs (restore output above). |
