@@ -18,9 +18,9 @@ import {
   selectedTagEdits,
   TAG_FIELD_LABELS,
   tagChangeKey,
-  tagPathKey,
   undoBannerText,
 } from "../tagOps";
+import { samePath } from "../pathKey";
 import { esc } from "../html";
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -246,7 +246,7 @@ export class TaggerDialog {
 
   private isPlaying(path: string) {
     const p = store.nowPlaying?.path;
-    return !!p && tagPathKey(p) === tagPathKey(path);
+    return !!p && samePath(p, path);
   }
 
   private updateApply() {

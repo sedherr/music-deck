@@ -16,6 +16,7 @@ import { store } from "../store";
 import { toast } from "../toast";
 import { fmtTime } from "../format";
 import { esc } from "../html";
+import { samePath } from "../pathKey";
 
 const LANES: readonly {
   key: RouletteLaneName;
@@ -817,7 +818,7 @@ export class SampleJarView {
           const packs = await api.listRoulettePacks();
           this.packs = packs;
           const packDir = typeof st.result?.pack_dir === "string" ? st.result.pack_dir : null;
-          this.activePack = (packDir && packs.find((p) => p.pack_dir.toLowerCase() === packDir.toLowerCase())) || packs[0] || null;
+          this.activePack = (packDir && packs.find((p) => samePath(p.pack_dir, packDir))) || packs[0] || null;
           // Keep user's explicit locks, clear non-locked manual assignments so new pack lanes display cleanly
           for (const ln of LANES) {
             if (!this.locked[ln.key]) delete this.assigned[ln.key];

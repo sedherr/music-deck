@@ -474,7 +474,7 @@ impl Catalog {
             let path = v_str(r.get_ref(0).map_err(|e| e.to_string())?);
             let id = v_str(r.get_ref(1).map_err(|e| e.to_string())?);
             if let (Some(path), Some(id)) = (path, id) {
-                out.insert(normalize_key(&path), id);
+                out.insert(paths::compare_key(&path), id);
             }
         }
         Ok(out)
@@ -525,10 +525,6 @@ pub fn tagger_index_rows(conn: &Connection, schema: &Schema) -> Result<Vec<Tagge
     Ok(out)
 }
 
-pub fn normalize_key(p: &str) -> String {
-    let stripped = p.trim().strip_prefix("file://").unwrap_or(p.trim());
-    paths::display_path(&paths::to_unc_path(stripped).to_string_lossy()).to_lowercase()
-}
 
 fn rows_json(conn: &Connection, sql: &str) -> Result<Vec<Value>, String> {
     let mut st = conn.prepare(sql).map_err(|e| e.to_string())?;

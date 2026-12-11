@@ -44,6 +44,7 @@ import {
 import { toast, toastAction } from "../toast";
 import { codecLabel, fmtRate } from "../format";
 import { esc } from "../html";
+import { pathKey, samePath } from "../pathKey";
 
 export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
 
@@ -377,16 +378,17 @@ export class SettingsController {
     selectedBytes: number;
   }> {
     const rootNorm = mp.destination_root.replace(/[\\/]+$/, "");
-    const rootLower = rootNorm.toLowerCase();
+    const rootKey = pathKey(rootNorm);
     const map = new Map<string, { label: string; items: MovePreviewItem[] }>();
     for (const it of mp.items) {
       const lastSep = Math.max(it.destination.lastIndexOf("\\"), it.destination.lastIndexOf("/"));
       const dir = lastSep >= 0 ? it.destination.slice(0, lastSep) : mp.destination_root;
-      const key = dir.toLowerCase();
+      const key = pathKey(dir);
       let grp = map.get(key);
       if (!grp) {
         let rel = dir;
-        if (dir.toLowerCase().startsWith(rootLower)) {
+        // Slice the raw string only when its own prefix is the root (same raw form on both sides).
+        if (key.startsWith(`${rootKey}/`) && pathKey(dir.slice(0, rootNorm.length)) === rootKey) {
           rel = dir.slice(rootNorm.length).replace(/^[\\/]+/, "");
         }
         grp = { label: rel || dir, items: [] };
@@ -1087,7 +1089,7 @@ export class SettingsController {
       try {
         const picked = await api.pickMusicFolder();
         if (!picked) return;
-        const nextFolders = folders.some((f) => f.toLowerCase() === picked.toLowerCase())
+        const nextFolders = folders.some((f) => samePath(f, picked))
           ? folders
           : [...folders, picked];
         const ok = await this.saveConfigPatch({ library_folders: nextFolders, onboarding_completed: true });

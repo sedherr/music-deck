@@ -6,6 +6,7 @@ import { escapeStack } from "../dom";
 import { loadLibrary, store } from "../store";
 import { toast } from "../toast";
 import { esc } from "../html";
+import { samePath } from "../pathKey";
 
 export class OnboardingModal {
   private dialog: HTMLDialogElement;
@@ -125,7 +126,7 @@ export class OnboardingModal {
     this.dialog.querySelector("#onboard-add")?.addEventListener("click", async () => {
       try {
         const picked = await api.pickMusicFolder();
-        if (picked && !this.folders.some((f) => f.toLowerCase() === picked.toLowerCase())) {
+        if (picked && !this.folders.some((f) => samePath(f, picked))) {
           this.folders.push(picked);
           this.render(canDismiss);
         }

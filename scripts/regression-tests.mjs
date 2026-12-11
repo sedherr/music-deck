@@ -285,7 +285,8 @@ test("Explorer lookup uses full catalog path_index (raw + canonical) and omits n
   const cmds = read("src-tauri/src/commands/shell.rs");
   const lookupFn = sliceBetween(cmds, "fn lookup_catalog_id_by_path(", "pub fn resolve_shell_open_inner(");
   assert.match(lookupFn, /c\.path_index\(\)/, "lookup_catalog_id_by_path must use Catalog::path_index() so D:\\Music raw paths match catalog tracks");
-  assert.match(lookupFn, /catalog::normalize_key/, "lookup_catalog_id_by_path must normalize keys identically to Catalog::path_index()");
+  assert.match(lookupFn, /paths::compare_key\(/, "lookup_catalog_id_by_path must key paths like Catalog::path_index()");
+  assert.match(read("src-tauri/src/db/catalog.rs"), /out\.insert\(paths::compare_key\(&path\), id\)/, "Catalog::path_index() keys by paths::compare_key");
   const mainTs = read("src/main.ts");
   const enqueueBlock = sliceBetween(mainTs, 'action === "enqueue"', "const handleShellOpen");
   assert.doesNotMatch(enqueueBlock, /undoToast:\s*true/, "Explorer enqueue must not pop up the undo toast banner");
@@ -443,14 +444,17 @@ test("v0.5.7 tagger: per-field checkbox keys survive an HTML attribute round tri
 });
 
 test("v0.5.7 tagger dialog: lengths floor like fmtDuration, playing path compare is case/separator-insensitive, no close mid-write", async () => {
-  const { fmtTrackLength, tagPathKey } = await loadPureModule("src/tagOps.ts");
+  const { fmtTrackLength } = await loadPureModule("src/tagOps.ts");
+  const { samePath } = await loadPureModule("src/pathKey.ts");
   assert.equal(fmtTrackLength(59_999), "0:59", "floored, never 0:60");
   assert.equal(fmtTrackLength(-5), "0:00");
   assert.equal(fmtTrackLength(null), "");
   assert.equal(fmtTrackLength(3_600_000), "60:00");
-  assert.equal(tagPathKey("D:/Music/A.flac"), tagPathKey("d:\\music\\a.FLAC"));
-  assert.equal(tagPathKey("\\\\?\\D:\\Music\\a.flac"), tagPathKey("D:\\Music\\a.flac"));
-  assert.notEqual(tagPathKey("/home/u/A.flac"), tagPathKey("/home/u/a.flac"), "POSIX paths stay case-sensitive");
+  assert.ok(samePath("D:/Music/A.flac", "d:\\music\\a.FLAC"));
+  assert.ok(samePath("\\\\?\\D:\\Music\\a.flac", "D:\\Music\\a.flac"));
+  assert.ok(samePath("\\\\?\\UNC\\NAS\\Share\\A.flac", "\\\\nas\\share\\a.flac"), "extended UNC matches plain UNC (was a bug)");
+  assert.ok(!samePath("/home/u/A.flac", "/home/u/a.flac"), "POSIX paths stay case-sensitive");
+  assert.match(read("src/views/TaggerDialog.ts"), /samePath\(p, path\)/, "playing-file check uses the canonical key");
   const dlg = read("src/views/TaggerDialog.ts");
   assert.match(dlg, /if \(this\.busy === WRITING && !force\) return;/, "close is refused while writing");
   assert.match(dlg, /session === this\.session/, "stale apply results never close a reopened dialog");
@@ -533,4 +537,30 @@ test("libraryColumns: projected rows render missing entries, formats and playlis
   assert.deepEqual(toPlaylistItemInput({ key: "k", trackId: "flac_1", track: { ...track, cue_start_sample: 0 } }),
     { locator: "D:\\M\\a.flac", cue_locator: "0", track_id_hint: "flac_1" });
   assert.equal(toPlaylistItemInput({ key: "k", trackId: null, track: null }), null);
+});
+
+test("pathKey mirrors Rust paths::compare_key on every shared fixture row", async () => {
+  const { pathKey, parentKey, samePath } = await loadPureModule("src/pathKey.ts");
+  const { rows } = JSON.parse(read("src-tauri/fixtures/path-keys.json"));
+  assert.ok(rows.length >= 15);
+  for (const { input, key } of rows) assert.equal(pathKey(input), key, `pathKey(${JSON.stringify(input)})`);
+  assert.equal(parentKey("D:\\Music\\Album\\01.flac"), "d:/music/album");
+  assert.equal(parentKey("/home/u/A/01.flac"), "/home/u/A");
+  assert.ok(samePath("D:\\Music\\Étoile", "d:/MUSIC/ÉTOILE/"), "Unicode case + trailing separator");
+  // Every TS path comparison goes through pathKey.ts: no hand-rolled lowercase path keys.
+  for (const rel of ["src/store.ts", "src/moveOps.ts", "src/tagOps.ts", "src/views/LibraryView.ts", "src/views/SettingsDialog.ts"]) {
+    assert.doesNotMatch(read(rel), /normalizePathKey|tagPathKey|parentDir\s*=/, `${rel} must use src/pathKey.ts`);
+  }
+});
+
+test("moveOps.heldCompanions groups by canonical parent folder (case, separators, \\\\?\\)", async () => {
+  const { heldCompanions } = await loadPureModule("src/moveOps.ts");
+  const items = [
+    { source: "D:\\In\\Alb\\01.flac", is_companion: false, status: "ready" },
+    { source: "D:\\In\\Alb\\02.flac", is_companion: false, status: "ready" },
+    { source: "\\\\?\\D:\\IN\\alb\\cover.jpg", is_companion: true, status: "ready" },
+    { source: "D:/In/Other/x.cue", is_companion: true, status: "ready" },
+  ];
+  const held = heldCompanions(items, new Set(["D:\\In\\Alb\\02.flac"]));
+  assert.deepEqual([...held], ["\\\\?\\D:\\IN\\alb\\cover.jpg"]);
 });

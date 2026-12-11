@@ -125,11 +125,13 @@ fn resolve_identity_key(path: &str) -> String {
     normalize_compare_key(&resolved.to_string_lossy())
 }
 
+/// `/`-separated, no trailing separator; case-folded on Windows with full Unicode folding
+/// (NTFS treats `É`/`é` as the same name, so ASCII-only folding let `D:\MÚSICA` miss `D:\Música`).
 fn normalize_compare_key(p: &str) -> String {
     let disp = display_path(p).replace('\\', "/");
     let trimmed = disp.trim_end_matches('/');
     if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+        trimmed.to_lowercase()
     } else {
         trimmed.to_string()
     }
@@ -164,7 +166,9 @@ fn is_device_namespace(path: &str) -> bool {
     looks_device(path) || looks_device(&to_unc_path(path).to_string_lossy())
 }
 
-/// Lexical comparison key (`d:/music/a.flac` style; case-folded on Windows). No filesystem access.
+/// The canonical lexical path key (`d:/music/a.flac`; Unicode case-folded on Windows): use it for
+/// every path Map/Set and equality check. No filesystem access. `src/pathKey.ts` mirrors it
+/// exactly; both are checked against `src-tauri/fixtures/path-keys.json`.
 pub fn compare_key(path: &str) -> String {
     normalize_compare_key(&to_unc_path(path).to_string_lossy())
 }
@@ -353,11 +357,11 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn is_inside(path: &str, root: &str) -> bool {
-    let p = display_path(path).replace('\\', "/").to_ascii_lowercase();
+    let p = display_path(path).replace('\\', "/").to_lowercase();
     let r = display_path(root)
         .replace('\\', "/")
         .trim_end_matches('/')
-        .to_ascii_lowercase();
+        .to_lowercase();
     if r.is_empty() {
         return false;
     }
@@ -552,6 +556,29 @@ pub fn sqlite_path(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared with `node --test` (src/pathKey.ts), so the TS and Rust keys can never drift.
+    #[test]
+    fn compare_key_matches_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/path-keys.json")).expect("path-keys.json parses");
+        let os = if cfg!(windows) { "windows" } else { "posix" };
+        let rows: Vec<&serde_json::Value> =
+            fixture["rows"].as_array().unwrap().iter().filter(|r| r["os"] == os).collect();
+        assert!(rows.len() >= 5, "fixture has rows for {os}");
+        for r in rows {
+            let input = r["input"].as_str().unwrap();
+            assert_eq!(compare_key(input), r["key"].as_str().unwrap(), "compare_key({input:?})");
+        }
+    }
+
+    #[test]
+    fn lexical_inside_folds_non_ascii_case() {
+        // A protected root with a non-ASCII name must still contain its case variants.
+        assert!(is_inside(r"D:\MÚSICA\x.flac", r"D:\Música"));
+        assert!(is_inside(r"\\?\D:\ÉTOILE\a\b.flac", r"d:\étoile\"));
+        assert!(!is_inside(r"D:\Músicas\x.flac", r"D:\Música"));
+    }
 
     #[test]
     fn drive_paths_become_extended() {

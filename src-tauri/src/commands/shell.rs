@@ -10,6 +10,8 @@ pub struct ResolvedShellOpen {
     pub unmatched_paths: Vec<String>,
 }
 
+/// FROZEN: hashed into persisted `ext:<blake3>` track ids (saved sessions reference them), so its
+/// output must never change. For comparing paths use `paths::compare_key`.
 pub(super) fn norm_match_path(raw: &str) -> String {
     let d = crate::paths::display_path(raw);
     if cfg!(windows) {
@@ -124,6 +126,20 @@ pub(super) fn build_external_track(raw_path: &str) -> Track {
 
 #[cfg(test)]
 mod external_metadata_tests {
+    /// Golden values: `ext:` ids saved in sessions hash this exact material. If this fails, the
+    /// change orphans every saved `ext:` reference; revert it rather than updating the test.
+    #[test]
+    fn norm_match_path_material_is_frozen() {
+        use super::norm_match_path;
+        if cfg!(windows) {
+            assert_eq!(norm_match_path(r"\\?\D:\Music\Étoile\A.flac"), r"d:\music\étoile\a.flac");
+            assert_eq!(norm_match_path("D:/In/B.FLAC"), r"d:\in\b.flac");
+            assert_eq!(norm_match_path(r"\\?\UNC\NAS\S\c.flac"), r"\\nas\s\c.flac");
+        } else {
+            assert_eq!(norm_match_path("/home/u/A.flac"), "/home/u/A.flac");
+        }
+    }
+
     #[test]
     fn undo_relinks_playlists_only_for_restored_files() {
         use crate::db::playlists::{self, PlaylistItemInput, PlaylistMutationOp};
@@ -237,7 +253,7 @@ pub struct ResolvedShellBatch {
 const MAX_SHELL_DIR_WALK_FILES: usize = 5000;
 
 pub(super) fn lookup_catalog_id_by_path(state: &AppState, raw_path: &str) -> Option<String> {
-    let key = crate::db::catalog::normalize_key(raw_path);
+    let key = crate::paths::compare_key(raw_path);
     let mut guard = state.path_index.lock().ok()?;
     if guard.is_none() {
         let map = state.with_catalog(|c| c.path_index()).unwrap_or_default();

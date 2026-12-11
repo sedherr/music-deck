@@ -23,6 +23,7 @@ import {
   type SessionSnapshot,
   type SessionSource,
 } from "./session";
+import { pathKey } from "./pathKey";
 import { toast, toastAction } from "./toast";
 
 export type DaemonState =
@@ -143,20 +144,13 @@ export async function loadAppConfig(): Promise<AppConfigPayload | null> {
   }
 }
 
-function normalizePathKey(raw: string): string {
-  let s = raw.trim().replace(/\\/g, "/");
-  if (s.startsWith("//?/UNC/")) s = "//" + s.slice(8);
-  else if (s.startsWith("//?/")) s = s.slice(4);
-  return s.toLowerCase();
-}
-
 const movedPathMap = new Map<string, string>();
 
 /** Records recently moved `from -> to` file pairs so active `ext:` rows auto-promote once indexed. */
 export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
   for (const p of pairs) {
-    const fromKey = normalizePathKey(p.from);
-    const toKey = normalizePathKey(p.to);
+    const fromKey = pathKey(p.from);
+    const toKey = pathKey(p.to);
     if (fromKey && toKey) {
       movedPathMap.set(fromKey, toKey);
     }
@@ -166,7 +160,7 @@ export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
 /** Forgets `original -> library` mappings for files an Undo restored (pairs in restore direction). */
 export function forgetMovedPaths(restored: { from: string; to: string }[]): void {
   for (const p of restored) {
-    const originalKey = normalizePathKey(p.to);
+    const originalKey = pathKey(p.to);
     if (originalKey) movedPathMap.delete(originalKey);
   }
 }
@@ -174,10 +168,10 @@ export function forgetMovedPaths(restored: { from: string; to: string }[]): void
 /** Removes trashed external paths from `store.byId` and `store.queue` cleanly. */
 export function removeTracksByPath(paths: string[]): void {
   if (!paths.length) return;
-  const keys = new Set(paths.map(normalizePathKey));
+  const keys = new Set(paths.map(pathKey));
   const removedIds = new Set<string>();
   for (const [id, t] of store.byId.entries()) {
-    if (keys.has(normalizePathKey(t.path))) {
+    if (keys.has(pathKey(t.path))) {
       removedIds.add(id);
       store.byId.delete(id);
     }
@@ -213,7 +207,7 @@ export async function loadLibrary(): Promise<void> {
   // Build normalized path index for seamless `ext:` -> catalog auto-promotion.
   const catalogByPath = new Map<string, Track>();
   for (const t of tracks) {
-    catalogByPath.set(normalizePathKey(t.path), t);
+    catalogByPath.set(pathKey(t.path), t);
   }
 
   // P1-7 + v0.6.0 Post-Move Loop: Preserve active ephemeral `ext:` tracks in `byId`,
@@ -223,7 +217,7 @@ export async function loadLibrary(): Promise<void> {
   const promotedIds = new Map<string, string>();
   for (const [id, t] of store.byId.entries()) {
     if (!id.startsWith("ext:")) continue;
-    const key = normalizePathKey(t.path);
+    const key = pathKey(t.path);
     const mappedDest = movedPathMap.get(key);
     const cat = catalogByPath.get(key) ?? (mappedDest ? catalogByPath.get(mappedDest) : undefined);
     if (cat) {

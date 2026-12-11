@@ -49,6 +49,7 @@ import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDra
 import { PropertiesModal } from "./PropertiesModal";
 import { TaggerDialog } from "./TaggerDialog";
 import { VirtualList } from "./VirtualList";
+import { parentKey } from "../pathKey";
 
 const CASCADE_ROW_H = 22;
 const DRAG_THRESHOLD_PX = 6;
@@ -2970,11 +2971,7 @@ export class LibraryView {
       () => {
         if (!physicalPaths.length) return;
         const parentFolders = new Set(
-          physicalPaths.map((p) => {
-            const norm = p.replace(/^file:\/\//i, "").replace(/\//g, "\\");
-            const idx = norm.lastIndexOf("\\");
-            return idx > 0 ? norm.slice(0, idx).toLowerCase() : norm.toLowerCase();
-          }),
+          physicalPaths.map((p) => parentKey(p)),
         );
         if (parentFolders.size > 5) {
           const ok = window.confirm(`Open ${parentFolders.size} separate Explorer windows?`);

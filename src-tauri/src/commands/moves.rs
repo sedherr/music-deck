@@ -358,7 +358,7 @@ pub async fn scan_incoming_folders(state: State<'_, AppState>) -> R<IncomingScan
                 if crate::paths::is_read_only_root(&disp) {
                     continue;
                 }
-                let key = crate::db::catalog::normalize_key(&disp);
+                let key = crate::paths::compare_key(&disp);
                 if seen.insert(key) {
                     found_paths.push(disp);
                 }
@@ -370,7 +370,7 @@ pub async fn scan_incoming_folders(state: State<'_, AppState>) -> R<IncomingScan
         let mut album_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
         for p in found_paths {
             if let Some(parent) = std::path::Path::new(&p).parent() {
-                album_dirs.insert(crate::db::catalog::normalize_key(&parent.to_string_lossy()));
+                album_dirs.insert(crate::paths::compare_key(&parent.to_string_lossy()));
             }
             tracks.push(build_external_track(&p));
         }
@@ -409,7 +409,7 @@ pub fn set_incoming_folders(folders: Vec<String>) -> R<Vec<String>> {
             ));
         }
         crate::paths::validate_incoming_folder(&disp, &crate::config::get().library_folders)?;
-        let key = crate::db::catalog::normalize_key(&disp);
+        let key = crate::paths::compare_key(&disp);
         if seen.insert(key) {
             cleaned.push(disp);
         }
@@ -437,7 +437,7 @@ pub async fn move_to_recycle_bin(
     // so Windows does not fail with SHARING_VIOLATION.
     let target_keys: std::collections::HashSet<String> = paths_to_trash
         .iter()
-        .map(|p| crate::db::catalog::normalize_key(p))
+        .map(|p| crate::paths::compare_key(p))
         .collect();
     if let Some(cur_id) = state.engine.status().track_id {
         let cur_path = state
@@ -447,7 +447,7 @@ pub async fn move_to_recycle_bin(
             .and_then(|m| m.get(&cur_id).map(|t| t.path.clone()))
             .or_else(|| state.with_catalog(|c| c.track(&cur_id)).ok().flatten().map(|t| t.path));
         if let Some(p) = cur_path {
-            if target_keys.contains(&crate::db::catalog::normalize_key(&p)) {
+            if target_keys.contains(&crate::paths::compare_key(&p)) {
                 let _ = state.engine.send(EngineCmd::Stop);
             }
         }
@@ -472,10 +472,10 @@ pub async fn move_to_recycle_bin(
         let trashed_keys: std::collections::HashSet<String> = res
             .trashed
             .iter()
-            .map(|p| crate::db::catalog::normalize_key(p))
+            .map(|p| crate::paths::compare_key(p))
             .collect();
         if let Ok(mut map) = state.external_tracks.lock() {
-            map.retain(|_, t| !trashed_keys.contains(&crate::db::catalog::normalize_key(&t.path)));
+            map.retain(|_, t| !trashed_keys.contains(&crate::paths::compare_key(&t.path)));
         }
     }
 
