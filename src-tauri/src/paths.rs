@@ -153,9 +153,56 @@ pub fn is_inside_root(path: &str, root: &str) -> bool {
     key_is_inside(&pk, &rk)
 }
 
+/// Win32 device / NT object namespaces (`\\.\pipe`, `\\?\GLOBALROOT`, `\??\`), checked on the raw input
+/// **and** after `file://` decoding (so `file:////./pipe/x` cannot slip past).
 fn is_device_namespace(path: &str) -> bool {
-    let t = path.trim().replace('/', "\\");
-    t.starts_with(r"\\.\")
+    let looks_device = |t: &str| {
+        let t = t.trim().replace('/', "\\");
+        let lower = t.to_ascii_lowercase();
+        t.starts_with(r"\\.\") || lower.starts_with(r"\\?\globalroot") || t.starts_with(r"\??\")
+    };
+    looks_device(path) || looks_device(&to_unc_path(path).to_string_lossy())
+}
+
+/// Lexical comparison key (`d:/music/a.flac` style; case-folded on Windows). No filesystem access.
+pub fn compare_key(path: &str) -> String {
+    normalize_compare_key(&to_unc_path(path).to_string_lossy())
+}
+
+/// Comparison key after resolving junctions, symlinks and 8.3 names of the deepest existing ancestor.
+pub fn identity_key(path: &str) -> String {
+    resolve_identity_key(path)
+}
+
+/// True when `path` names an NTFS alternate data stream (`a.flac:stream`): any `:` after the
+/// drive prefix. Windows only (`:` is an ordinary filename character elsewhere).
+fn names_alternate_stream(path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let disp = display_path(&to_unc_path(path).to_string_lossy());
+    let b = disp.as_bytes();
+    let rest = if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() { &disp[2..] } else { &disp[..] };
+    rest.contains(':')
+}
+
+/// `\\localhost\…`, `\\127.x.x.x\…`, `\\[::1]\…`, this machine's own name, or an administrative `X$`
+/// share: aliases that reach local drives without matching the configured `D:\…` roots lexically
+/// (and `fs::canonicalize` does not resolve them back to the drive letter).
+fn is_loopback_or_admin_share(path: &str) -> bool {
+    let disp = display_path(&to_unc_path(path).to_string_lossy());
+    let Some(rest) = disp.strip_prefix(r"\\") else { return false };
+    let mut parts = rest.split('\\');
+    let host = parts.next().unwrap_or("").to_ascii_lowercase();
+    let share = parts.next().unwrap_or("");
+    let own = std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase();
+    host == "localhost"
+        || host.starts_with("127.")
+        || host == "::1"
+        || host == "[::1]"
+        || host.starts_with("0:0:0:0:0:0:0:1")
+        || (!own.is_empty() && (host == own || host.starts_with(&format!("{own}."))))
+        || share.ends_with('$')
 }
 
 /// Roots that must never be opened for writing:
@@ -339,6 +386,9 @@ pub fn assert_writable(path: &str) -> Result<PathBuf, String> {
     if is_device_namespace(path) {
         return Err(format!("refusing to write to Win32 device namespace: {path}"));
     }
+    if names_alternate_stream(path) {
+        return Err(format!("refusing to write to an alternate data stream: {path}"));
+    }
     if is_read_only_root(path) {
         return Err(format!("refusing to write inside read-only media root: {path}"));
     }
@@ -357,6 +407,36 @@ pub fn canonical_roots() -> Vec<String> {
     roots
 }
 
+/// Library originals: the read-only roots minus the canonical projection (configured library
+/// folders, `D:\Music`, `MUSIC_CORE_RAW_ROOT`). The auto-tagger writes only inside these, or
+/// in Incoming folders.
+pub fn library_roots() -> Vec<String> {
+    let canon: Vec<String> = canonical_roots().iter().map(|c| compare_key(c)).collect();
+    read_only_roots().into_iter().filter(|r| !canon.contains(&compare_key(r))).collect()
+}
+
+/// Validates an Incoming folder: not a device path, and neither inside nor an ancestor of any
+/// read-only archive root, library folder or the index root. (An Incoming root that encloses
+/// the library would let the tagger treat library files as "incoming".)
+pub fn validate_incoming_folder(folder: &str, library_folders: &[String]) -> Result<(), String> {
+    let t = folder.trim();
+    if t.is_empty() || is_device_namespace(t) || names_alternate_stream(t) {
+        return Err(format!("Invalid Incoming folder: {t}"));
+    }
+    let mut guarded = read_only_roots();
+    guarded.extend(library_folders.iter().cloned());
+    guarded.push(index_root());
+    for g in guarded.iter().filter(|g| !g.trim().is_empty()) {
+        if is_inside_root(t, g) || is_inside(&to_unc_path(t).to_string_lossy(), g) {
+            return Err(format!("Incoming folder cannot be inside {g}: {t}"));
+        }
+        if is_inside_root(g, t) || is_inside(&to_unc_path(g).to_string_lossy(), &to_unc_path(t).to_string_lossy()) {
+            return Err(format!("Incoming folder ({t}) cannot contain {g}"));
+        }
+    }
+    Ok(())
+}
+
 /// Narrow guard for **in-place tag edits** (auto-tagger, user decision 2026-12-11).
 ///
 /// Unlike [`assert_writable`] (file operations: create/rename/move/delete), this allows editing
@@ -370,6 +450,12 @@ pub fn assert_tag_writable(path: &str) -> Result<PathBuf, String> {
     }
     if is_device_namespace(path) {
         return Err(format!("refusing to tag a Win32 device namespace path: {path}"));
+    }
+    if names_alternate_stream(path) {
+        return Err(format!("refusing to tag an alternate data stream: {path}"));
+    }
+    if is_loopback_or_admin_share(path) {
+        return Err(format!("refusing to tag through a loopback or administrative share: {path}"));
     }
     let unc = to_unc_path(path);
     let lexical = unc.to_string_lossy().to_string();
@@ -501,7 +587,36 @@ mod tests {
         assert!(assert_tag_writable(&fs_path).is_ok(), "regular file outside protected roots");
         assert!(assert_tag_writable(&dir.to_string_lossy()).is_err(), "folders are not taggable");
         assert!(assert_tag_writable(&dir.join("missing.flac").to_string_lossy()).is_err());
+
+        // Aliases that dodge lexical root checks (verified: canonicalize keeps \\?\UNC\localhost\C$\…).
+        assert!(assert_tag_writable("file:////./pipe/foo").is_err());
+        assert!(assert_tag_writable(r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.flac").is_err());
+        #[cfg(windows)]
+        {
+            assert!(assert_tag_writable(&format!("{fs_path}:evil")).is_err(), "alternate data stream");
+            assert!(assert_writable(r"C:\Temp\x.txt:stream").is_err());
+            let drive = &fs_path[..1];
+            let rest = &fs_path[2..];
+            for host in ["localhost", "127.0.0.1", "[::1]"] {
+                let alias = format!(r"\\{host}\{drive}${rest}");
+                assert!(assert_tag_writable(&alias).is_err(), "{alias}");
+            }
+            assert!(assert_tag_writable(r"\\127.0.0.1\D$\Music_Canonical\x.flac").is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_folders_must_not_overlap_library_roots() {
+        let lib = vec![r"D:\Music".to_string(), r"E:\Lib".to_string()];
+        assert!(validate_incoming_folder(r"D:\", &lib).is_err(), "ancestor of the library");
+        assert!(validate_incoming_folder(r"D:\Music\Incoming", &lib).is_err(), "inside the library");
+        assert!(validate_incoming_folder(r"E:\", &lib).is_err(), "ancestor of a library folder");
+        assert!(validate_incoming_folder(r"D:\Music_Canonical\x", &lib).is_err());
+        assert!(validate_incoming_folder(r"\\.\pipe\x", &lib).is_err());
+        let tmp = std::env::temp_dir().join("music_deck_incoming_ok");
+        assert!(validate_incoming_folder(&tmp.to_string_lossy(), &lib).is_ok());
+        assert!(library_roots().iter().all(|r| !compare_key(r).contains("music_canonical")));
     }
 
     #[test]

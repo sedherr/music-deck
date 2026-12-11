@@ -97,7 +97,7 @@ pub struct Schema {
 }
 
 impl Schema {
-    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn load(conn: &Connection) -> rusqlite::Result<Self> {
         let mut names = Vec::new();
         {
             let mut st = conn.prepare(
@@ -451,6 +451,11 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Catalog files with their original (`raw_path`) for the auto-tagger.
+    pub fn tagger_index(&self) -> Result<Vec<TaggerPathRow>, String> {
+        tagger_index_rows(&self.conn, &self.schema)
+    }
+
     /// Lower-cased display path -> `track_id` (for foobar2000 playlist resolution).
     pub fn path_index(&self) -> Result<HashMap<String, String>, String> {
         let mut out = HashMap::new();
@@ -474,6 +479,50 @@ impl Catalog {
         }
         Ok(out)
     }
+}
+
+/// One catalog file for the auto-tagger: which original (`raw_path`) a canonical projection
+/// path points at, and the ids/CUE flag the stable-id gate needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggerPathRow {
+    pub track_id: String,
+    pub is_cue_slice: bool,
+    pub raw_path: String,
+    pub canonical_path: String,
+}
+
+/// Every catalog file (`tracks` plus extra copies in `track_files`), tolerant of older schemas
+/// without `raw_path` / `is_cue_slice` / `track_files`. Read-only.
+pub fn tagger_index_rows(conn: &Connection, schema: &Schema) -> Result<Vec<TaggerPathRow>, String> {
+    let has = |t: &str, c: &str| schema.has_column(t, c);
+    let raw_t = if has("tracks", "raw_path") { "t.raw_path" } else { "t.canonical_path" };
+    let cue_t = if has("tracks", "is_cue_slice") { "COALESCE(t.is_cue_slice, 0)" } else { "0" };
+    let mut sql = format!("SELECT t.track_id, {cue_t}, {raw_t}, t.canonical_path FROM tracks t");
+    if has("track_files", "raw_path") && has("track_files", "track_id") {
+        let canon_f = if has("track_files", "canonical_path") { "tf.canonical_path" } else { "tf.raw_path" };
+        let cue_f = if has("tracks", "is_cue_slice") { "COALESCE(t.is_cue_slice, 0)" } else { "0" };
+        sql.push_str(&format!(
+            " UNION ALL SELECT tf.track_id, {cue_f}, tf.raw_path, {canon_f} FROM track_files tf
+              LEFT JOIN tracks t ON t.track_id = tf.track_id"
+        ));
+    }
+    let mut st = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = st.query([]).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let id = v_str(r.get_ref(0).map_err(|e| e.to_string())?);
+        let cue = v_i64(r.get_ref(1).map_err(|e| e.to_string())?).unwrap_or(0) != 0;
+        let raw = v_str(r.get_ref(2).map_err(|e| e.to_string())?);
+        let canon = v_str(r.get_ref(3).map_err(|e| e.to_string())?);
+        if let Some(id) = id {
+            let raw = raw.or_else(|| canon.clone()).unwrap_or_default();
+            let canon = canon.unwrap_or_else(|| raw.clone());
+            if !raw.trim().is_empty() {
+                out.push(TaggerPathRow { track_id: id, is_cue_slice: cue, raw_path: raw, canonical_path: canon });
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn normalize_key(p: &str) -> String {

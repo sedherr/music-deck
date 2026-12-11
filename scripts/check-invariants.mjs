@@ -35,11 +35,34 @@ function stripHtmlComments(code) {
   return code.replace(/<!--[\s\S]*?-->/g, "");
 }
 
+function stripRustComments(code) {
+  return code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"\\])\/\/.*$/gm, "$1");
+}
+
+// Removes every `#[cfg(test)]` item (comments first, so a commented-out attribute counts for
+// nothing): through the next `;` for `mod tests;`, else through the brace-balanced block that
+// follows. Code after a test-only block stays visible to the checks (it used to be cut off).
 function stripRustCommentsAndTests(code) {
-  const withoutTests = code.split(/#\[cfg\(test\)\]/)[0];
-  return withoutTests
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/\/\/.*$/gm, "");
+  let src = stripRustComments(code);
+  const attr = /#\[cfg\(test\)\]/g;
+  let out = "";
+  let pos = 0;
+  for (let m = attr.exec(src); m; m = attr.exec(src)) {
+    if (m.index < pos) continue;
+    out += src.slice(pos, m.index);
+    let i = m.index + m[0].length;
+    while (i < src.length && src[i] !== "{" && src[i] !== ";") i++;
+    if (src[i] === "{") {
+      let depth = 0;
+      for (; i < src.length; i++) {
+        if (src[i] === "{") depth++;
+        else if (src[i] === "}" && --depth === 0) break;
+      }
+    }
+    pos = i + 1;
+    attr.lastIndex = pos;
+  }
+  return out + src.slice(pos);
 }
 
 // 1. Single-Owner Hardware DAC Rule: no WebView <audio> or WebAudio APIs in frontend.
@@ -121,7 +144,7 @@ for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (!rel.endsWith("/tests.rs")) continue;
   const parent = path.join(path.dirname(file), "mod.rs");
-  if (!fs.existsSync(parent) || !/#\[cfg\(test\)\]\s*mod\s+tests\s*;/.test(fs.readFileSync(parent, "utf8"))) {
+  if (!fs.existsSync(parent) || !/#\[cfg\(test\)\]\s*mod\s+tests\s*;/.test(stripRustComments(fs.readFileSync(parent, "utf8")))) {
     failures.push(`[readonly-archive] ${rel} must be declared as #[cfg(test)] mod tests; in its mod.rs`);
   }
 }

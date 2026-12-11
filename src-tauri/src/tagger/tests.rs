@@ -84,6 +84,10 @@ fn release() -> ReleaseDetail {
     }
 }
 
+fn ok(p: &str) -> Result<String, String> {
+    Ok(p.to_string())
+}
+
 fn set(pairs: &[(TagField, &str)]) -> BTreeMap<TagField, String> {
     pairs.iter().map(|(k, v)| (*k, v.to_string())).collect()
 }
@@ -111,8 +115,8 @@ fn proposed_fields_and_diff_skip_matching_values() {
     assert_eq!(p.get(&TagField::MusicbrainzRecordingId).map(String::as_str), Some("rec"));
 
     let mut cur = FieldMap::new();
-    cur.insert(TagField::TrackNumber, Some("03/12".into()));
-    cur.insert(TagField::Title, Some("Old".into()));
+    cur.insert(TagField::TrackNumber, Values::one("03/12"));
+    cur.insert(TagField::Title, Values::one("Old"));
     let d = diff_fields(&cur, &p);
     assert!(d.iter().all(|c| c.field != TagField::TrackNumber), "03/12 equals 3");
     assert!(d.iter().any(|c| c.field == TagField::Title && c.current.as_deref() == Some("Old")));
@@ -127,7 +131,7 @@ fn flac_write_reread_undo_round_trip_keeps_audio_and_stable_id() {
     let id_before = crate::db::indexer::extract_flac_streaminfo(&f).unwrap().0;
     let p = f.to_string_lossy().to_string();
 
-    let preview = build_preview(&[p.clone()], release(), |_| Ok(()));
+    let preview = build_preview(&[p.clone()], release(), |p| Ok(p.to_string()));
     assert!(preview.files[0].taggable, "{:?}", preview.files[0].reason);
     assert!(preview.files[0].changes.iter().any(|c| c.field == TagField::Title));
 
@@ -141,29 +145,29 @@ fn flac_write_reread_undo_round_trip_keeps_audio_and_stable_id() {
         op.clone(),
         Some("musicbrainz".into()),
         None,
-        |_| Ok(()),
+        |p| Ok(p.to_string()),
     )
     .unwrap();
     assert_eq!((res.applied, res.failed, res.skipped), (1, 0, 0), "{:?}", res.errors);
     let cur = read_current(&p).unwrap();
-    assert_eq!(cur[&TagField::Title].as_deref(), Some("New Title"));
-    assert_eq!(cur[&TagField::Style].as_deref(), Some("IDM"));
+    assert_eq!(cur[&TagField::Title].display().as_deref(), Some("New Title"));
+    assert_eq!(cur[&TagField::Style].display().as_deref(), Some("IDM"));
     assert_eq!(flac_audio_tail(&f), audio, "audio frames untouched");
     assert_eq!(crate::db::indexer::extract_flac_streaminfo(&f).unwrap().0, id_before, "flac_ id stable");
 
     let j = load_journal(&jdir, &op).unwrap();
     assert_eq!(j.entries[0].phase, TagEntryPhase::Applied);
-    assert_eq!(j.entries[0].before[&TagField::Title].as_deref(), Some("Old Title"));
-    assert_eq!(j.entries[0].before[&TagField::Style], None);
+    assert_eq!(j.entries[0].before[&TagField::Title].display().as_deref(), Some("Old Title"));
+    assert_eq!(j.entries[0].before[&TagField::Style], Values::none());
 
-    let undone = undo_tags(&op, &jdir).unwrap();
+    let undone = undo_tags(&op, &jdir, ok).unwrap();
     assert_eq!(undone.applied, 1, "{:?}", undone.errors);
     let cur = read_current(&p).unwrap();
-    assert_eq!(cur[&TagField::Title].as_deref(), Some("Old Title"));
-    assert_eq!(cur[&TagField::Style], None, "fields absent before are removed again");
+    assert_eq!(cur[&TagField::Title].display().as_deref(), Some("Old Title"));
+    assert_eq!(cur[&TagField::Style], Values::none(), "fields absent before are removed again");
     assert_eq!(flac_audio_tail(&f), audio);
     // Second undo is a no-op.
-    assert_eq!(undo_tags(&op, &jdir).unwrap().applied, 0);
+    assert_eq!(undo_tags(&op, &jdir, ok).unwrap().applied, 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -181,17 +185,17 @@ fn undo_leaves_files_edited_since_and_rejects_bad_op_ids() {
         op.clone(),
         None,
         None,
-        |_| Ok(()),
+        |p| Ok(p.to_string()),
     )
     .unwrap();
     // Someone retags in foobar2000 afterwards.
     let mut other = FieldMap::new();
-    other.insert(TagField::Title, Some("Theirs".into()));
+    other.insert(TagField::Title, Values::one("Theirs"));
     write_and_verify(&p, &other, &dir.join("scratch.safety-copy")).unwrap();
-    let undone = undo_tags(&op, &jdir).unwrap();
+    let undone = undo_tags(&op, &jdir, ok).unwrap();
     assert_eq!((undone.applied, undone.skipped), (0, 1));
-    assert_eq!(read_current(&p).unwrap()[&TagField::Title].as_deref(), Some("Theirs"));
-    assert!(undo_tags("../../etc", &jdir).is_err());
+    assert_eq!(read_current(&p).unwrap()[&TagField::Title].display().as_deref(), Some("Theirs"));
+    assert!(undo_tags("../../etc", &jdir, ok).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -212,7 +216,7 @@ fn apply_rechecks_gate_and_skips_refused_files() {
     .unwrap();
     assert_eq!((res.applied, res.skipped), (0, 1));
     assert!(!res.undo_available);
-    assert_eq!(read_current(&p).unwrap()[&TagField::Title].as_deref(), Some("Keep"));
+    assert_eq!(read_current(&p).unwrap()[&TagField::Title].display().as_deref(), Some("Keep"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -232,7 +236,7 @@ fn mp3_edit_preserves_unrelated_id3_frames() {
         op.clone(),
         None,
         None,
-        |_| Ok(()),
+        |p| Ok(p.to_string()),
     )
     .unwrap();
     assert_eq!(res.applied, 1, "{:?}", res.errors);
@@ -244,8 +248,8 @@ fn mp3_edit_preserves_unrelated_id3_frames() {
     drop(fh);
     let j = load_journal(&dir.join("journals"), &op).unwrap();
     assert!(!j.entries[0].after.contains_key(&TagField::DiscogsReleaseId), "unsupported field not journaled");
-    assert_eq!(undo_tags(&op, &dir.join("journals")).unwrap().applied, 1);
-    assert_eq!(read_current(&p).unwrap()[&TagField::Title].as_deref(), Some("Old Title"));
+    assert_eq!(undo_tags(&op, &dir.join("journals"), ok).unwrap().applied, 1);
+    assert_eq!(read_current(&p).unwrap()[&TagField::Title].display().as_deref(), Some("Old Title"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -266,13 +270,13 @@ fn tag_write_preserves_ntfs_hardlink_and_skips_busy_files() {
         uuid::Uuid::new_v4().to_string(),
         None,
         None,
-        |_| Ok(()),
+        |p| Ok(p.to_string()),
     )
     .unwrap();
     assert_eq!(res.applied, 1, "{:?}", res.errors);
     let cp = canon.to_string_lossy().to_string();
     assert_eq!(
-        read_current(&cp).unwrap()[&TagField::Title].as_deref(),
+        read_current(&cp).unwrap()[&TagField::Title].display().as_deref(),
         Some("Through Link"),
         "the canonical hardlink must see the in-place edit (same file, not a replaced copy)"
     );
@@ -286,12 +290,12 @@ fn tag_write_preserves_ntfs_hardlink_and_skips_busy_files() {
         uuid::Uuid::new_v4().to_string(),
         None,
         None,
-        |_| Ok(()),
+        |p| Ok(p.to_string()),
     )
     .unwrap();
     drop(held);
     assert_eq!((busy.applied, busy.skipped), (0, 1), "{:?}", busy.errors);
-    assert_eq!(read_current(&rp).unwrap()[&TagField::Title].as_deref(), Some("Through Link"));
+    assert_eq!(read_current(&rp).unwrap()[&TagField::Title].display().as_deref(), Some("Through Link"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -299,4 +303,306 @@ fn tag_write_preserves_ntfs_hardlink_and_skips_busy_files() {
 fn discogs_token_never_lands_in_config() {
     let cfg = serde_json::to_string(&crate::config::AppConfig::default()).unwrap().to_lowercase();
     assert!(!cfg.contains("discogs"), "token must live in the OS credential store only");
+}
+
+// ------------------------------------------------------------------ v0.5.7 red-team regressions
+
+fn title_of(p: &Path) -> Option<String> {
+    read_current(&p.to_string_lossy()).unwrap()[&TagField::Title].display()
+}
+
+/// Gemini #1: one shared `<op>.safety-copy` meant a failed restore on file 1 left the only good
+/// copy where file 2 (or Undo) truncated it. Each slot is now private, created with
+/// `create_new`, proven before deletion, and a failed restore halts the batch.
+#[test]
+fn safety_copies_are_per_file_never_reused_and_a_failed_restore_halts_the_batch() {
+    let dir = temp_dir("safety");
+    let jdir = dir.join("journals");
+    let a = dir.join("a_first.flac");
+    let b = dir.join("b_second.flac");
+    write_flac(&a, "A old");
+    write_flac(&b, "B old");
+    let a_bytes = fs::read(&a).unwrap();
+    let b_bytes = fs::read(&b).unwrap();
+    let op = uuid::Uuid::new_v4().to_string();
+
+    faults::inject("a_first.flac", faults::Fault::FailVerify);
+    faults::inject(&format!("{op}.apply-0."), faults::Fault::FailRestore);
+    let res = apply_tags(
+        &[
+            TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, "A new")]) },
+            TagApplyFile { path: b.to_string_lossy().into(), set: set(&[(TagField::Title, "B new")]) },
+        ],
+        &jdir,
+        op.clone(),
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    faults::clear();
+    assert!(res.halted, "{:?}", res.errors);
+    assert_eq!((res.applied, res.failed), (0, 1));
+    assert!(res.errors.iter().any(|e| e.contains("RESTORE FAILED")));
+    assert_eq!(fs::read(&b).unwrap(), b_bytes, "file 2 is never touched after a failed restore");
+    let kept = jdir.join(format!("{op}.apply-0.safety-copy"));
+    assert_eq!(fs::read(&kept).unwrap(), a_bytes, "the only good copy of file 1 survives intact");
+    assert!(!jdir.join(format!("{op}.apply-1.safety-copy")).exists());
+    let j = load_journal(&jdir, &op).unwrap();
+    assert_eq!(j.entries.len(), 1);
+    assert_eq!(j.entries[0].phase, TagEntryPhase::Failed);
+
+    // A verify failure with a good restore: file restored byte-exactly, copy removed, batch goes on.
+    fs::write(&a, &a_bytes).unwrap();
+    let op2 = uuid::Uuid::new_v4().to_string();
+    faults::inject("a_first.flac", faults::Fault::FailVerify);
+    let res = apply_tags(
+        &[
+            TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, "A new")]) },
+            TagApplyFile { path: b.to_string_lossy().into(), set: set(&[(TagField::Title, "B new")]) },
+        ],
+        &jdir,
+        op2.clone(),
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    faults::clear();
+    assert!(!res.halted);
+    assert_eq!((res.applied, res.failed), (1, 1), "{:?}", res.errors);
+    assert_eq!(fs::read(&a).unwrap(), a_bytes, "restored byte-for-byte");
+    assert!(!jdir.join(format!("{op2}.apply-0.safety-copy")).exists());
+    assert_eq!(title_of(&b).as_deref(), Some("B new"));
+
+    // A copy left by a crash in the Undo slot is never truncated or reused by Undo.
+    let crash = jdir.join(format!("{op2}.undo-1.safety-copy"));
+    fs::write(&crash, b"CRASH COPY: original bytes of an interrupted write").unwrap();
+    let undone = undo_tags(&op2, &jdir, ok).unwrap();
+    assert_eq!(undone.applied, 0, "{:?}", undone.errors);
+    assert!(undone.errors.iter().any(|e| e.contains("earlier safety copy")), "{:?}", undone.errors);
+    assert_eq!(fs::read(&crash).unwrap(), b"CRASH COPY: original bytes of an interrupted write");
+    assert_eq!(title_of(&b).as_deref(), Some("B new"), "left as is");
+    fs::remove_file(&crash).unwrap();
+    assert_eq!(undo_tags(&op2, &jdir, ok).unwrap().applied, 1, "works once the old copy is dealt with");
+    assert_eq!(fs::read(&b).unwrap(), b_bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Gemini #3/#4: in ExternalCore mode the Library hands us `D:\Music_Canonical` paths. They must
+/// be written through the catalog's `raw_path` original (same inode), never directly; `b3_`
+/// files stay refused by Apply **and** Undo (also with a tampered journal), even when an
+/// Incoming root overlaps the library.
+#[test]
+fn canonical_paths_resolve_to_raw_originals_and_whole_file_ids_stay_refused() {
+    use crate::db::catalog::{tagger_index_rows, Schema};
+    use targets::TagTargets;
+    let dir = temp_dir("ext_core");
+    let raw = dir.join("Raw");
+    let canon = dir.join("Canonical");
+    fs::create_dir_all(raw.join("Artist")).unwrap();
+    fs::create_dir_all(canon.join("Artist - Album")).unwrap();
+    let raw_ok = raw.join("Artist").join("ok.flac");
+    let raw_mp3 = raw.join("Artist").join("lossy.mp3");
+    let raw_cue = raw.join("Artist").join("image.flac");
+    let raw_new = raw.join("Artist").join("new.flac");
+    let can_ok = canon.join("Artist - Album").join("01 ok.flac");
+    let can_mp3 = canon.join("Artist - Album").join("02 lossy.mp3");
+    let can_stray = canon.join("Artist - Album").join("99 stray.flac");
+    write_flac(&raw_ok, "Old Title");
+    write_mp3(&raw_mp3);
+    write_flac(&raw_cue, "Image");
+    write_flac(&raw_new, "Fresh download");
+    write_flac(&can_stray, "Stray");
+    fs::hard_link(&raw_ok, &can_ok).unwrap();
+    fs::hard_link(&raw_mp3, &can_mp3).unwrap();
+    let s = |p: &Path| p.to_string_lossy().to_string();
+
+    // Seed a catalog the way music-core lays it out and read it back through the real query.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE tracks (track_id TEXT PRIMARY KEY, raw_path TEXT, canonical_path TEXT, is_cue_slice INTEGER);",
+    )
+    .unwrap();
+    for (id, r, c, cue) in [
+        ("flac_ab", s(&raw_ok), s(&can_ok), 0),
+        ("b3_ff", s(&raw_mp3), s(&can_mp3), 0),
+        ("flac_cd_cue_01", s(&raw_cue), s(&raw_cue), 1),
+        ("flac_cd_cue_02", s(&raw_cue), s(&raw_cue), 1),
+    ] {
+        conn.execute("INSERT INTO tracks VALUES (?1, ?2, ?3, ?4)", rusqlite::params![id, r, c, cue]).unwrap();
+    }
+    let schema = Schema::load(&conn).unwrap();
+    let rows = tagger_index_rows(&conn, &schema).unwrap();
+    assert_eq!(rows.len(), 4);
+    let targets = TagTargets::new(rows.clone(), vec![s(&dir)], vec![s(&raw)], vec![s(&canon)]);
+    let resolve = |p: &str| targets.resolve(p);
+
+    let to_raw = resolve(&s(&can_ok)).unwrap();
+    assert_eq!(paths::compare_key(&to_raw), paths::compare_key(&s(&raw_ok)), "canonical → raw original");
+    assert_eq!(paths::compare_key(&resolve(&s(&raw_ok)).unwrap()), paths::compare_key(&s(&raw_ok)));
+    assert!(resolve(&s(&can_stray)).unwrap_err().contains("canonical"), "no direct canonical writes");
+    assert!(resolve(&s(&raw_new)).unwrap_err().contains("catalog"), "library before overlapping Incoming");
+    assert_eq!(resolve(&s(&raw_mp3)).unwrap_err(), STEP2_REASON);
+    assert_eq!(resolve(&s(&can_mp3)).unwrap_err(), STEP2_REASON);
+    assert!(resolve(&s(&raw_cue)).unwrap_err().contains("CUE"));
+    let incoming_file = dir.join("download.flac");
+    write_flac(&incoming_file, "Incoming");
+    assert!(resolve(&s(&incoming_file)).is_ok(), "uncatalogued Incoming files outside the library stay taggable");
+
+    // A tampered catalog cannot redirect writes outside the library roots.
+    let outside = dir.join("outside.flac");
+    write_flac(&outside, "Outside");
+    let evil = TagTargets::new(
+        vec![crate::db::catalog::TaggerPathRow {
+            track_id: "flac_ee".into(),
+            is_cue_slice: false,
+            raw_path: s(&outside),
+            canonical_path: s(&can_stray),
+        }],
+        vec![],
+        vec![s(&raw)],
+        vec![s(&canon)],
+    );
+    assert!(evil.resolve(&s(&can_stray)).unwrap_err().contains("outside your library"));
+
+    // Apply through the canonical path: the original changes, the hardlink sees it.
+    let jdir = dir.join("journals");
+    let op = uuid::Uuid::new_v4().to_string();
+    let mp3_bytes = fs::read(&raw_mp3).unwrap();
+    let res = apply_tags(
+        &[
+            TagApplyFile { path: s(&can_ok), set: set(&[(TagField::Title, "Through Raw")]) },
+            TagApplyFile { path: s(&raw_mp3), set: set(&[(TagField::Title, "Nope")]) },
+            TagApplyFile { path: s(&can_mp3), set: set(&[(TagField::Title, "Nope")]) },
+            TagApplyFile { path: s(&can_stray), set: set(&[(TagField::Title, "Nope")]) },
+        ],
+        &jdir,
+        op.clone(),
+        None,
+        None,
+        resolve,
+    )
+    .unwrap();
+    assert_eq!((res.applied, res.skipped), (1, 3), "{:?}", res.errors);
+    assert_eq!(title_of(&raw_ok).as_deref(), Some("Through Raw"));
+    assert_eq!(title_of(&can_ok).as_deref(), Some("Through Raw"), "same inode: hardlink preserved");
+    assert_eq!(fs::read(&raw_ok).unwrap(), fs::read(&can_ok).unwrap());
+    assert_eq!(fs::read(&raw_mp3).unwrap(), mp3_bytes);
+    assert_eq!(title_of(&can_stray).as_deref(), Some("Stray"));
+    let j = load_journal(&jdir, &op).unwrap();
+    assert_eq!(paths::compare_key(&j.entries[0].path), paths::compare_key(&s(&raw_ok)), "journal names the original");
+
+    // Undo with tampered journals naming the b3_ file: refused either way.
+    for (after, before) in [
+        (FieldMap::new(), FieldMap::new()),
+        (
+            [(TagField::Title, Values::one("Old Title"))].into_iter().collect::<FieldMap>(),
+            [(TagField::Title, Values::one("Hijacked"))].into_iter().collect::<FieldMap>(),
+        ),
+    ] {
+        let bad_op = uuid::Uuid::new_v4().to_string();
+        let journal = TagJournal {
+            version: 2,
+            operation_id: bad_op.clone(),
+            created_at: String::new(),
+            source: None,
+            release_id: None,
+            entries: vec![TagJournalEntry { path: s(&raw_mp3), before, after, phase: TagEntryPhase::Applied, detail: None }],
+        };
+        persist(&jdir, &journal).unwrap();
+        let u = undo_tags(&bad_op, &jdir, resolve).unwrap();
+        assert_eq!((u.applied, u.skipped), (0, 1), "{:?}", u.errors);
+        assert_eq!(fs::read(&raw_mp3).unwrap(), mp3_bytes, "b3_ file untouched by Undo");
+    }
+    // A journal entry naming the canonical path (not an original) is refused too.
+    let mut tampered = load_journal(&jdir, &op).unwrap();
+    tampered.entries[0].path = s(&can_ok);
+    tampered.operation_id = uuid::Uuid::new_v4().to_string();
+    persist(&jdir, &tampered).unwrap();
+    assert_eq!(undo_tags(&tampered.operation_id, &jdir, resolve).unwrap().applied, 0);
+
+    // The real Undo works and goes through the original.
+    assert_eq!(undo_tags(&op, &jdir, resolve).unwrap().applied, 1);
+    assert_eq!(title_of(&can_ok).as_deref(), Some("Old Title"));
+
+    // The engine's current file is refused under any of its names.
+    let busy = TagTargets::new(rows, vec![], vec![s(&raw)], vec![s(&canon)]);
+    let playing = busy.paths_for_track_id("flac_ab");
+    let busy = busy.with_busy(playing);
+    assert!(busy.resolve(&s(&can_ok)).unwrap_err().contains("Playing"));
+    assert!(busy.resolve(&s(&raw_ok)).unwrap_err().contains("Playing"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Gemini #2: multi-valued fields were journaled as their first value and lost on Undo.
+#[test]
+fn multi_valued_fields_are_journaled_whole_and_restored_by_undo() {
+    let dir = temp_dir("multi");
+    let jdir = dir.join("journals");
+    let f = dir.join("m.flac");
+    write_flac(&f, "T");
+    let p = f.to_string_lossy().to_string();
+    let mut two = FieldMap::new();
+    two.insert(TagField::Genre, Values(vec!["Ambient".into(), "IDM".into()]));
+    write_and_verify(&p, &two, &dir.join("seed.safety-copy")).unwrap();
+    assert_eq!(read_current(&p).unwrap()[&TagField::Genre].0, vec!["Ambient", "IDM"]);
+
+    let op = uuid::Uuid::new_v4().to_string();
+    let res = apply_tags(&[TagApplyFile { path: p.clone(), set: set(&[(TagField::Genre, "Techno")]) }], &jdir, op.clone(), None, None, ok).unwrap();
+    assert_eq!(res.applied, 1, "{:?}", res.errors);
+    let raw = fs::read_to_string(jdir.join(format!("{op}.json"))).unwrap();
+    assert!(raw.contains(r#""genre": ["#), "multi-value journaled as an array: {raw}");
+    assert_eq!(undo_tags(&op, &jdir, ok).unwrap().applied, 1);
+    assert_eq!(read_current(&p).unwrap()[&TagField::Genre].0, vec!["Ambient", "IDM"], "both values back");
+
+    // MP3: ID3v2.4 multi-value text frames survive the same round trip.
+    let m = dir.join("m.mp3");
+    write_mp3(&m);
+    let mp = m.to_string_lossy().to_string();
+    write_and_verify(&mp, &two, &dir.join("seed2.safety-copy")).unwrap();
+    let op = uuid::Uuid::new_v4().to_string();
+    apply_tags(&[TagApplyFile { path: mp.clone(), set: set(&[(TagField::Genre, "Techno")]) }], &jdir, op.clone(), None, None, ok).unwrap();
+    assert_eq!(undo_tags(&op, &jdir, ok).unwrap().applied, 1);
+    assert_eq!(read_current(&mp).unwrap()[&TagField::Genre].0, vec!["Ambient", "IDM"]);
+
+    // v0.5.7 journals (single string / null values) still load.
+    let legacy: TagJournalEntry = serde_json::from_str(
+        r#"{"path":"x","before":{"title":"Old","genre":null},"after":{"title":"New"},"phase":"applied","detail":null}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.before[&TagField::Title], Values::one("Old"));
+    assert_eq!(legacy.before[&TagField::Genre], Values::none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Gemini #7: the MP3 audio hash ran to EOF, so trailing ID3v1/APE tags counted as audio, and a
+/// corrupt ID3v2 size pointing past EOF hashed nothing (vacuous check).
+#[test]
+fn mp3_audio_range_excludes_trailing_tags_and_rejects_bogus_sizes() {
+    let dir = temp_dir("mp3range");
+    let f = dir.join("v1.mp3");
+    write_mp3(&f);
+    let mut bytes = fs::read(&f).unwrap();
+    let audio_end = bytes.len() as u64;
+    let mut v1 = vec![0u8; 128];
+    v1[..3].copy_from_slice(b"TAG");
+    v1[3..8].copy_from_slice(b"Title");
+    bytes.extend_from_slice(&v1);
+    fs::write(&f, &bytes).unwrap();
+    let mut fh = File::open(&f).unwrap();
+    let (start, end) = mpeg_audio_range(&mut fh).unwrap();
+    assert_eq!(end, audio_end, "ID3v1 trailer excluded");
+    assert!(start > 10 && start < end);
+    drop(fh);
+    let mut ch = FieldMap::new();
+    ch.insert(TagField::Title, Values::one("New"));
+    write_and_verify(&f.to_string_lossy(), &ch, &dir.join("v1.safety-copy")).unwrap();
+
+    let bad = dir.join("bad.mp3");
+    let mut b = b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f".to_vec();
+    b.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0]);
+    fs::write(&bad, &b).unwrap();
+    assert!(mpeg_audio_range(&mut File::open(&bad).unwrap()).is_err());
+    let _ = fs::remove_dir_all(&dir);
 }

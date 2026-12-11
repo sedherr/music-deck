@@ -4,37 +4,35 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 use super::matcher::{self, ReleaseCandidate, ReleaseDetail};
-use super::{secret, sources, CatalogHit, TagApplyFile, TagApplyResult, TagPreview};
+use super::targets::TagTargets;
+use super::{secret, sources, TagApplyFile, TagApplyResult, TagPreview};
 use crate::commands::AppState;
 use crate::paths;
 
 type R<T> = Result<T, String>;
 
-fn path_key(p: &str) -> String {
-    paths::display_path(p).replace('/', "\\").to_lowercase()
-}
-
-/// Builds the per-path gate from a catalog snapshot + configured roots.
-fn make_gate(state: &AppState) -> impl Fn(&str) -> Result<(), String> {
-    let mut hits: HashMap<String, Vec<CatalogHit>> = HashMap::new();
-    if let Ok(tracks) = state.with_catalog(|cat| cat.tracks()) {
-        for t in tracks {
-            hits.entry(path_key(&t.path)).or_default().push(CatalogHit {
-                track_id: t.id,
-                is_cue_slice: t.cue_start_sample.is_some(),
-            });
+/// Snapshot of where tag edits may land: catalog originals (raw ↔ canonical), Incoming roots,
+/// library roots, canonical roots, and the file the audio engine has open right now.
+fn make_targets(state: &AppState) -> R<impl Fn(&str) -> Result<String, String>> {
+    let rows = state
+        .with_catalog(|cat| cat.tagger_index())
+        .map_err(|e| format!("catalog unavailable, tagging is disabled: {e}"))?;
+    let cfg = crate::config::get();
+    let targets = TagTargets::new(rows, cfg.incoming_folders, paths::library_roots(), paths::canonical_roots());
+    let mut busy = Vec::new();
+    if let Some(id) = state.engine.status().track_id {
+        busy.extend(targets.paths_for_track_id(&id));
+        if let Ok(ext) = state.external_tracks.lock() {
+            if let Some(t) = ext.get(&id) {
+                busy.push(t.path.clone());
+            }
         }
     }
-    let incoming = crate::config::get().incoming_folders;
-    move |path: &str| {
-        let h = hits.get(&path_key(path)).map(Vec::as_slice).unwrap_or(&[]);
-        let in_incoming = incoming.iter().any(|r| paths::is_inside_root(path, r));
-        let in_library = paths::is_read_only_root(path);
-        super::gate(h, in_incoming, in_library)
-    }
+    let targets = targets.with_busy(busy);
+    Ok(move |path: &str| targets.resolve(path))
 }
 
 fn most_common(values: impl Iterator<Item = Option<String>>) -> String {
@@ -82,7 +80,7 @@ pub async fn tagger_search(
     if album.is_empty() {
         return Err("These files have no album tag: type an album name to search".into());
     }
-    let token = secret::discogs_token();
+    let token = blocking(secret::discogs_token).await?;
     let mut errors = Vec::new();
     let mut cands = Vec::new();
     match sources::mb_search(&artist, &album).await {
@@ -111,7 +109,7 @@ pub async fn tagger_release(source: String, id: String) -> R<ReleaseDetail> {
     match source.as_str() {
         "musicbrainz" => sources::mb_release(&id).await,
         "discogs" => {
-            let tok = secret::discogs_token().ok_or("Add a Discogs token in Settings first")?;
+            let tok = blocking(secret::discogs_token).await?.ok_or("Add a Discogs token in Settings first")?;
             sources::discogs_release(&id, &tok).await.map_err(|e| sources::redact(&e, Some(&tok)))
         }
         _ => Err("unknown release source".into()),
@@ -124,8 +122,8 @@ pub async fn tagger_preview(
     paths_in: Vec<String>,
     release: ReleaseDetail,
 ) -> R<TagPreview> {
-    let gate = make_gate(&state);
-    tokio::task::spawn_blocking(move || super::build_preview(&paths_in, release, gate))
+    let resolve = make_targets(&state)?;
+    tokio::task::spawn_blocking(move || super::build_preview(&paths_in, release, resolve))
         .await
         .map_err(|e| e.to_string())
 }
@@ -137,12 +135,7 @@ fn trigger_resync(app: &AppHandle, state: &AppState) {
             let _ = core.sync_incremental().await;
         });
     } else {
-        let app_clone = app.clone();
-        std::thread::spawn(move || {
-            let _ = crate::db::indexer::run_standalone_scan(|prog| {
-                let _ = app_clone.emit("library://scan-progress", prog);
-            });
-        });
+        crate::commands::spawn_standalone_rescan(app.clone());
     }
 }
 
@@ -154,10 +147,10 @@ pub async fn tagger_apply(
     source: Option<String>,
     release_id: Option<String>,
 ) -> R<TagApplyResult> {
-    let gate = make_gate(&state);
+    let resolve = make_targets(&state)?;
     let op = uuid::Uuid::new_v4().to_string();
     let dir = paths::tag_journals_dir();
-    let res = tokio::task::spawn_blocking(move || super::apply_tags(&files, &dir, op, source, release_id, gate))
+    let res = tokio::task::spawn_blocking(move || super::apply_tags(&files, &dir, op, source, release_id, resolve))
         .await
         .map_err(|e| e.to_string())??;
     if res.applied > 0 {
@@ -168,8 +161,9 @@ pub async fn tagger_apply(
 
 #[tauri::command]
 pub async fn tagger_undo(app: AppHandle, state: State<'_, AppState>, operation_id: String) -> R<TagApplyResult> {
+    let resolve = make_targets(&state)?;
     let dir = paths::tag_journals_dir();
-    let res = tokio::task::spawn_blocking(move || super::undo_tags(&operation_id, &dir))
+    let res = tokio::task::spawn_blocking(move || super::undo_tags(&operation_id, &dir, resolve))
         .await
         .map_err(|e| e.to_string())??;
     if res.applied > 0 {
@@ -178,25 +172,35 @@ pub async fn tagger_undo(app: AppHandle, state: State<'_, AppState>, operation_i
     Ok(res)
 }
 
-#[tauri::command]
-pub fn discogs_token_status() -> bool {
-    secret::discogs_token().is_some()
+/// Credential-store calls can block (Secret Service over D-Bus on Linux): keep them off the
+/// main thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> R<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn discogs_token_set(token: String) -> R<bool> {
-    secret::set_discogs_token(&token)?;
-    Ok(secret::discogs_token().is_some())
+pub async fn discogs_token_status() -> R<bool> {
+    blocking(|| secret::discogs_token().is_some()).await
 }
 
 #[tauri::command]
-pub fn discogs_token_clear() -> R<()> {
-    secret::clear_discogs_token()
+pub async fn discogs_token_set(token: String) -> R<bool> {
+    let token = secret::validate_token(&token)?;
+    blocking(move || {
+        secret::set_discogs_token(&token)?;
+        Ok(secret::discogs_token().is_some())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn discogs_token_clear() -> R<()> {
+    blocking(secret::clear_discogs_token).await?
 }
 
 /// Calls `GET /oauth/identity`; returns the Discogs username.
 #[tauri::command]
 pub async fn discogs_token_test() -> R<String> {
-    let tok = secret::discogs_token().ok_or("No Discogs token saved")?;
+    let tok = blocking(secret::discogs_token).await?.ok_or("No Discogs token saved")?;
     sources::discogs_identity(&tok).await.map_err(|e| sources::redact(&e, Some(&tok)))
 }

@@ -214,6 +214,12 @@ pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
         }
     }
 
+    // Incoming folders must stay clear of the library (the tagger treats files there as
+    // uncatalogued downloads). Checked against the folders being saved, not the old config.
+    for inc in &cfg.incoming_folders {
+        paths::validate_incoming_folder(inc, &cfg.library_folders)?;
+    }
+
     let file = config_file();
     let file_str = file.to_string_lossy().to_string();
     let writable_target = paths::assert_writable(&file_str)?;

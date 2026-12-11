@@ -43,7 +43,8 @@ impl VorbisBlock {
     fn parse(data: &[u8]) -> Result<Self, String> {
         let mut p = 0usize;
         let mut take = |n: usize| -> Result<&[u8], String> {
-            let s = data.get(p..p + n).ok_or("VORBIS_COMMENT block is truncated")?;
+            let end = p.checked_add(n).ok_or("VORBIS_COMMENT length overflows")?;
+            let s = data.get(p..end).ok_or("VORBIS_COMMENT block is truncated")?;
             p += n;
             Ok(s)
         };
@@ -81,6 +82,42 @@ impl VorbisBlock {
             k.eq_ignore_ascii_case(key.as_bytes())
                 .then(|| String::from_utf8_lossy(&e[k.len() + 1..]).into_owned())
         })
+    }
+
+    /// Every value for `key` (case-insensitive) in file order. `strict`: a value that is not
+    /// valid UTF-8 is an error (it could not be journaled and restored byte-exactly); otherwise
+    /// it is decoded lossily for display.
+    pub fn get_all(&self, key: &str, strict: bool) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            let Some(k) = Self::key_of(e) else { continue };
+            if !k.eq_ignore_ascii_case(key.as_bytes()) {
+                continue;
+            }
+            let raw = &e[k.len() + 1..];
+            match std::str::from_utf8(raw) {
+                Ok(v) => out.push(v.to_string()),
+                Err(_) if strict => {
+                    return Err(format!("{key} holds a value that is not UTF-8: left unchanged"))
+                }
+                Err(_) => out.push(String::from_utf8_lossy(raw).into_owned()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replaces every `key` entry with `values` (in order) at the position of the first one,
+    /// else appends. Entries for other keys are untouched byte-for-byte.
+    pub fn set_all(&mut self, key: &str, values: &[String]) {
+        let first = self.entries.iter().position(|e| {
+            Self::key_of(e).is_some_and(|k| k.eq_ignore_ascii_case(key.as_bytes()))
+        });
+        self.entries
+            .retain(|e| !Self::key_of(e).is_some_and(|k| k.eq_ignore_ascii_case(key.as_bytes())));
+        let at = first.unwrap_or(self.entries.len()).min(self.entries.len());
+        for (j, v) in values.iter().enumerate() {
+            self.entries.insert(at + j, format!("{key}={v}").into_bytes());
+        }
     }
 
     /// Removes every `key` entry; inserts `value` (if any) where the first one was, else appends.
@@ -329,6 +366,39 @@ mod tests {
         vc.set("ARTIST", None);
         assert_eq!(vc.get("artist"), None);
         assert!(read_meta_from_bytes(b"ID3\x03").is_err());
+    }
+
+    #[test]
+    fn multi_values_round_trip_and_non_utf8_is_refused_when_strict() {
+        let mut vc = VorbisBlock {
+            vendor: vec![],
+            entries: vec![b"GENRE=Ambient".to_vec(), b"X=\xff\xfe".to_vec(), b"genre=IDM".to_vec(), b"Y=1".to_vec()],
+        };
+        assert_eq!(vc.get_all("GENRE", true).unwrap(), vec!["Ambient", "IDM"]);
+        assert!(vc.get_all("X", true).is_err());
+        assert_eq!(vc.get_all("X", false).unwrap().len(), 1);
+        vc.set_all("GENRE", &["Techno".to_string()]);
+        assert_eq!(vc.entries[1], b"X=\xff\xfe".to_vec(), "untouched non-UTF-8 entry kept byte-for-byte");
+        vc.set_all("GENRE", &["Ambient".to_string(), "IDM".to_string()]);
+        assert_eq!(vc.get_all("genre", true).unwrap(), vec!["Ambient", "IDM"]);
+        assert_eq!(vc.entries.len(), 4);
+    }
+
+    #[test]
+    fn duplicate_comment_blocks_are_refused_before_any_write() {
+        let vc = VorbisBlock { vendor: b"v".to_vec(), entries: vec![b"TITLE=a".to_vec()] };
+        let blocks = vec![
+            RawBlock { ty: 0, data: vec![0u8; 34] },
+            RawBlock { ty: 4, data: vc.serialize() },
+            RawBlock { ty: 4, data: vc.serialize() },
+        ];
+        let mut bytes = serialize(&blocks, None);
+        bytes.extend_from_slice(&[0xFF, 0xF8, 0]);
+        assert!(read_meta_from_bytes(&bytes).unwrap_err().contains("more than one"));
+        // A vendor length that runs past the block is a clean error, not a panic.
+        let mut bad = vec![0xFF, 0xFF, 0xFF, 0x7F];
+        bad.extend_from_slice(b"short");
+        assert!(VorbisBlock::parse(&bad).is_err());
     }
 
     fn read_meta_from_bytes(b: &[u8]) -> Result<FlacMeta, String> {

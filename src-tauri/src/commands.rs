@@ -1800,6 +1800,28 @@ pub async fn pick_music_folder(app: AppHandle) -> R<Option<String>> {
     Ok(picked.and_then(|fp| fp.into_path().ok()).map(|p| crate::paths::display_path(&p.to_string_lossy())))
 }
 
+/// Background Standalone rescan after a move or tag edit, reporting like a user-started scan
+/// (`indexer://progress`; databases reloaded and `library://updated` on batches and at the end)
+/// so the Library actually refreshes. No-op while a scan is already running.
+pub fn spawn_standalone_rescan(app: AppHandle) {
+    if crate::db::indexer::is_running() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let app_cb = app.clone();
+        let res = crate::db::indexer::run_standalone_scan(|prog| {
+            if (prog.phase == "scanning" && prog.scanned > 0) || prog.phase == "done" {
+                app_cb.state::<AppState>().reload_databases();
+                let _ = app_cb.emit("library://updated", &prog);
+            }
+            let _ = app_cb.emit("indexer://progress", &prog);
+        });
+        if let Err(e) = res {
+            app.state::<AppState>().push_log("indexer", &e);
+        }
+    });
+}
+
 #[tauri::command]
 pub fn start_library_scan(app: AppHandle) -> R<()> {
     if crate::config::get().mode == crate::config::CatalogMode::ExternalCore {
@@ -2807,12 +2829,7 @@ pub async fn execute_move_to_library(
                 let _ = core.sync_incremental().await;
             });
         } else {
-            let app_clone = app.clone();
-            std::thread::spawn(move || {
-                let _ = crate::db::indexer::run_standalone_scan(|prog| {
-                    let _ = app_clone.emit("library://scan-progress", prog);
-                });
-            });
+            spawn_standalone_rescan(app.clone());
         }
     }
     Ok(MoveExecuteResponse {
@@ -2931,6 +2948,7 @@ pub fn set_incoming_folders(folders: Vec<String>) -> R<Vec<String>> {
                 "Incoming folder cannot be inside your read-only music archive ({disp})"
             ));
         }
+        crate::paths::validate_incoming_folder(&disp, &crate::config::get().library_folders)?;
         let key = crate::db::catalog::normalize_key(&disp);
         if seen.insert(key) {
             cleaned.push(disp);

@@ -20,6 +20,7 @@ pub mod flac_meta;
 pub mod matcher;
 pub mod secret;
 pub mod sources;
+pub mod targets;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -146,8 +147,53 @@ impl TagField {
     }
 }
 
-/// Field values; `None` means "absent" (journal "before" values and Undo removals).
-pub type FieldMap = BTreeMap<TagField, Option<String>>;
+/// All values of one field in file order (Vorbis comments and ID3v2.4 text frames may hold
+/// several, e.g. `GENRE=Ambient`, `GENRE=IDM`). Empty = absent. Journaled as `null`, `"x"` or
+/// `["a", "b"]`; v0.5.7 test journals (`null` / `"x"`) still parse.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Values(pub Vec<String>);
+
+impl Values {
+    pub fn none() -> Self {
+        Self(Vec::new())
+    }
+    pub fn one(v: impl Into<String>) -> Self {
+        Self(vec![v.into()])
+    }
+    /// Human-readable (`"Ambient; IDM"`), `None` if absent.
+    pub fn display(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| self.0.join("; "))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ValuesRepr {
+    Many(Vec<String>),
+    One(Option<String>),
+}
+
+impl Serialize for Values {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0.len() {
+            0 => ValuesRepr::One(None).serialize(s),
+            1 => ValuesRepr::One(Some(self.0[0].clone())).serialize(s),
+            _ => ValuesRepr::Many(self.0.clone()).serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Values {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match ValuesRepr::deserialize(d)? {
+            ValuesRepr::Many(v) => Values(v),
+            ValuesRepr::One(v) => Values(v.into_iter().collect()),
+        })
+    }
+}
+
+/// Field values keyed by field; see [`Values`].
+pub type FieldMap = BTreeMap<TagField, Values>;
 
 /// Normalizes a value for comparison (`"01"` == `"1"` for numbers, `"3/12"` → `"3"`).
 pub fn norm_value(field: TagField, v: Option<&str>) -> Option<String> {
@@ -159,6 +205,11 @@ pub fn norm_value(field: TagField, v: Option<&str>) -> Option<String> {
         }
     }
     Some(t.to_string())
+}
+
+/// Normalized, non-empty values for comparison (order kept).
+pub fn norm_values(field: TagField, v: Option<&Values>) -> Vec<String> {
+    v.map(|vals| vals.0.iter().filter_map(|x| norm_value(field, Some(x))).collect()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------------------------------- gate
@@ -180,11 +231,13 @@ pub fn gate(hits: &[CatalogHit], in_incoming: bool, in_library: bool) -> Result<
         }
         return Err(STEP2_REASON.into());
     }
-    if in_incoming {
-        return Ok(());
-    }
+    // Library first: an uncatalogued library file is refused even when an (overlapping)
+    // Incoming root also contains it.
     if in_library {
         return Err("Not in the catalog yet: wait for the library sync, then try again".into());
+    }
+    if in_incoming {
+        return Ok(());
     }
     Err("Only library tracks and Incoming files can be tagged".into())
 }
@@ -238,18 +291,26 @@ fn open_exclusive(unc: &Path) -> Result<File, String> {
 }
 
 fn read_vorbis(vc: &VorbisComments, fields: &[TagField]) -> FieldMap {
-    fields.iter().map(|f| (*f, vc.get(f.vorbis_key()).map(str::to_string))).collect()
+    fields
+        .iter()
+        .map(|f| (*f, Values(vc.get_all(f.vorbis_key()).map(str::to_string).collect())))
+        .collect()
 }
 
 fn read_generic(tag: &Tag, fields: &[TagField]) -> FieldMap {
     fields
         .iter()
-        .map(|f| (*f, f.item_key().and_then(|k| tag.get_string(&k).map(str::to_string))))
+        .map(|f| {
+            let vals = f.item_key().map(|k| tag.get_strings(&k).map(str::to_string).collect()).unwrap_or_default();
+            (*f, Values(vals))
+        })
         .collect()
 }
 
-/// Applies `changes` to a generic tag; returns fields that have no mapping for this format.
+/// Applies `changes` to a generic tag (every value kept; lofty joins several into one ID3v2.4
+/// text frame); returns fields that have no mapping for this format.
 fn write_generic(tag: &mut Tag, changes: &FieldMap) -> Vec<TagField> {
+    use lofty::tag::{ItemValue, TagItem};
     let mut unsupported = Vec::new();
     for (f, v) in changes {
         let Some(key) = f.item_key() else {
@@ -257,8 +318,8 @@ fn write_generic(tag: &mut Tag, changes: &FieldMap) -> Vec<TagField> {
             continue;
         };
         tag.remove_key(&key);
-        if let Some(val) = v {
-            tag.insert_text(key, val.clone());
+        for val in &v.0 {
+            tag.push(TagItem::new(key.clone(), ItemValue::Text(val.clone())));
         }
     }
     unsupported
@@ -282,15 +343,20 @@ where
     read_generic(&generic, fields)
 }
 
-/// Reads `fields` from an open file using the format's concrete tag.
-fn read_fields_from(file: &mut File, fmt: Fmt, fields: &[TagField]) -> Result<FieldMap, String> {
+/// Reads `fields` from an open file using the format's concrete tag. `strict`: refuse FLAC
+/// values that are not valid UTF-8 (they could not be journaled and restored byte-exactly).
+fn read_fields_from(file: &mut File, fmt: Fmt, fields: &[TagField], strict: bool) -> Result<FieldMap, String> {
     let po = ParseOptions::new();
     let err = |e: lofty::error::LoftyError| format!("could not read tags: {e}");
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     Ok(match fmt {
         Fmt::Flac => {
             let vc = flac_meta::read_meta(file)?.comments()?;
-            fields.iter().map(|f| (*f, vc.get(f.vorbis_key()))).collect()
+            let mut out = FieldMap::new();
+            for f in fields {
+                out.insert(*f, Values(vc.get_all(f.vorbis_key(), strict)?));
+            }
+            out
         }
         Fmt::Vorbis => read_vorbis(VorbisFile::read_from(file, po).map_err(err)?.vorbis_comments(), fields),
         Fmt::Opus => read_vorbis(OpusFile::read_from(file, po).map_err(err)?.vorbis_comments(), fields),
@@ -306,7 +372,7 @@ fn read_fields_from(file: &mut File, fmt: Fmt, fields: &[TagField]) -> Result<Fi
 }
 
 fn empty_map(fields: &[TagField]) -> FieldMap {
-    fields.iter().map(|f| (*f, None)).collect()
+    fields.iter().map(|f| (*f, Values::none())).collect()
 }
 
 /// Formats the tagger can write in this release. Ogg/Opus and MP4 are preview-only until their
@@ -334,7 +400,7 @@ fn write_fields_to(
             let meta = flac_meta::read_meta(file)?;
             let mut vc = meta.comments()?;
             for (f, v) in changes {
-                vc.set(f.vorbis_key(), v.as_deref());
+                vc.set_all(f.vorbis_key(), &v.0);
             }
             let plan = flac_meta::plan_write(&meta, &vc)?;
             let mut src = File::open(original).map_err(|e| format!("open safety copy: {e}"))?;
@@ -361,7 +427,7 @@ pub fn read_current(path: &str) -> Result<FieldMap, String> {
     let unc = paths::to_unc_path(path);
     let mut f = File::open(&unc).map_err(|e| format!("could not open: {e}"))?;
     let fmt = detect(&mut f)?;
-    read_fields_from(&mut f, fmt, &TagField::ALL)
+    read_fields_from(&mut f, fmt, &TagField::ALL, false)
 }
 
 /// Basic local info (tags + duration) for matching.
@@ -456,30 +522,32 @@ pub fn diff_fields(current: &FieldMap, proposed: &BTreeMap<TagField, String>) ->
     proposed
         .iter()
         .filter_map(|(f, p)| {
-            let cur = current.get(f).cloned().flatten();
-            (norm_value(*f, cur.as_deref()) != norm_value(*f, Some(p))).then(|| FieldChange {
+            let cur = current.get(f);
+            let want: Vec<String> = norm_value(*f, Some(p)).into_iter().collect();
+            (norm_values(*f, cur) != want).then(|| FieldChange {
                 field: *f,
-                current: cur,
+                current: cur.and_then(Values::display),
                 proposed: p.clone(),
             })
         })
         .collect()
 }
 
-/// Builds the per-file preview: gate, match, diff. `gate_for` applies the stable-id gate.
-pub fn build_preview<G>(paths_in: &[String], release: ReleaseDetail, gate_for: G) -> TagPreview
+/// Builds the per-file preview: gate, match, diff. `resolve` applies the stable-id gate and
+/// maps each path to the file that would be written (see [`targets::TagTargets::resolve`]).
+pub fn build_preview<G>(paths_in: &[String], release: ReleaseDetail, resolve: G) -> TagPreview
 where
-    G: Fn(&str) -> Result<(), String>,
+    G: Fn(&str) -> Result<String, String>,
 {
     let locals: Vec<LocalTrackInfo> = paths_in.iter().map(|p| read_local_info(p)).collect();
     let assignment = matcher::assign_files(&locals, &release.tracks);
     let mut used = std::collections::HashSet::new();
     let mut files = Vec::with_capacity(paths_in.len());
     for (i, path) in paths_in.iter().enumerate() {
-        let gate_res = gate_for(path)
-            .and_then(|_| paths::assert_tag_writable(path).map(|_| ()))
-            .and_then(|_| {
-                let mut f = File::open(paths::to_unc_path(path)).map_err(|e| format!("could not open: {e}"))?;
+        let gate_res = resolve(path)
+            .and_then(|target| paths::assert_tag_writable(&target).map(|_| target))
+            .and_then(|target| {
+                let mut f = File::open(paths::to_unc_path(&target)).map_err(|e| format!("could not open: {e}"))?;
                 ensure_writable_format(detect(&mut f)?)
             });
         let matched_idx = assignment[i];
@@ -537,6 +605,7 @@ pub enum TagEntryPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagJournalEntry {
+    /// The file actually written (library original, never a canonical projection path).
     pub path: String,
     pub before: FieldMap,
     pub after: FieldMap,
@@ -563,6 +632,9 @@ pub struct TagApplyResult {
     pub undo_available: bool,
     pub changed_paths: Vec<String>,
     pub errors: Vec<String>,
+    /// The batch stopped early because a file could not be restored after a failed write.
+    #[serde(default)]
+    pub halted: bool,
 }
 
 fn valid_op_id(op: &str) -> bool {
@@ -576,10 +648,15 @@ fn journal_path(dir: &Path, op: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{op}.json")))
 }
 
-fn persist(dir: &Path, j: &TagJournal) -> Result<(), String> {
+/// Refuses journal/safety-copy locations inside media roots; creates the folder.
+fn prepare_journal_dir(dir: &Path) -> Result<(), String> {
     let disp = paths::display_path(&dir.to_string_lossy());
     paths::assert_writable(&disp)?;
-    fs::create_dir_all(dir).map_err(|e| format!("create tag journal dir: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("create tag journal dir: {e}"))
+}
+
+fn persist(dir: &Path, j: &TagJournal) -> Result<(), String> {
+    prepare_journal_dir(dir)?;
     let path = journal_path(dir, &j.operation_id)?;
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(j).map_err(|e| e.to_string())?;
@@ -592,85 +669,223 @@ pub fn load_journal(dir: &Path, op: &str) -> Result<TagJournal, String> {
     serde_json::from_slice(&raw).map_err(|e| format!("tag journal unreadable: {e}"))
 }
 
-/// blake3 of the audio payload: FLAC frames after the metadata blocks, or MP3 data after the
-/// ID3v2 tag (to EOF; trailing ID3v1/APE are rewritten identically). Detects any write that
-/// touches audio.
-fn audio_hash(file: &mut File, fmt: Fmt) -> Result<String, String> {
+/// Byte range of the MP3 audio payload: after a (valid) ID3v2 tag, before trailing ID3v1
+/// (`TAG`, 128 bytes) and APEv2 (`APETAGEX` footer) tags, which lofty may re-serialize.
+fn mpeg_audio_range(file: &mut File) -> Result<(u64, u64), String> {
     use std::io::Read;
-    let start = match fmt {
-        Fmt::Flac => flac_meta::read_meta(file)?.audio_offset,
-        Fmt::Mpeg => {
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            let mut h = [0u8; 10];
-            match file.read_exact(&mut h) {
-                Ok(()) if &h[..3] == b"ID3" => {
-                    let size = h[6..10].iter().fold(0u64, |acc, b| (acc << 7) | u64::from(b & 0x7F));
-                    10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 }
-                }
-                _ => 0,
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut h = [0u8; 10];
+    let start = match file.read_exact(&mut h) {
+        Ok(()) if &h[..3] == b"ID3" => {
+            if h[6..10].iter().any(|b| b & 0x80 != 0) {
+                return Err("corrupt ID3v2 header (size is not syncsafe)".into());
+            }
+            let size = h[6..10].iter().fold(0u64, |acc, b| (acc << 7) | u64::from(*b));
+            10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 }
+        }
+        _ => 0,
+    };
+    let mut end = len;
+    if end >= start + 128 {
+        let mut t = [0u8; 3];
+        file.seek(SeekFrom::Start(end - 128)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut t).map_err(|e| e.to_string())?;
+        if &t == b"TAG" {
+            end -= 128;
+        }
+    }
+    if end >= start + 32 {
+        let mut footer = [0u8; 32];
+        file.seek(SeekFrom::Start(end - 32)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut footer).map_err(|e| e.to_string())?;
+        if &footer[..8] == b"APETAGEX" {
+            let size = u64::from(u32::from_le_bytes(footer[12..16].try_into().unwrap()));
+            let has_header = footer[23] & 0x80 != 0; // flags bit 31
+            let total = size + if has_header { 32 } else { 0 };
+            if total <= end - start {
+                end -= total;
             }
         }
+    }
+    if start >= end {
+        return Err("no MPEG audio after the ID3v2 tag (corrupt tag size?)".into());
+    }
+    Ok((start, end))
+}
+
+/// blake3 of the audio payload: FLAC frames after the metadata blocks, or MP3 frames between
+/// the ID3v2 tag and any trailing ID3v1/APE tag. Detects any write that touches audio.
+fn audio_hash(file: &mut File, fmt: Fmt) -> Result<String, String> {
+    use std::io::Read;
+    let (start, end) = match fmt {
+        Fmt::Flac => (flac_meta::read_meta(file)?.audio_offset, file.metadata().map_err(|e| e.to_string())?.len()),
+        Fmt::Mpeg => mpeg_audio_range(file)?,
         _ => return Err("audio check not available for this format".into()),
     };
     file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    let mut take = (&mut *file).take(end - start);
+    std::io::copy(&mut take, &mut hasher).map_err(|e| e.to_string())?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Copies the whole file aside (lofty rewrites everything after STREAMINFO from memory, so a
-/// crash mid-write must stay recoverable). Same handle = same inode; the copy is a new file.
-fn backup_to(file: &mut File, backup: &Path) -> Result<(), String> {
-    if let Some(parent) = backup.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create backup dir: {e}"))?;
-    }
+fn whole_hash(file: &mut File) -> Result<String, String> {
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let mut out = File::create(backup).map_err(|e| format!("create safety copy: {e}"))?;
-    std::io::copy(file, &mut out).map_err(|e| format!("write safety copy: {e}"))?;
-    out.sync_all().map_err(|e| format!("flush safety copy: {e}"))
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(file, &mut hasher).map_err(|e| e.to_string())?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Restores the original bytes **through the same handle** (truncate + write) so hardlinks stay.
-fn restore_from(file: &mut File, backup: &Path) -> Result<(), String> {
+/// Copies the whole file aside before any write. The copy is a **new** file in the journal
+/// folder (`create_new`: an existing copy, e.g. left by a failed restore or a crash, is never
+/// truncated or reused). Returns the blake3 of the bytes copied.
+fn backup_to(file: &mut File, backup: &Path) -> Result<String, String> {
+    if let Some(parent) = backup.parent() {
+        prepare_journal_dir(parent)?;
+    }
+    paths::assert_writable(&paths::display_path(&backup.to_string_lossy()))?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut out = OpenOptions::new().write(true).create_new(true).open(backup).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "an earlier safety copy is still at {} (from an interrupted tag write): restore or remove it first",
+                paths::display_path(&backup.to_string_lossy())
+            )
+        } else {
+            format!("create safety copy: {e}")
+        }
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut tee = TeeWriter { out: &mut out, hasher: &mut hasher };
+    std::io::copy(file, &mut tee).map_err(|e| format!("write safety copy: {e}"))?;
+    out.sync_all().map_err(|e| format!("flush safety copy: {e}"))?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+struct TeeWriter<'a> {
+    out: &'a mut File,
+    hasher: &'a mut blake3::Hasher,
+}
+
+impl std::io::Write for TeeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Restores the original bytes **through the same handle** (truncate + write) so hardlinks
+/// stay, then proves it: the file must hash to exactly what was copied aside. Only then may
+/// the caller delete the safety copy.
+fn restore_from(file: &mut File, backup: &Path, original_hash: &str) -> Result<(), String> {
     let mut src = File::open(backup).map_err(|e| format!("open safety copy: {e}"))?;
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     file.set_len(0).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if faults::hit(backup, faults::Fault::FailRestore) {
+        return Err("simulated I/O error during restore".into());
+    }
     std::io::copy(&mut src, file).map_err(|e| format!("restore from safety copy: {e}"))?;
-    file.sync_all().map_err(|e| e.to_string())
+    file.sync_all().map_err(|e| e.to_string())?;
+    if whole_hash(file)? != original_hash {
+        return Err("restored bytes do not match the safety copy".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum WriteError {
+    /// Another process has the file open; nothing was touched.
+    Busy(String),
+    /// Nothing written, or written and restored byte-exactly.
+    Failed(String),
+    /// The file may be damaged; the original bytes are only in the safety copy.
+    RestoreFailed(String),
+}
+
+impl WriteError {
+    fn message(&self) -> &str {
+        match self {
+            WriteError::Busy(m) | WriteError::Failed(m) | WriteError::RestoreFailed(m) => m,
+        }
+    }
+}
+
+/// Test-only fault injection (thread-local; apply/undo run on the test thread).
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Fault {
+        /// Post-write verification fails (forces a restore).
+        FailVerify,
+        /// The restore truncates the file, then fails.
+        FailRestore,
+    }
+
+    thread_local! {
+        static FAULTS: RefCell<Vec<(String, Fault)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Faults trigger for paths (target files or safety copies) containing `needle`.
+    pub fn inject(needle: &str, f: Fault) {
+        FAULTS.with(|v| v.borrow_mut().push((needle.to_string(), f)));
+    }
+
+    pub fn clear() {
+        FAULTS.with(|v| v.borrow_mut().clear());
+    }
+
+    pub fn hit(path: &Path, f: Fault) -> bool {
+        let p = path.to_string_lossy();
+        FAULTS.with(|v| v.borrow().iter().any(|(n, x)| *x == f && p.contains(n.as_str())))
+    }
 }
 
 /// Writes `changes` to one file through an exclusive handle, then verifies the tags by
-/// re-reading and (FLAC) that the audio frames are byte-identical. On any verification failure
-/// the original bytes are restored from the safety copy at `backup`.
-fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(FieldMap, Vec<TagField>), String> {
-    let unc = paths::assert_tag_writable(path)?;
-    let mut file = open_exclusive(&unc)?;
-    let fmt = detect(&mut file)?;
+/// re-reading and that the audio payload is byte-identical. On any verification failure the
+/// original bytes are restored from the safety copy at `backup` (and proven identical) before
+/// the copy is removed; if that fails, the copy is kept and the error is fatal for the batch.
+fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(FieldMap, Vec<TagField>), WriteError> {
+    let unc = paths::assert_tag_writable(path).map_err(WriteError::Failed)?;
+    let mut file = open_exclusive(&unc).map_err(|e| {
+        if e.starts_with("File is in use") {
+            WriteError::Busy(e)
+        } else {
+            WriteError::Failed(e)
+        }
+    })?;
+    let fail = WriteError::Failed;
+    let fmt = detect(&mut file).map_err(fail)?;
+    ensure_writable_format(fmt).map_err(fail)?;
     let fields: Vec<TagField> = changes.keys().copied().collect();
-    ensure_writable_format(fmt)?;
-    let before = read_fields_from(&mut file, fmt, &fields)?;
-    let audio_before = audio_hash(&mut file, fmt)?;
-    backup_to(&mut file, backup)?;
+    let before = read_fields_from(&mut file, fmt, &fields, true).map_err(fail)?;
+    let audio_before = audio_hash(&mut file, fmt).map_err(fail)?;
+    let original_hash = backup_to(&mut file, backup).map_err(fail)?;
 
     let outcome = (|| -> Result<Vec<TagField>, String> {
         let unsupported = write_fields_to(&mut file, fmt, changes, backup)?;
         file.sync_all().map_err(|e| format!("flush: {e}"))?;
+        #[cfg(test)]
+        if faults::hit(&unc, faults::Fault::FailVerify) {
+            return Err("simulated verification failure".into());
+        }
         if audio_hash(&mut file, fmt)? != audio_before {
             return Err("audio frames changed during the tag write".into());
         }
-        let after = read_fields_from(&mut file, fmt, &fields)?;
+        let after = read_fields_from(&mut file, fmt, &fields, false)?;
         for (f, want) in changes {
             if unsupported.contains(f) {
                 continue;
             }
-            if norm_value(*f, after.get(f).cloned().flatten().as_deref()) != norm_value(*f, want.as_deref()) {
+            if norm_values(*f, after.get(f)) != norm_values(*f, Some(want)) {
                 return Err(format!("verification failed for {f:?} after writing"));
             }
         }
@@ -682,37 +897,44 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
             let _ = fs::remove_file(backup);
             Ok((before, unsupported))
         }
-        Err(e) => match restore_from(&mut file, backup) {
+        Err(e) => match restore_from(&mut file, backup, &original_hash) {
             Ok(()) => {
                 let _ = fs::remove_file(backup);
-                Err(format!("{e}; original restored"))
+                Err(WriteError::Failed(format!("{e}; original restored")))
             }
-            Err(re) => Err(format!(
+            Err(re) => Err(WriteError::RestoreFailed(format!(
                 "{e}; RESTORE FAILED ({re}): original kept at {}",
                 paths::display_path(&backup.to_string_lossy())
-            )),
+            ))),
         },
     }
 }
 
-fn backup_path(journal_dir: &Path, op: &str) -> PathBuf {
-    journal_dir.join(format!("{op}.safety-copy"))
+/// One safety-copy slot per journal entry and direction, so a copy kept after a failed
+/// restore is never touched by the next file or by Undo.
+fn backup_path(journal_dir: &Path, op: &str, kind: &str, idx: usize) -> PathBuf {
+    journal_dir.join(format!("{op}.{kind}-{idx}.safety-copy"))
 }
 
-/// Applies tag edits with a journal. `gate_for` re-checks the stable-id gate at apply time.
+/// Applies tag edits with a journal. `resolve` re-checks the stable-id gate at apply time and
+/// returns the file to write (the library original for a canonical path).
 pub fn apply_tags<G>(
     files: &[TagApplyFile],
     journal_dir: &Path,
     op_id: String,
     source: Option<String>,
     release_id: Option<String>,
-    gate_for: G,
+    resolve: G,
 ) -> Result<TagApplyResult, String>
 where
-    G: Fn(&str) -> Result<(), String>,
+    G: Fn(&str) -> Result<String, String>,
 {
+    if !valid_op_id(&op_id) {
+        return Err("invalid tag operation id".into());
+    }
+    prepare_journal_dir(journal_dir)?;
     let mut journal = TagJournal {
-        version: 1,
+        version: 2,
         operation_id: op_id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
         source,
@@ -720,20 +942,29 @@ where
         entries: Vec::new(),
     };
     let mut res = TagApplyResult { operation_id: op_id, ..Default::default() };
+    let mut written = std::collections::HashSet::new();
 
     for f in files {
-        let changes: FieldMap = f.set.iter().map(|(k, v)| (*k, Some(v.clone()))).collect();
+        let changes: FieldMap = f.set.iter().map(|(k, v)| (*k, Values::one(v.clone()))).collect();
         if changes.is_empty() {
             continue;
         }
-        if let Err(e) = gate_for(&f.path).and_then(|_| paths::assert_tag_writable(&f.path).map(|_| ())) {
+        let target = match resolve(&f.path).and_then(|t| paths::assert_tag_writable(&t).map(|_| t)) {
+            Ok(t) => t,
+            Err(e) => {
+                res.skipped += 1;
+                res.errors.push(format!("{}: {e}", f.path));
+                continue;
+            }
+        };
+        if !written.insert(paths::compare_key(&target)) {
             res.skipped += 1;
-            res.errors.push(format!("{}: {e}", f.path));
+            res.errors.push(format!("{}: same file listed twice; tagged once", f.path));
             continue;
         }
         // Capture "before" and journal it BEFORE touching the file.
-        let before = match read_current(&f.path) {
-            Ok(all) => changes.keys().map(|k| (*k, all.get(k).cloned().flatten())).collect::<FieldMap>(),
+        let before = match read_current(&target) {
+            Ok(all) => changes.keys().map(|k| (*k, all.get(k).cloned().unwrap_or_default())).collect::<FieldMap>(),
             Err(e) => {
                 res.failed += 1;
                 res.errors.push(format!("{}: {e}", f.path));
@@ -741,7 +972,7 @@ where
             }
         };
         journal.entries.push(TagJournalEntry {
-            path: f.path.clone(),
+            path: target.clone(),
             before,
             after: changes.clone(),
             phase: TagEntryPhase::Planned,
@@ -749,7 +980,8 @@ where
         });
         persist(journal_dir, &journal)?;
         let idx = journal.entries.len() - 1;
-        match write_and_verify(&f.path, &changes, &backup_path(journal_dir, &journal.operation_id)) {
+        let backup = backup_path(journal_dir, &journal.operation_id, "apply", idx);
+        match write_and_verify(&target, &changes, &backup) {
             Ok((before_exact, unsupported)) => {
                 let entry = &mut journal.entries[idx];
                 entry.before = before_exact;
@@ -757,42 +989,85 @@ where
                     entry.after.remove(u);
                     entry.before.remove(u);
                 }
-                entry.phase = TagEntryPhase::Applied;
-                if !unsupported.is_empty() {
-                    entry.detail = Some(format!("not supported by this format: {unsupported:?}"));
-                }
-                res.applied += 1;
-                res.changed_paths.push(f.path.clone());
-            }
-            Err(e) => {
-                let entry = &mut journal.entries[idx];
-                let busy = e.starts_with("File is in use");
-                entry.phase = if busy { TagEntryPhase::Skipped } else { TagEntryPhase::Failed };
-                entry.detail = Some(e.clone());
-                if busy {
+                if entry.after.is_empty() {
+                    entry.phase = TagEntryPhase::Skipped;
+                    entry.detail = Some("no field this format can hold".into());
                     res.skipped += 1;
                 } else {
-                    res.failed += 1;
+                    entry.phase = TagEntryPhase::Applied;
+                    if !unsupported.is_empty() {
+                        entry.detail = Some(format!("not supported by this format: {unsupported:?}"));
+                    }
+                    res.applied += 1;
+                    res.changed_paths.push(target.clone());
                 }
-                res.errors.push(format!("{}: {e}", f.path));
+            }
+            Err(err) => {
+                let entry = &mut journal.entries[idx];
+                let msg = err.message().to_string();
+                entry.detail = Some(msg.clone());
+                res.errors.push(format!("{}: {msg}", f.path));
+                match err {
+                    WriteError::Busy(_) => {
+                        entry.phase = TagEntryPhase::Skipped;
+                        res.skipped += 1;
+                    }
+                    WriteError::Failed(_) => {
+                        entry.phase = TagEntryPhase::Failed;
+                        res.failed += 1;
+                    }
+                    WriteError::RestoreFailed(_) => {
+                        entry.phase = TagEntryPhase::Failed;
+                        res.failed += 1;
+                        res.halted = true;
+                    }
+                }
             }
         }
         persist(journal_dir, &journal)?;
+        if res.halted {
+            res.errors.push("Stopped: a file could not be restored after a failed write; nothing else was touched".into());
+            break;
+        }
     }
     res.undo_available = res.applied > 0;
     Ok(res)
 }
 
 /// Restores the journaled "before" values for files whose tags still match what we wrote.
-pub fn undo_tags(op_id: &str, journal_dir: &Path) -> Result<TagApplyResult, String> {
+/// Every entry passes the same `resolve` gate as Apply (a file re-indexed with a whole-file
+/// id since, or a hand-edited journal path, is refused) and must resolve to itself.
+pub fn undo_tags<G>(op_id: &str, journal_dir: &Path, resolve: G) -> Result<TagApplyResult, String>
+where
+    G: Fn(&str) -> Result<String, String>,
+{
     let mut journal = load_journal(journal_dir, op_id)?;
+    prepare_journal_dir(journal_dir)?;
     let mut res = TagApplyResult { operation_id: op_id.to_string(), ..Default::default() };
     for i in 0..journal.entries.len() {
         if journal.entries[i].phase != TagEntryPhase::Applied {
             continue;
         }
         let entry = journal.entries[i].clone();
-        let fields: Vec<TagField> = entry.after.keys().copied().collect();
+        let refuse = |res: &mut TagApplyResult, why: String| {
+            res.skipped += 1;
+            res.errors.push(format!("{}: {why}", entry.path));
+        };
+        if entry.after.is_empty() || entry.after.keys().any(|k| !entry.before.contains_key(k)) {
+            refuse(&mut res, "journal entry is incomplete; left as is".into());
+            continue;
+        }
+        match resolve(&entry.path) {
+            Ok(t) if paths::compare_key(&t) == paths::compare_key(&entry.path) => {}
+            Ok(_) => {
+                refuse(&mut res, "journal path is not a library original; left as is".into());
+                continue;
+            }
+            Err(e) => {
+                refuse(&mut res, e);
+                continue;
+            }
+        }
         let current = match read_current(&entry.path) {
             Ok(c) => c,
             Err(e) => {
@@ -801,27 +1076,40 @@ pub fn undo_tags(op_id: &str, journal_dir: &Path) -> Result<TagApplyResult, Stri
                 continue;
             }
         };
-        let untouched = fields.iter().all(|f| {
-            norm_value(*f, current.get(f).cloned().flatten().as_deref())
-                == norm_value(*f, entry.after.get(f).cloned().flatten().as_deref())
-        });
+        let untouched = entry
+            .after
+            .iter()
+            .all(|(f, want)| norm_values(*f, current.get(f)) == norm_values(*f, Some(want)));
         if !untouched {
-            res.skipped += 1;
-            res.errors.push(format!("{}: tags changed since tagging; left as is", entry.path));
+            refuse(&mut res, "tags changed since tagging; left as is".into());
             continue;
         }
-        match write_and_verify(&entry.path, &entry.before, &backup_path(journal_dir, op_id)) {
+        let restore: FieldMap = entry.after.keys().map(|k| (*k, entry.before[k].clone())).collect();
+        match write_and_verify(&entry.path, &restore, &backup_path(journal_dir, op_id, "undo", i)) {
             Ok(_) => {
                 journal.entries[i].phase = TagEntryPhase::Undone;
                 res.applied += 1;
                 res.changed_paths.push(entry.path.clone());
             }
-            Err(e) => {
-                res.failed += 1;
-                res.errors.push(format!("{}: {e}", entry.path));
+            Err(err) => {
+                let msg = err.message().to_string();
+                res.errors.push(format!("{}: {msg}", entry.path));
+                match err {
+                    WriteError::Busy(_) => res.skipped += 1,
+                    WriteError::Failed(_) => res.failed += 1,
+                    WriteError::RestoreFailed(_) => {
+                        res.failed += 1;
+                        res.halted = true;
+                        journal.entries[i].detail = Some(msg);
+                    }
+                }
             }
         }
         persist(journal_dir, &journal)?;
+        if res.halted {
+            res.errors.push("Stopped: a file could not be restored after a failed write; nothing else was touched".into());
+            break;
+        }
     }
     Ok(res)
 }

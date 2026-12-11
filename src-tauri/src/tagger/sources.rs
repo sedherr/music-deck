@@ -42,11 +42,24 @@ fn http_client() -> Result<reqwest::Client, String> {
 }
 
 /// Replaces any occurrence of `secret` in `msg` (defence in depth for error strings).
+/// Scrubs a secret from an error message in every form it may appear: raw, JSON-escaped and
+/// percent-encoded.
 pub fn redact(msg: &str, secret: Option<&str>) -> String {
-    match secret.map(str::trim).filter(|s| s.len() >= 4) {
-        Some(s) => msg.replace(s, "[redacted]"),
-        None => msg.to_string(),
+    let Some(s) = secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return msg.to_string();
+    };
+    let json = serde_json::to_string(s).map(|j| j.trim_matches('"').to_string()).unwrap_or_default();
+    let pct: String = s
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    let mut out = msg.to_string();
+    for form in [s.to_string(), json, pct] {
+        if !form.is_empty() {
+            out = out.replace(&form, "[redacted]");
+        }
     }
+    out
 }
 
 fn lucene_escape(s: &str) -> String {
