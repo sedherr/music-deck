@@ -23,7 +23,7 @@ pub const CONTEXT_AUDIO_EXTS: &[&str] = &[
     "flac", "fla", "mp3", "m4a", "aac", "ogg", "opus", "wav", "aiff", "aif", "wv", "ape", "alac",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct ShellMenuStatus {
     pub enabled: bool,
     pub supported: bool,

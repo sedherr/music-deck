@@ -115,7 +115,7 @@ fn resolve_core_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct CoreStatus {
     pub reachable: bool,
     pub ws_connected: bool,
@@ -124,7 +124,7 @@ pub struct CoreStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct SearchHit {
     pub track_id: String,
     pub score: Option<f64>,

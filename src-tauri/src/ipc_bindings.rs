@@ -72,6 +72,20 @@ fn export_all(out_dir: &Path) {
         crate::db::telemetry::StagedRouletteItem,
         crate::db::taste::TasteProfile,
         crate::commands::RoulettePackSummary,
+        // slice 4: settings, diagnostics, shell, core
+        crate::commands::AiReadiness,
+        crate::commands::TailscaleStatus,
+        crate::commands::UpdateInfo,
+        crate::commands::UpdateProgressEvent,
+        crate::shell_menu::ShellMenuStatus,
+        crate::core_client::CoreStatus,
+        crate::core_client::SearchHit,
+        crate::commands::Diagnostics,
+        crate::commands::RevealResult,
+        crate::commands::TrackPropertiesReport,
+        crate::commands::InspectTrackInput,
+        crate::commands::ResolvedShellBatch,
+        crate::db::indexer::ScanProgress,
     );
 }
 

@@ -168,7 +168,7 @@ impl AppState {
 }
 
 /// One in-memory diagnostics log line (`get_diagnostics().log`, newest last, capped at 200).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct LogEntry {
     /// RFC 3339 UTC timestamp.
     pub at: String,

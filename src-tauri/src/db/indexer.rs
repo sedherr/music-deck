@@ -52,7 +52,7 @@ const COVER_FILENAMES: &[&str] = &[
     "album.png",
 ];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct ScanProgress {
     pub phase: String, // "scanning" | "covers" | "done" | "error"
     pub scanned: usize,

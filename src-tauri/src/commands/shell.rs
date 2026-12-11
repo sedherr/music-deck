@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct ResolvedShellOpen {
     pub action: String,
     pub track_ids: Vec<String>,
@@ -243,7 +243,7 @@ mod external_metadata_tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct ResolvedShellBatch {
     pub seq: u64,
     #[serde(flatten)]

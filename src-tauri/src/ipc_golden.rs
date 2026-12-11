@@ -87,6 +87,7 @@ const NESTED_COVERAGE: &[(&str, &str)] = &[
     ("FieldChange", "tag_preview"),
     ("TagPreviewFile", "tag_preview"),
     ("TasteSeed", "taste_profile"),
+    ("InspectedTrackProperties", "track_properties_report"),
 ];
 
 // ----------------------------------------------------------------------------- shared fixtures

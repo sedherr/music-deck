@@ -69,7 +69,7 @@ pub fn mutate_playlist(
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct RevealResult {
     pub revealed: usize,
     pub errors: Vec<String>,
@@ -99,14 +99,17 @@ pub fn reveal_in_file_manager(paths: Vec<String>) -> R<RevealResult> {
     Ok(RevealResult { revealed, errors })
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, ts_rs::TS)]
 pub struct InspectTrackInput {
+    #[ts(optional = nullable)]
     pub track_id: Option<String>,
+    #[ts(optional = nullable)]
     pub locator: Option<String>,
+    #[ts(optional = nullable)]
     pub cue_locator: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct InspectedTrackProperties {
     pub track_id: Option<String>,
     pub display_path: String,
@@ -147,7 +150,7 @@ pub struct TrackPropertiesSummary {
     pub codecs: std::collections::HashMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TrackPropertiesReport {
     pub items: Vec<InspectedTrackProperties>,
     pub summary: TrackPropertiesSummary,
@@ -473,7 +476,7 @@ pub fn load_waveform_peaks(state: State<'_, AppState>, track_id: String) -> R<Re
     Ok(Response::new(existing))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct Diagnostics {
     pub anomalies: Vec<Value>,
     pub taste_gaps: Vec<Value>,

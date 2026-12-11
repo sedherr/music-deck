@@ -143,7 +143,7 @@ pub fn get_scan_status() -> bool {
     crate::db::indexer::is_running()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct AiReadiness {
     pub platform: String,
     pub accelerator: String, // "cuda" | "mps" | "cpu"
@@ -156,7 +156,7 @@ pub struct AiReadiness {
     pub m4l_bridge_installed: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct TailscaleStatus {
     pub installed: bool,
     pub ipv4: Option<String>,
@@ -310,7 +310,7 @@ pub async fn detect_ai_readiness(state: State<'_, AppState>) -> R<AiReadiness> {
     Ok(info)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: Option<String>,
@@ -321,7 +321,7 @@ pub struct UpdateInfo {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 pub struct UpdateProgressEvent {
     pub stage: String,
     pub downloaded: u64,
