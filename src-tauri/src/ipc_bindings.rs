@@ -34,6 +34,14 @@ fn export_all(out_dir: &Path) {
         crate::commands::TrackPropertiesSummary,         // HashMap
         crate::tagger::TagApplyFile,                     // BTreeMap with enum keys
         crate::audio::radio::RadioDeckAction,            // tag = "action", Deserialize-only input
+        // slice 1: library, playlists, config
+        crate::db::catalog::UmapPoint,
+        crate::db::telemetry::RecentPlayItem,
+        crate::db::playlists::PlaylistSummary,
+        crate::db::playlists::PlaylistDetail,
+        crate::db::playlists::PlaylistMutationResult,
+        crate::config::AppConfig,
+        crate::commands::AppConfigPayload,
     );
 }
 
@@ -153,4 +161,24 @@ fn type_override_mechanism() {
         deck: String,
     }
     assert!(decl::<Probe>().contains("deck: \"A\" | \"B\""), "{}", decl::<Probe>());
+}
+
+/// Plan §6: every exported type has a wire golden. A type passes when its name appears as a word
+/// in `ipc_golden.rs`: either a direct golden, or the explicit `NESTED_COVERAGE` list there,
+/// which names the parent golden that serialises it.
+#[test]
+fn every_binding_has_a_golden() {
+    let golden = include_str!("ipc_golden.rs");
+    let word = |n: &str| {
+        golden.match_indices(n).any(|(i, _)| {
+            let ok = |c: Option<char>| c.map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+            ok(golden[..i].chars().last()) && ok(golden[i + n.len()..].chars().next())
+        })
+    };
+    let missing: Vec<String> = read_tree(&bindings_dir())
+        .keys()
+        .map(|f| f.trim_end_matches(".ts").to_string())
+        .filter(|n| n != "JsonValue" && !word(n)) // serde_json::Value: arbitrary JSON by definition
+        .collect();
+    assert!(missing.is_empty(), "exported types without a wire golden: {missing:?}");
 }

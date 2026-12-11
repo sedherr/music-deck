@@ -20,7 +20,7 @@ use crate::paths;
 
 pub const CONFIG_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogMode {
     Standalone,
@@ -41,7 +41,7 @@ pub fn default_global_hotkeys() -> HashMap<String, String> {
     m
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,

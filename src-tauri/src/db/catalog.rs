@@ -82,7 +82,7 @@ pub struct RadioCatalogRow {
     pub binge_cohort: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct UmapPoint {
     pub id: String,
     pub x: f32,

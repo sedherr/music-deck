@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct AppConfigPayload {
     pub config: crate::config::AppConfig,
     pub platform: String,

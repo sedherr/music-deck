@@ -32,7 +32,7 @@ pub struct StagedRouletteItem {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct RecentPlayItem {
     pub track_id: String,
     pub started_at: String,

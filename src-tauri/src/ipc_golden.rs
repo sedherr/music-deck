@@ -71,6 +71,13 @@ pub fn via_serde<T: DeserializeOwned + Serialize>(v: Value) -> Value {
     }
 }
 
+/// Types serialised only inside another type: covered by the named parent golden. Checked by
+/// `ipc_bindings::every_binding_has_a_golden`; keep it to real nesting, not to skip a golden.
+#[allow(dead_code)]
+const NESTED_COVERAGE: &[(&str, &str)] = &[
+    ("MovedPair", "move_execute_result"),
+];
+
 // ----------------------------------------------------------------------------- shared fixtures
 
 pub fn track_min() -> crate::db::catalog::Track {

@@ -51,7 +51,7 @@ pub struct SourcePlaylist {
     pub entries: Vec<RawImportEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistCapabilities {
     pub can_reorder: bool,
     pub can_append: bool,
@@ -62,7 +62,7 @@ pub struct PlaylistCapabilities {
     pub can_reset: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistSummary {
     pub id: String,
     pub name: String,
@@ -76,7 +76,7 @@ pub struct PlaylistSummary {
     pub capabilities: PlaylistCapabilities,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistEntry {
     pub entry_id: String,
     pub ordinal: i64,
@@ -88,7 +88,7 @@ pub struct PlaylistEntry {
     pub added_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct PlaylistDetail {
     pub summary: PlaylistSummary,
     pub entries: Vec<PlaylistEntry>,
@@ -149,7 +149,7 @@ struct StoredMutationReceipt {
     deleted: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct PlaylistMutationResult {
     pub playlist_id: String,
     pub revision: i64,
