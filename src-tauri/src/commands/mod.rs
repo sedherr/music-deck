@@ -1,0 +1,217 @@
+//! Tauri IPC surface + engine event forwarding.
+//!
+//! `AppState` and shared helpers live here; each submodule holds one area's `#[tauri::command]`s
+//! and is glob re-exported so `main.rs` keeps registering them as `commands::name`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::ipc::Response;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::audio::engine::{is_ephemeral_pack_id, EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
+use crate::audio::radio::{
+    plan_arc_sqlite, PreparedDeckTrack, RadioArcItem, RadioDeckAction, RadioParams, RadioStatePayload,
+};
+use crate::core_client::{CoreClient, CoreStatus, SearchHit};
+use crate::db::catalog::{Catalog, Track, UmapPoint};
+use crate::db::playlists::{self, PlaylistDetail, PlaylistMutationOp, PlaylistMutationResult, PlaylistSummary};
+use crate::db::taste::{self, TasteProfile};
+use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
+use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
+use crate::paths::{catalog_db, telemetry_db};
+use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
+use crate::shell_menu::{self, ShellIngress, ShellMenuStatus, ShellOpenPayload};
+
+type R<T> = Result<T, String>;
+
+pub struct AppState {
+    pub catalog: Mutex<Option<Catalog>>,
+    pub telemetry: Mutex<Option<Telemetry>>,
+    pub engine: EngineHandle,
+    pub core: CoreClient,
+    pub log: Mutex<Vec<Value>>,
+    pub scout_busy: AtomicBool,
+    pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
+    pub shell_ingress: Arc<ShellIngress>,
+    pub path_index: Mutex<Option<std::collections::HashMap<String, String>>>,
+    pub external_tracks: Mutex<std::collections::HashMap<String, Track>>,
+    pub radio_intent_gen: AtomicU64,
+    pub active_move: Mutex<Option<(String, Arc<AtomicBool>)>>,
+}
+
+impl AppState {
+    pub fn new(engine: EngineHandle, core: CoreClient, shell_ingress: Arc<ShellIngress>) -> Self {
+        let st = Self {
+            catalog: Mutex::new(None),
+            telemetry: Mutex::new(None),
+            engine,
+            core,
+            log: Mutex::new(Vec::new()),
+            scout_busy: AtomicBool::new(false),
+            last_scout_seeds: Mutex::new(std::collections::HashSet::new()),
+            shell_ingress,
+            path_index: Mutex::new(None),
+            external_tracks: Mutex::new(std::collections::HashMap::new()),
+            radio_intent_gen: AtomicU64::new(0),
+            active_move: Mutex::new(None),
+        };
+        if let Err(e) = st.with_catalog(|_| Ok(())) {
+            st.push_log("catalog", &e);
+        }
+        if let Err(e) = st.with_telemetry(|_| Ok(())) {
+            st.push_log("telemetry", &e);
+        }
+        st
+    }
+
+    pub fn next_radio_intent(&self) -> u64 {
+        self.radio_intent_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    pub fn is_radio_intent_current(&self, gen: u64) -> bool {
+        self.radio_intent_gen.load(Ordering::SeqCst) == gen
+    }
+
+    pub fn invalidate_path_index(&self) {
+        if let Ok(mut idx) = self.path_index.lock() {
+            *idx = None;
+        }
+    }
+
+    /// Runs `f` against the read-only catalog, (re)opening it lazily.
+    pub fn with_catalog<T>(&self, f: impl FnOnce(&Catalog) -> R<T>) -> R<T> {
+        let mut g = self.catalog.lock().map_err(|_| "catalog lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Catalog::open()?);
+        }
+        f(g.as_ref().expect("catalog"))
+    }
+
+    /// Runs `f` against the single telemetry writer connection.
+    pub fn with_telemetry<T>(&self, f: impl FnOnce(&Telemetry) -> R<T>) -> R<T> {
+        let mut g = self.telemetry.lock().map_err(|_| "telemetry lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Telemetry::open()?);
+        }
+        f(g.as_ref().expect("telemetry"))
+    }
+
+    /// Runs `f` with mutable access to the single telemetry writer connection (for `BEGIN IMMEDIATE` transactions).
+    pub fn with_telemetry_mut<T>(&self, f: impl FnOnce(&mut Telemetry) -> R<T>) -> R<T> {
+        let mut g = self.telemetry.lock().map_err(|_| "telemetry lock poisoned".to_string())?;
+        if g.is_none() {
+            *g = Some(Telemetry::open()?);
+        }
+        f(g.as_mut().expect("telemetry"))
+    }
+
+    /// Returns a cloned snapshot of the cached normalized-path -> track_id catalog index.
+    pub fn cached_path_index(&self) -> R<std::collections::HashMap<String, String>> {
+        if let Ok(g) = self.path_index.lock() {
+            if let Some(ref map) = *g {
+                return Ok(map.clone());
+            }
+        }
+        let map = self.with_catalog(|c| c.path_index())?;
+        if let Ok(mut g) = self.path_index.lock() {
+            *g = Some(map.clone());
+        }
+        Ok(map)
+    }
+
+    /// Resolves a non-catalog file locator into the live `external_tracks` registry if the file exists.
+    pub fn resolve_external_locator(&self, locator: &str) -> Option<Track> {
+        let stripped = locator.trim().strip_prefix("file://").unwrap_or(locator.trim());
+        if stripped.is_empty() {
+            return None;
+        }
+        let display = crate::paths::display_path(stripped);
+        let ext_id = format!("ext:{}", blake3::hash(norm_match_path(&display).as_bytes()).to_hex());
+        if let Ok(map) = self.external_tracks.lock() {
+            if let Some(existing) = map.get(&ext_id) {
+                return Some(existing.clone());
+            }
+        }
+        let unc = crate::paths::to_unc_path(&display);
+        if !unc.is_file() {
+            return None;
+        }
+        let ext = build_external_track(&display);
+        if let Ok(mut map) = self.external_tracks.lock() {
+            map.insert(ext.id.clone(), ext.clone());
+        }
+        Some(ext)
+    }
+
+    /// Drops cached SQLite handles and path index so the next command reopens updated data.
+    pub fn reload_databases(&self) {
+        if let Ok(mut g) = self.catalog.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.telemetry.lock() {
+            *g = None;
+        }
+        self.invalidate_path_index();
+    }
+
+    pub fn push_log(&self, source: &str, message: &str) {
+        if let Ok(mut l) = self.log.lock() {
+            l.push(json!({ "at": chrono::Utc::now().to_rfc3339(), "source": source, "message": message }));
+            let excess = l.len().saturating_sub(200);
+            l.drain(..excess);
+        }
+    }
+}
+
+fn playable(t: &Track, omakase_session: Option<String>) -> PlayableTrack {
+    PlayableTrack {
+        id: t.id.clone(),
+        path: t.path.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        cue_start: t.cue_start_sample.filter(|v| *v >= 0).map(|v| v as u64),
+        cue_end: t.cue_end_sample.filter(|v| *v > 0).map(|v| v as u64),
+        rg_gain_db: t.rg_track_gain,
+        rg_peak: t.rg_track_peak,
+        catalog_bit_depth: t.bit_depth.map(|b| b as u32),
+        omakase_session,
+    }
+}
+
+fn lookup(state: &AppState, id: &str) -> R<Track> {
+    if id.starts_with("ext:") {
+        if let Ok(map) = state.external_tracks.lock() {
+            if let Some(t) = map.get(id) {
+                return Ok(t.clone());
+            }
+        }
+    }
+    state.with_catalog(|c| c.track(id))?.ok_or_else(|| format!("track {id} not in catalog"))
+}
+
+mod library;
+mod transport;
+mod discovery;
+mod music_core;
+mod radio;
+mod events;
+mod settings;
+mod release_scout;
+mod moves;
+mod shell;
+
+pub use library::*;
+pub use transport::*;
+pub use discovery::*;
+pub use music_core::*;
+pub use radio::*;
+pub use events::*;
+pub use settings::*;
+pub use release_scout::*;
+pub use moves::*;
+pub use shell::*;

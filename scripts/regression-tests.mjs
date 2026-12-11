@@ -93,7 +93,7 @@ test("Bug 6: Broad sweep — no silent catches on SampleJar/Radio interactive ac
   const sj = read("src/views/SampleJarView.ts");
   const rv = read("src/views/RadioView.ts");
   const engine = read("src-tauri/src/audio/engine.rs");
-  const cmds = read("src-tauri/src/commands.rs");
+  const cmds = read("src-tauri/src/commands/events.rs");
 
   // SampleJarView: updateStagedLane & auto-play preview must not silently swallow errors
   assert.doesNotMatch(sj, /updateStagedLane\([^)]*\)\.catch\(\(\)\s*=>\s*\{\}\)/, "updateStagedLane must not silently swallow errors");
@@ -255,7 +255,7 @@ test("Settings target folder picker updates input and persists chosen directory"
 });
 
 test("Explorer lookup uses full catalog path_index (raw + canonical) and omits noisy undo toast", () => {
-  const cmds = read("src-tauri/src/commands.rs");
+  const cmds = read("src-tauri/src/commands/shell.rs");
   const lookupFn = cmds.slice(cmds.indexOf("fn lookup_catalog_id_by_path("), cmds.indexOf("pub fn resolve_shell_open_inner("));
   assert.match(lookupFn, /c\.path_index\(\)/, "lookup_catalog_id_by_path must use Catalog::path_index() so D:\\Music raw paths match catalog tracks");
   assert.match(lookupFn, /catalog::normalize_key/, "lookup_catalog_id_by_path must normalize keys identically to Catalog::path_index()");

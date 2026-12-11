@@ -45,7 +45,7 @@ These are the traps a mechanical split would fall into:
 | 6 | `fmtTime` / `fmtRate` / `codecLabel` live in `store.ts` (side-effectful), so they can't be unit-tested | Med | None | **Done** |
 | 7 | Split `regression-tests.mjs` per area | Med | Low | Proposed |
 | 8 | `api.ts`: ~1,150-line browser preview backend inside the IPC module | Med | Low | Proposed |
-| 9 | `commands.rs` (3.4k) → `commands/` by its existing section banners | High | Low–Med | Proposed |
+| 9 | `commands.rs` (3.4k) → `commands/` by its existing section banners | High | Low–Med | **Done** |
 | 10 | `main.ts` (1.6k) → transport bar / search / status pill modules | High | Med | Proposed (touches playback UI) |
 | 11 | `LibraryView.ts` (3.5k) → VirtualList, context menu, drag, Incoming, cascade | High | Med | Proposed |
 | 12 | Path-key normalisation implemented 6× in TS, 3× in Rust | High | Med | Proposed, ask first |
@@ -77,9 +77,16 @@ The file already has banner comments marking clean seams. Each block below only 
 | `commands/moves.rs` | 2543–3082 | move preview/execute/cancel/undo, Incoming, recycle bin |
 | `commands/shell.rs` | 3083–3438 | shell open resolution, `external_metadata_tests` |
 
-Risk: the regression tests read `commands.rs` (lines 105, 267) and need repointing.
-`moves.rs` is a move-path file, but splitting it out changes no move logic. Ask before doing
-it anyway, per the rule below.
+**Done** (approved 2026-12-11). As built: `taste` became `discovery.rs` and `scout` became
+`release_scout.rs`, because `commands/` already imports `db::taste` and `crate::scout` under those
+names. `music-core` became `music_core.rs`, so it doesn't shadow the `core` crate.
+`norm_match_path`, `build_external_track`, `lookup_catalog_id_by_path`, `plan_arc_with_fallback`
+and `relink_restored_playlists` are now `pub(super)`, because they are shared across sections.
+Glob re-exports keep `commands::name` working in `generate_handler!`, `hotkeys.rs` and
+`tagger/commands.rs`. A sorted line diff against the old file shows only those visibility edits
+plus one test path. The two grep tests now read `commands/events.rs` and `commands/shell.rs`.
+Follow-up: `shell.rs`'s `external_metadata_tests` also covers move undo/relink, and those tests
+belong in `moves.rs`.
 
 ### 2.2 `src/views/LibraryView.ts` (3,559 lines), ranked #11
 

@@ -1,0 +1,207 @@
+//! Engine event forwarding to the WebView and telemetry.
+
+use super::*;
+
+enum TelemetryJob {
+    Begin {
+        playback_seq: u64,
+        track_id: String,
+        mode: String,
+        varispeed_ratio: f64,
+        omakase_session: Option<String>,
+    },
+    Finish {
+        playback_seq: u64,
+        track_id: String,
+        listened_ms: u64,
+        duration_ms: u64,
+        completed: bool,
+    },
+}
+
+/// Forwards engine events to the WebView and records play/skip/retention telemetry on a
+/// dedicated background worker so SQLite WAL writes never stall `audio://position` or `audio://status`.
+pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
+    let (tel_tx, tel_rx) = mpsc::channel::<TelemetryJob>();
+    {
+        let app_tel = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("telemetry-writer".into())
+            .spawn(move || {
+                let mut open_events: std::collections::HashMap<u64, (String, String)> =
+                    std::collections::HashMap::new();
+                for job in tel_rx {
+                    match job {
+                        TelemetryJob::Begin {
+                            playback_seq,
+                            track_id,
+                            mode,
+                            varispeed_ratio,
+                            omakase_session,
+                        } => {
+                            let state = app_tel.state::<AppState>();
+                            match state.with_telemetry(|t| {
+                                t.begin_play_with_ratio(
+                                    &track_id,
+                                    &mode,
+                                    varispeed_ratio,
+                                    omakase_session.as_deref(),
+                                )
+                            }) {
+                                Ok(id) => {
+                                    open_events.insert(playback_seq, (track_id, id));
+                                    if open_events.len() > 64 {
+                                        if let Some(&oldest) = open_events.keys().min() {
+                                            open_events.remove(&oldest);
+                                        }
+                                    }
+                                }
+                                Err(e) => state.push_log("telemetry", &e),
+                            }
+                        }
+                        TelemetryJob::Finish {
+                            playback_seq,
+                            track_id,
+                            listened_ms,
+                            duration_ms,
+                            completed,
+                        } => {
+                            if let Some((tid, eid)) = open_events.remove(&playback_seq) {
+                                if tid == track_id {
+                                    let state = app_tel.state::<AppState>();
+                                    if let Err(e) = state.with_telemetry(|t| {
+                                        t.finish_play(&eid, listened_ms, duration_ms, completed)
+                                    }) {
+                                        state.push_log("telemetry", &e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    for ev in rx {
+        match ev {
+            EngineEvent::Status(s) => {
+                let _ = app.emit("audio://status", s);
+            }
+            EngineEvent::Position { track_id, position_ms, duration_ms } => {
+                let _ = app.emit(
+                    "audio://position",
+                    json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
+                );
+            }
+            EngineEvent::TrackStarted {
+                playback_seq,
+                track_id,
+                title,
+                artist,
+                output_mode,
+                omakase_session,
+                varispeed_ratio,
+            } => {
+                if !is_ephemeral_pack_id(&track_id) {
+                    let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" {
+                        "pirate_radio".to_string()
+                    } else {
+                        output_mode.clone()
+                    };
+                    let _ = tel_tx.send(TelemetryJob::Begin {
+                        playback_seq,
+                        track_id: track_id.clone(),
+                        mode,
+                        varispeed_ratio,
+                        omakase_session: omakase_session.clone(),
+                    });
+                }
+                let _ = app.emit(
+                    "audio://track-started",
+                    json!({
+                        "playbackSeq": playback_seq,
+                        "trackId": track_id,
+                        "title": title,
+                        "artist": artist,
+                        "outputMode": output_mode,
+                        "omakaseSession": omakase_session
+                    }),
+                );
+            }
+            EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed } => {
+                if !is_ephemeral_pack_id(&track_id) {
+                    let _ = tel_tx.send(TelemetryJob::Finish {
+                        playback_seq,
+                        track_id: track_id.clone(),
+                        listened_ms,
+                        duration_ms,
+                        completed,
+                    });
+                }
+                let _ = app.emit(
+                    "audio://track-ended",
+                    json!({
+                        "playbackSeq": playback_seq,
+                        "trackId": track_id,
+                        "listenedMs": listened_ms,
+                        "durationMs": duration_ms,
+                        "completed": completed
+                    }),
+                );
+            }
+            EngineEvent::Spectrum(bands) => {
+                let _ = app.emit("audio://spectrum", bands);
+            }
+            EngineEvent::RadioState(rs) => {
+                let _ = app.emit("radio://state", rs);
+            }
+            EngineEvent::RadioNeedReplenish {
+                gen,
+                params,
+                tail_track_id,
+                tail_pitch_pct,
+                tail_half_time,
+                exclude_ids,
+                disliked_track_id,
+            } => {
+                let app2 = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app2.state::<AppState>();
+                    let replace = disliked_track_id.is_some();
+                    match plan_arc_with_fallback(
+                        &st,
+                        &params,
+                        8,
+                        tail_track_id.as_deref(),
+                        Some(tail_pitch_pct),
+                        tail_half_time,
+                        &exclude_ids,
+                        disliked_track_id.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok((planner, arc)) => {
+                            let _ = st.engine.send(EngineCmd::RadioAppendArc {
+                                gen,
+                                replace,
+                                planner,
+                                arc,
+                            });
+                        }
+                        Err(e) => {
+                            st.push_log("radio", &format!("arc replenish failed: {e}"));
+                            let _ = st.engine.send(EngineCmd::RadioReplenishFailed { gen });
+                        }
+                    }
+                });
+            }
+            EngineEvent::MediaKey(k) => {
+                let _ = app.emit("audio://media-key", k);
+            }
+            EngineEvent::Error(e) => {
+                app.state::<AppState>().push_log("audio", &e);
+                let _ = app.emit("audio://error", e);
+            }
+        }
+    }
+}
