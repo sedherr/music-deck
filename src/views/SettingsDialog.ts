@@ -629,7 +629,8 @@ export class SettingsController {
       try {
         this.discogsTokenSaved = await api.discogsTokenSet(token);
         input.value = "";
-        toast("Discogs token saved");
+        if (this.discogsTokenSaved) toast("Discogs token saved");
+        else toast("The credential store did not keep the token: check your system keychain", "error");
       } catch (e) {
         toast(String(e), "error");
       }

@@ -10,13 +10,12 @@ import {
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
 import { store, toast, toastAction } from "../store";
-import { selectedTagEdits, TAG_FIELD_LABELS, tagChangeKey } from "../tagOps";
+import { fmtTrackLength, selectedTagEdits, TAG_FIELD_LABELS, tagChangeKey, tagPathKey } from "../tagOps";
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
-const fmtLen = (ms: number | null) =>
-  ms == null ? "" : `${Math.floor(ms / 60000)}:${String(Math.round((ms % 60000) / 1000)).padStart(2, "0")}`;
+const WRITING = "Writing tags…";
 
 export class TaggerDialog {
   private backdrop = document.createElement("div");
@@ -32,10 +31,13 @@ export class TaggerDialog {
   private searchErrors: string[] = [];
   private discogsEnabled = false;
   private preview: TagPreview | null = null;
-  /** `${path}\u0000${field}` keys the user unchecked. */
+  /** `tagChangeKey(path, field)` keys the user unchecked. */
   private excluded = new Set<string>();
   private excludedFiles = new Set<string>();
   private busy: string | null = null;
+  /** Bumped on every open: async completions from an earlier session must not touch this one. */
+  private session = 0;
+  private unsubNowPlaying: (() => void) | null = null;
 
   constructor() {
     this.backdrop.className = "prop-backdrop";
@@ -62,6 +64,7 @@ export class TaggerDialog {
     this.backdrop.addEventListener("click", (e) => {
       const t = e.target as HTMLElement;
       const act = t.closest<HTMLElement>("[data-act]")?.dataset.act;
+      if (this.busy === WRITING && act) return; // no close / re-apply / navigation mid-write
       if (act === "close") this.close(true);
       else if (act === "apply") void this.apply();
       else if (act === "search") void this.search();
@@ -85,11 +88,23 @@ export class TaggerDialog {
     this.backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === this.backdrop) this.close(true);
     });
+    this.backdrop.addEventListener("keydown", (e) => {
+      const id = (e.target as HTMLElement).id;
+      if (e.key === "Enter" && (id === "tagger-artist" || id === "tagger-album") && !this.busy) {
+        e.preventDefault();
+        void this.search();
+      }
+    });
   }
 
   open(paths: string[], restoreFocus: FocusTarget) {
     const unique = [...new Set(paths.filter(Boolean))];
     if (!unique.length) return;
+    if (this.busy === WRITING) {
+      toast("Still writing tags: try again in a moment");
+      return;
+    }
+    this.session++;
     this.paths = unique;
     this.restoreFocus = restoreFocus;
     this.artist = this.album = "";
@@ -100,10 +115,19 @@ export class TaggerDialog {
     this.body.innerHTML = ""; // drop the previous session's search inputs
     this.backdrop.hidden = false;
     escapeStack.push("tagger-dialog", () => this.close(false), restoreFocus);
+    // The playing file is excluded from Apply; keep that in step with playback while open.
+    this.unsubNowPlaying?.();
+    this.unsubNowPlaying = store.sub("nowplaying", () => {
+      if (this.preview && !this.busy) this.render();
+    });
     void this.search();
   }
 
-  close(restore = false) {
+  /** Closing is refused while tags are being written (the result must land in this dialog). */
+  close(restore = false, force = false) {
+    if (this.busy === WRITING && !force) return;
+    this.unsubNowPlaying?.();
+    this.unsubNowPlaying = null;
     this.runner.cancelAll();
     escapeStack.remove("tagger-dialog");
     if (this.backdrop.hidden) return;
@@ -166,10 +190,14 @@ export class TaggerDialog {
 
   private edits(): TagApplyFile[] {
     if (!this.preview) return [];
-    const playingPath = store.nowPlaying?.path ?? null;
     return selectedTagEdits(this.preview.files, this.excludedFiles, this.excluded).filter(
-      (f) => f.path !== playingPath,
+      (f) => !this.isPlaying(f.path),
     );
+  }
+
+  private isPlaying(path: string) {
+    const p = store.nowPlaying?.path;
+    return !!p && tagPathKey(p) === tagPathKey(path);
   }
 
   private updateApply() {
@@ -185,12 +213,20 @@ export class TaggerDialog {
     const edits = this.edits();
     if (!edits.length || !this.preview) return;
     const release = this.preview.release;
-    this.busy = "Writing tags…";
+    const session = this.session;
+    this.busy = WRITING;
     this.render();
     try {
       const res = await api.taggerApply(edits, release.source, release.id);
-      this.close(true);
+      this.busy = null;
+      if (session === this.session) this.close(true, true);
       if (res.applied) store.emit("incoming"); // Incoming rows show the new tags
+      if (res.halted) {
+        toast(
+          "Tagging stopped: a file could not be restored after a failed write. Its original is kept in the tag journal folder.",
+          "error",
+        );
+      }
       const msg = `Tagged ${res.applied} file${res.applied === 1 ? "" : "s"}${
         res.skipped ? `, skipped ${res.skipped}` : ""
       }${res.failed ? `, ${res.failed} failed` : ""}`;
@@ -204,7 +240,8 @@ export class TaggerDialog {
               const u = await api.taggerUndo(res.operation_id);
               if (u.applied) store.emit("incoming");
               toast(`Restored previous tags on ${u.applied} file${u.applied === 1 ? "" : "s"}`);
-              if (u.errors.length) toast(u.errors[0], "error");
+              if (u.halted) toast("Undo stopped: a file could not be restored; its original is kept in the tag journal folder.", "error");
+              else if (u.errors.length) toast(u.errors[0], "error");
             } catch (e) {
               toast(`Tag undo failed: ${e}`, "error");
             }
@@ -215,7 +252,7 @@ export class TaggerDialog {
       }
     } catch (e) {
       this.busy = null;
-      this.render();
+      if (session === this.session) this.render();
       toast(`Tagging failed: ${e}`, "error");
     }
   }
@@ -267,11 +304,11 @@ export class TaggerDialog {
 
   private renderPreview(p: TagPreview) {
     const r = p.release;
-    const playingPath = store.nowPlaying?.path ?? null;
     const files = p.files
       .map((f, i) => {
-        const fileOn = f.taggable && !this.excludedFiles.has(f.path) && f.path !== playingPath;
-        const reason = f.path === playingPath ? "Playing now: stop playback to tag this file" : f.reason;
+        const playing = this.isPlaying(f.path);
+        const fileOn = f.taggable && !this.excludedFiles.has(f.path) && !playing;
+        const reason = playing ? "Playing now: stop playback to tag this file" : f.reason;
         const changes = f.changes.length
           ? f.changes
               .map((c) => {
@@ -288,10 +325,10 @@ export class TaggerDialog {
           : `<div class="prop-hint">${f.taggable ? "Already matches this release" : ""}</div>`;
         return `<section class="tagger-file${fileOn ? "" : " is-off"}">
           <label class="tagger-file-head">
-            <input type="checkbox" data-file="${i}" ${fileOn ? "checked" : ""} ${f.taggable && f.path !== playingPath ? "" : "disabled"} />
+            <input type="checkbox" data-file="${i}" ${fileOn ? "checked" : ""} ${f.taggable && !playing ? "" : "disabled"} />
             <span class="tagger-fname" title="${esc(f.path)}">${esc(baseName(f.path))}</span>
             <span class="tagger-match">${
-              f.matched ? `→ ${r.disc_total > 1 ? `${f.matched.disc}-` : ""}${f.matched.position}. ${esc(f.matched.title)} ${fmtLen(f.matched.length_ms)}` : ""
+              f.matched ? `→ ${r.disc_total > 1 ? `${f.matched.disc}-` : ""}${f.matched.position}. ${esc(f.matched.title)} ${fmtTrackLength(f.matched.length_ms)}` : ""
             }</span>
             ${f.duration_warning ? `<span class="move-badge-warn">length differs</span>` : ""}
           </label>

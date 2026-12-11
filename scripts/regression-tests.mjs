@@ -369,6 +369,42 @@ test("v0.5.7 tagger: apply payload keeps only taggable, checked files and fields
   assert.match(rs, /pub const ALL: \[TagField; 17\]/);
 });
 
+test("v0.5.7 tagger: per-field checkbox keys survive an HTML attribute round trip", async () => {
+  const { selectedTagEdits, tagChangeKey } = await loadPureModule("src/tagOps.ts");
+  // The HTML tokenizer replaces U+0000 in attribute values with U+FFFD and normalizes CR/CRLF,
+  // so a key holding either never matches the key we stored when the user unchecks the box.
+  const paths = ["D:\\Music\\A\\01 x.flac", "/home/u/Music/a b.flac", "\\\\nas\\share\\c.mp3"];
+  for (const p of paths) {
+    const key = tagChangeKey(p, "title");
+    assert.doesNotMatch(key, /[\u0000\r\uFFFD]/, `key for ${p} must be attribute-safe`);
+    const attr = key.replace(/\u0000/g, "\uFFFD").replace(/\r\n?/g, "\n"); // what the parser hands back
+    assert.equal(attr, key);
+  }
+  const files = [
+    { path: paths[0], taggable: true, changes: [{ field: "title", current: "x", proposed: "A" }, { field: "genre", current: null, proposed: "IDM" }] },
+  ];
+  // Simulate the dialog: the excluded key is whatever came back from the DOM attribute.
+  const fromDom = tagChangeKey(paths[0], "genre").replace(/\u0000/g, "\uFFFD");
+  assert.deepEqual(selectedTagEdits(files, new Set(), new Set([fromDom])), [{ path: paths[0], set: { title: "A" } }]);
+  assert.notEqual(tagChangeKey("a", "title"), tagChangeKey("a", "genre"));
+  assert.notEqual(tagChangeKey("a:title", "genre"), tagChangeKey("a", "title:genre"), "keys stay unambiguous");
+});
+
+test("v0.5.7 tagger dialog: lengths floor like fmtDuration, playing path compare is case/separator-insensitive, no close mid-write", async () => {
+  const { fmtTrackLength, tagPathKey } = await loadPureModule("src/tagOps.ts");
+  assert.equal(fmtTrackLength(59_999), "0:59", "floored, never 0:60");
+  assert.equal(fmtTrackLength(-5), "0:00");
+  assert.equal(fmtTrackLength(null), "");
+  assert.equal(fmtTrackLength(3_600_000), "60:00");
+  assert.equal(tagPathKey("D:/Music/A.flac"), tagPathKey("d:\\music\\a.FLAC"));
+  assert.equal(tagPathKey("\\\\?\\D:\\Music\\a.flac"), tagPathKey("D:\\Music\\a.flac"));
+  assert.notEqual(tagPathKey("/home/u/A.flac"), tagPathKey("/home/u/a.flac"), "POSIX paths stay case-sensitive");
+  const dlg = read("src/views/TaggerDialog.ts");
+  assert.match(dlg, /if \(this\.busy === WRITING && !force\) return;/, "close is refused while writing");
+  assert.match(dlg, /session === this\.session/, "stale apply results never close a reopened dialog");
+  assert.match(dlg, /store\.sub\("nowplaying"/);
+});
+
 test("v0.5.7 tagger wiring: Find Tags in the context menu and Incoming bar; token never persisted in localStorage/config", () => {
   const lib = read("src/views/LibraryView.ts");
   assert.match(lib, /"Find Tags…"/);

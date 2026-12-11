@@ -475,6 +475,8 @@ export interface TagApplyResult {
   undo_available: boolean;
   changed_paths: string[];
   errors: string[];
+  /** The batch stopped: a file could not be restored after a failed write (safety copy kept). */
+  halted?: boolean;
 }
 
 export interface MovePreviewResult {
