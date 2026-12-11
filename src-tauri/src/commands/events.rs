@@ -190,15 +190,45 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
     }
 }
 
-// The three ad-hoc event payloads (camelCase keys, unlike the snake_case structs). Kept as pure
-// functions so `ipc_golden` can pin them; ipc-types-plan step 2 turns them into named structs.
+// The three playback event payloads. Unlike the snake_case IPC structs these use camelCase keys
+// (the UI reads `trackId`, `positionMs`); the wire goldens pin that.
 
 /// `audio://position`.
-pub(crate) fn position_payload(track_id: &str, position_ms: u64, duration_ms: Option<u64>) -> Value {
-    json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms })
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPositionEvent {
+    pub track_id: String,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
 }
 
 /// `audio://track-started`.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackStartedEvent {
+    pub playback_seq: u64,
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub output_mode: String,
+    pub omakase_session: Option<String>,
+}
+
+/// `audio://track-ended`.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackEndedEvent {
+    pub playback_seq: u64,
+    pub track_id: String,
+    pub listened_ms: u64,
+    pub duration_ms: u64,
+    pub completed: bool,
+}
+
+pub(crate) fn position_payload(track_id: &str, position_ms: u64, duration_ms: Option<u64>) -> AudioPositionEvent {
+    AudioPositionEvent { track_id: track_id.to_string(), position_ms, duration_ms }
+}
+
 pub(crate) fn track_started_payload(
     playback_seq: u64,
     track_id: &str,
@@ -206,24 +236,17 @@ pub(crate) fn track_started_payload(
     artist: &Option<String>,
     output_mode: &str,
     omakase_session: &Option<String>,
-) -> Value {
-    json!({
-        "playbackSeq": playback_seq,
-        "trackId": track_id,
-        "title": title,
-        "artist": artist,
-        "outputMode": output_mode,
-        "omakaseSession": omakase_session
-    })
+) -> TrackStartedEvent {
+    TrackStartedEvent {
+        playback_seq,
+        track_id: track_id.to_string(),
+        title: title.clone(),
+        artist: artist.clone(),
+        output_mode: output_mode.to_string(),
+        omakase_session: omakase_session.clone(),
+    }
 }
 
-/// `audio://track-ended`.
-pub(crate) fn track_ended_payload(playback_seq: u64, track_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> Value {
-    json!({
-        "playbackSeq": playback_seq,
-        "trackId": track_id,
-        "listenedMs": listened_ms,
-        "durationMs": duration_ms,
-        "completed": completed
-    })
+pub(crate) fn track_ended_payload(playback_seq: u64, track_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> TrackEndedEvent {
+    TrackEndedEvent { playback_seq, track_id: track_id.to_string(), listened_ms, duration_ms, completed }
 }

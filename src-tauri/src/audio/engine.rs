@@ -86,7 +86,7 @@ pub enum EngineCmd {
     Shutdown,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct EngineStatus {
     pub playing: bool,
     pub track_id: Option<String>,

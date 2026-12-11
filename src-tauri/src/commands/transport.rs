@@ -87,7 +87,7 @@ pub fn set_audio_device(state: State<'_, AppState>, device: Option<String>) -> R
     state.engine.send(EngineCmd::SetDevice(device))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct StemCacheStats {
     pub path: String,
     pub bytes: u64,

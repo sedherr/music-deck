@@ -16,7 +16,7 @@ pub const RADIO_PITCH_MAX: f32 = 16.0;
 pub const TARGET_LUFS: f32 = -14.0;
 pub const LIMITER_CEILING_LINEAR: f32 = 0.865; // -1.26 dBTP
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct RadioParams {
     pub station: String,
@@ -54,7 +54,7 @@ fn default_blend() -> String {
     "blend".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct RadioArcItem {
     pub track_id: String,
     pub title: String,
@@ -78,7 +78,7 @@ pub struct RadioArcItem {
     pub transition_style: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct RadioPlayedItem {
     pub track_id: String,
     pub title: String,
@@ -90,7 +90,7 @@ pub struct RadioPlayedItem {
     pub is_5star: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct RadioDeckSnapshot {
     pub track_id: Option<String>,
     pub title: String,
@@ -113,7 +113,7 @@ pub struct RadioDeckSnapshot {
     pub next_chop_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct RadioStatePayload {
     pub active: bool,
     pub playing: bool,

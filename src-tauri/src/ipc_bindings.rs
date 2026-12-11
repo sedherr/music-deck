@@ -42,6 +42,15 @@ fn export_all(out_dir: &Path) {
         crate::db::playlists::PlaylistMutationResult,
         crate::config::AppConfig,
         crate::commands::AppConfigPayload,
+        // slice 2: audio, radio, events
+        crate::audio::engine::EngineStatus,
+        crate::commands::StemCacheStats,
+        crate::audio::output::AudioDeviceInfo,
+        crate::audio::radio::RadioParams,
+        crate::audio::radio::RadioStatePayload,
+        crate::commands::AudioPositionEvent,
+        crate::commands::TrackStartedEvent,
+        crate::commands::TrackEndedEvent,
     );
 }
 

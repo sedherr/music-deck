@@ -18,7 +18,7 @@ pub use super::cpal_out::{
 
 /// One render device, as `list_audio_devices` reports it. Defined once here (not per backend) so
 /// every OS serialises (and, later, exports to TS) the same shape.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 pub struct AudioDeviceInfo {
     pub name: String,
     pub is_default: bool,

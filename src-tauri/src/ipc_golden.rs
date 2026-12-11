@@ -76,6 +76,11 @@ pub fn via_serde<T: DeserializeOwned + Serialize>(v: Value) -> Value {
 #[allow(dead_code)]
 const NESTED_COVERAGE: &[(&str, &str)] = &[
     ("MovedPair", "move_execute_result"),
+    ("RadioArcItem", "radio_state"),
+    ("RadioPlayedItem", "radio_state"),
+    ("AudioPositionEvent", "audio_position_event"),
+    ("TrackStartedEvent", "audio_track_started_event"),
+    ("TrackEndedEvent", "audio_track_ended_event"),
 ];
 
 // ----------------------------------------------------------------------------- shared fixtures
