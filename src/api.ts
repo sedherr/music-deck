@@ -384,6 +384,8 @@ export interface MovePreviewItem {
   catalog_match_detail?: string | null;
   existing_path?: string | null;
   existing_codec?: string | null;
+  /** Source shares the destination volume (v0.5.7). */
+  same_volume?: boolean;
 }
 
 // ---------------------------------------------------------------- auto-tagger (v0.5.7 Step 1)

@@ -53,6 +53,9 @@ pub struct MovePreviewItem {
     pub existing_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_codec: Option<String>,
+    /// Source and destination share a volume (moving it needs no extra space beyond staging).
+    #[serde(default)]
+    pub same_volume: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +101,15 @@ fn fmt_gib(bytes: u64) -> String {
 }
 
 /// Returns a warning when `required` bytes plus headroom do not fit into `free` bytes.
+/// Space a move needs at the destination: every cross-volume file (all copied before their
+/// sources go), plus the largest same-volume file (staged one at a time).
+pub fn required_move_bytes(items: impl Iterator<Item = (u64, bool)>) -> u64 {
+    let (cross, same_max) = items.fold((0u64, 0u64), |(c, m), (size, same)| {
+        if same { (c, m.max(size)) } else { (c.saturating_add(size), m) }
+    });
+    cross.saturating_add(same_max)
+}
+
 pub fn free_space_warning(required: u64, free: Option<u64>) -> Option<String> {
     let free = free?;
     if required == 0 || required.saturating_add(FREE_SPACE_HEADROOM_BYTES) <= free {
@@ -728,13 +740,16 @@ fn collect_input_files_promoting(
         }
     }
 
+    // Lexical and resolved keys, so a junction / 8.3 / `\\?\` spelling of an Incoming root
+    // is still recognised.
     let excluded: HashSet<String> = no_promote_roots
         .iter()
-        .map(|r| paths::display_path(r).trim_end_matches(['\\', '/']).to_lowercase())
-        .filter(|r| !r.is_empty())
+        .filter(|r| !r.trim().is_empty())
+        .flat_map(|r| [paths::compare_key(r), paths::identity_key(r)])
         .collect();
-    for (pkey, (folder, requested)) in &loose_audio_by_folder {
-        if excluded.contains(pkey.trim_end_matches(['\\', '/'])) {
+    for (folder, requested) in loose_audio_by_folder.values() {
+        let folder_disp = paths::display_path(&folder.to_string_lossy());
+        if excluded.contains(&paths::compare_key(&folder_disp)) || excluded.contains(&paths::identity_key(&folder_disp)) {
             continue;
         }
         let Ok(read) = fs::read_dir(folder) else { continue };
@@ -934,7 +949,8 @@ pub fn preview_move_with_catalog(
 
     let mut items = Vec::new();
     let mut planned_dests: HashSet<String> = HashSet::new();
-    let mut folder_dest_map: std::collections::HashMap<String, PathBuf> =
+    // Source folder -> every destination folder its audio goes to.
+    let mut folder_dest_map: std::collections::HashMap<String, BTreeSet<PathBuf>> =
         std::collections::HashMap::new();
 
     for (src, mut meta) in audio_files.iter().zip(audio_metas.into_iter()) {
@@ -980,9 +996,7 @@ pub fn preview_move_with_catalog(
 
         if !pkey.is_empty() {
             if let Some(dst_parent) = dst.parent() {
-                folder_dest_map
-                    .entry(pkey)
-                    .or_insert_with(|| dst_parent.to_path_buf());
+                folder_dest_map.entry(pkey).or_default().insert(dst_parent.to_path_buf());
             }
         }
 
@@ -1040,14 +1054,19 @@ pub fn preview_move_with_catalog(
             catalog_match_detail,
             existing_path,
             existing_codec,
+            same_volume: false,
         });
     }
 
     for comp in &companion_files {
         let Some(parent) = comp.parent() else { continue };
         let pkey = paths::display_path(&parent.to_string_lossy()).to_lowercase();
-        let Some(dst_dir) = folder_dest_map.get(&pkey) else { continue };
+        let Some(dst_dirs) = folder_dest_map.get(&pkey) else { continue };
+        let Some(dst_dir) = dst_dirs.iter().next() else { continue };
         let Some(fname) = comp.file_name().and_then(|n| n.to_str()) else { continue };
+        // Tracks of this folder go to several album folders (e.g. mixed artists without an
+        // album artist): a CUE sheet or cover belongs to none of them alone. Leave it in place.
+        let split = dst_dirs.len() > 1;
 
         let src_disp = paths::display_path(&comp.to_string_lossy());
         let src_key = src_disp.to_lowercase();
@@ -1058,6 +1077,14 @@ pub fn preview_move_with_catalog(
 
         let (status, reason) = if paths::assert_writable(&src_disp).is_err() {
             ("blocked".into(), Some("Source is inside a protected read-only archive".into()))
+        } else if split {
+            (
+                "blocked".into(),
+                Some(format!(
+                    "Tracks from this folder go to {} album folders: companion left in place",
+                    dst_dirs.len()
+                )),
+            )
         } else if paths::assert_move_destination(&dst_disp, &dest_root_clean).is_err() {
             (
                 "blocked".into(),
@@ -1082,6 +1109,7 @@ pub fn preview_move_with_catalog(
             catalog_match_detail: None,
             existing_path: None,
             existing_codec: None,
+            same_volume: false,
         });
     }
 
@@ -1105,21 +1133,17 @@ pub fn preview_move_with_catalog(
     // Pre-flight free-space check (advisory; the move itself still fails safely per file).
     let free_bytes = available_space(&dest_root_unc);
     let dest_volume = volume_key(&dest_root_unc);
-    let same_volume = dest_volume.is_some()
-        && items
-            .iter()
-            .filter(|i| i.status == "ready")
-            .all(|i| volume_key(&paths::to_unc_path(&i.source)) == dest_volume);
-    let required_bytes = if same_volume {
-        items
-            .iter()
-            .filter(|i| i.status == "ready")
-            .map(|i| i.size_bytes)
-            .max()
-            .unwrap_or(0)
-    } else {
-        total_bytes
-    };
+    let mut vol_cache: std::collections::HashMap<PathBuf, Option<String>> = std::collections::HashMap::new();
+    for it in items.iter_mut() {
+        let src = paths::to_unc_path(&it.source);
+        let dir = src.parent().map(Path::to_path_buf).unwrap_or(src);
+        let vol = vol_cache.entry(dir.clone()).or_insert_with(|| volume_key(&dir)).clone();
+        it.same_volume = dest_volume.is_some() && vol == dest_volume;
+    }
+    let ready = || items.iter().filter(|i| i.status == "ready");
+    let same_volume = ready().all(|i| i.same_volume);
+    let required_bytes = required_move_bytes(ready().map(|i| (i.size_bytes, i.same_volume)));
+    let _ = total_bytes;
     let space_warning = free_space_warning(required_bytes, free_bytes);
 
     Ok(MovePreviewResult {
@@ -2293,6 +2317,39 @@ mod tests {
     }
 
     #[test]
+    fn companions_stay_put_when_a_folder_splits_across_album_folders() {
+        let root = test_root("companion_split");
+        let src = root.join("Mixed");
+        let ingest_dir = root.join("Ingest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+        fs::write(src.join("01 Alpha.wav"), b"one").unwrap();
+        fs::write(src.join("02 Beta.wav"), b"two").unwrap();
+        fs::write(src.join("album.cue"), "FILE \"01 Alpha.wav\" WAVE\n").unwrap();
+        fs::write(src.join("cover.jpg"), b"jpg").unwrap();
+        let prev = preview_move_with_catalog(
+            &[src.to_string_lossy().to_string()],
+            &ingest_dir.to_string_lossy(),
+            "{title}/{filename}",
+            None,
+            &[],
+        )
+        .unwrap();
+        let audio_dirs: HashSet<_> = prev
+            .items
+            .iter()
+            .filter(|i| !i.is_companion)
+            .map(|i| Path::new(&i.destination).parent().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(audio_dirs.len(), 2, "fixture must split: {:?}", prev.items);
+        let comps: Vec<_> = prev.items.iter().filter(|i| i.is_companion).collect();
+        assert_eq!(comps.len(), 2);
+        assert!(comps.iter().all(|c| c.status == "blocked"), "{comps:?}");
+        assert!(comps[0].reason.as_deref().unwrap().contains("left in place"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn whole_folder_file_selection_carries_companions_and_preserves_cue_names() {
         let root = test_root("companion_promotion");
         let incoming = root.join("Incoming");
@@ -2415,7 +2472,12 @@ mod tests {
         assert!(prev.free_bytes.is_some());
         assert!(prev.same_volume, "temp src and ingest share a volume");
         assert_eq!(prev.required_bytes, 4096, "same volume needs only the largest file");
+        assert!(prev.items.iter().all(|i| i.same_volume));
         assert_eq!(prev.space_warning, None);
+        // Mixed batch: one small cross-volume file must not make 50 GB of same-volume files count.
+        let gb = 1u64 << 30;
+        assert_eq!(required_move_bytes([(50 * gb, true), (10 << 20, false), (gb, true)].into_iter()), 50 * gb + (10 << 20));
+        assert_eq!(required_move_bytes([(gb, false), (gb, false)].into_iter()), 2 * gb);
         let _ = fs::remove_dir_all(&root);
     }
 

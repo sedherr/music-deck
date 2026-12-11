@@ -18,7 +18,7 @@ import {
   type Track,
 } from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
-import { FREE_SPACE_HEADROOM_BYTES, moveSpaceShortfall } from "../moveOps";
+import { FREE_SPACE_HEADROOM_BYTES, heldCompanions, moveSpaceShortfall } from "../moveOps";
 import {
   eventToChord,
   findConflicts,
@@ -398,9 +398,10 @@ export class SettingsController {
       }
       grp.items.push(it);
     }
+    const off = this.moveExcludedEffective(mp);
     return [...map.entries()].map(([key, g]) => {
       const readyItems = g.items.filter((i) => i.status === "ready");
-      const selectedReady = readyItems.filter((i) => !this.moveExcludedSources.has(i.source));
+      const selectedReady = readyItems.filter((i) => !off.has(i.source));
       const duplicateCount = g.items.filter((i) => i.catalog_match === "duplicate").length;
       const upgradeCount = g.items.filter((i) => i.catalog_match === "upgrade").length;
       const issueCount = g.items.length - readyItems.length;
@@ -419,10 +420,17 @@ export class SettingsController {
     });
   }
 
+  /** Unchecked sources plus companions held back with a partially selected folder. */
+  private moveExcludedEffective(mp: MovePreviewResult): Set<string> {
+    const held = heldCompanions(mp.items, this.moveExcludedSources);
+    return new Set([...this.moveExcludedSources, ...held]);
+  }
+
   private selectedApprovedPairs(mp: MovePreviewResult | null): ApprovedMovePair[] {
     if (!mp) return [];
+    const off = this.moveExcludedEffective(mp);
     return mp.items
-      .filter((it) => it.status === "ready" && !this.moveExcludedSources.has(it.source))
+      .filter((it) => it.status === "ready" && !off.has(it.source))
       .map((it) => ({
         source: it.source,
         destination: it.destination,
@@ -811,13 +819,15 @@ export class SettingsController {
     const showMoveProg = this.moveBusy || this.isMoveProgressActive(moveProg);
     const moveProgFmt = showMoveProg ? this.formatMoveProgress(moveProg) : null;
     const moveGroups = mp ? this.groupMovePreview(mp) : [];
+    const heldSet = mp ? heldCompanions(mp.items, this.moveExcludedSources) : new Set<string>();
     const selectedReadyCount = moveGroups.reduce((acc, g) => acc + g.selectedReady.length, 0);
     const selectedBytes = moveGroups.reduce((acc, g) => acc + g.selectedBytes, 0);
     const spaceShortfall = mp
       ? moveSpaceShortfall(
-          moveGroups.flatMap((g) => g.selectedReady.map((i) => i.size_bytes)),
+          moveGroups.flatMap((g) =>
+            g.selectedReady.map((i) => ({ size_bytes: i.size_bytes, sameVolume: i.same_volume ?? Boolean(mp.same_volume) })),
+          ),
           mp.free_bytes,
-          Boolean(mp.same_volume),
         )
       : null;
     const totalIssues = mp ? mp.conflict_count + mp.blocked_count : 0;
@@ -966,7 +976,8 @@ export class SettingsController {
                                     ${visibleRows
                                       .map((it) => {
                                         const isReady = it.status === "ready";
-                                        const excluded = isReady && this.moveExcludedSources.has(it.source);
+                                        const held = isReady && heldSet.has(it.source);
+                                        const excluded = isReady && (held || this.moveExcludedSources.has(it.source));
                                         const fname = it.destination.slice(Math.max(it.destination.lastIndexOf("\\"), it.destination.lastIndexOf("/")) + 1);
                                         const matchBadge =
                                           it.catalog_match === "upgrade"
@@ -979,7 +990,7 @@ export class SettingsController {
                                             ? `<span class="move-pill-tag move-pill-cue" title="${esc(it.reason)}">CUE-linked</span>`
                                             : "";
                                         return `<div class="move-preview-row move-st-${esc(it.status)}${excluded ? " is-excluded" : ""}">
-                                          ${isReady ? `<input type="checkbox" class="move-item-chk" data-src="${esc(it.source)}" ${excluded ? "" : "checked"} ${this.moveBusy ? "disabled" : ""} />` : `<span class="move-st-dot" title="${esc(it.reason ?? it.status)}"></span>`}
+                                          ${isReady ? `<input type="checkbox" class="move-item-chk" data-src="${esc(it.source)}" ${excluded ? "" : "checked"} ${this.moveBusy || held ? "disabled" : ""} ${held ? `title="Stays with the unchecked tracks of this folder"` : ""} />` : `<span class="move-st-dot" title="${esc(it.reason ?? it.status)}"></span>`}
                                           <span class="move-path" title="${esc(it.source)} → ${esc(it.destination)}${it.reason ? ` (${esc(it.reason)})` : ""}">${esc(fname)}</span>
                                           ${cueBadge}${matchBadge}
                                         </div>`;

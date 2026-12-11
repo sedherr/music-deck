@@ -342,13 +342,26 @@ test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack a
 });
 
 test("v0.5.7 free-space pre-flight: same-volume needs the largest file, cross-volume the total", async () => {
-  const { moveSpaceShortfall, FREE_SPACE_HEADROOM_BYTES: H } = await loadPureModule("src/moveOps.ts");
+  const { moveSpaceShortfall, requiredMoveBytes, heldCompanions, FREE_SPACE_HEADROOM_BYTES: H } = await loadPureModule("src/moveOps.ts");
   const GB = 1024 ** 3;
-  assert.equal(moveSpaceShortfall([GB, GB], null, false), null, "unknown free space never warns");
-  assert.equal(moveSpaceShortfall([], 0, false), null);
-  assert.deepEqual(moveSpaceShortfall([GB, GB], 1.5 * GB, false), { requiredBytes: 2 * GB, freeBytes: 1.5 * GB });
-  assert.equal(moveSpaceShortfall([GB, GB], 1.5 * GB, true), null, "same volume: one file at a time");
-  assert.ok(moveSpaceShortfall([GB], GB + H - 1, true), "headroom is enforced");
+  const x = (size_bytes, sameVolume) => ({ size_bytes, sameVolume });
+  assert.equal(moveSpaceShortfall([x(GB, false), x(GB, false)], null), null, "unknown free space never warns");
+  assert.equal(moveSpaceShortfall([], 0), null);
+  assert.deepEqual(moveSpaceShortfall([x(GB, false), x(GB, false)], 1.5 * GB), { requiredBytes: 2 * GB, freeBytes: 1.5 * GB });
+  assert.equal(moveSpaceShortfall([x(GB, true), x(GB, true)], 1.5 * GB), null, "same volume: one file at a time");
+  assert.ok(moveSpaceShortfall([x(GB, true)], GB + H - 1), "headroom is enforced");
+  // Mixed volumes (Gemini #14): one 10 MB cross-volume file + 50 GB same-volume files.
+  assert.equal(requiredMoveBytes([x(50 * GB, true), x(10e6, false), x(GB, true)]), 50 * GB + 10e6);
+  assert.equal(requiredMoveBytes([x(50 * GB, true), x(GB, true)]), 50 * GB, "unchecking the cross-volume file drops it");
+  // Unchecking one track of a folder holds that folder's companions back (Gemini #9).
+  const rows = [
+    { source: "C:\\In\\Alb\\01.flac", is_companion: false, status: "ready" },
+    { source: "C:\\In\\Alb\\02.flac", is_companion: false, status: "ready" },
+    { source: "C:\\In\\Alb\\album.cue", is_companion: true, status: "ready" },
+    { source: "C:\\In\\Other\\cover.jpg", is_companion: true, status: "ready" },
+  ];
+  assert.deepEqual([...heldCompanions(rows, new Set())], []);
+  assert.deepEqual([...heldCompanions(rows, new Set([rows[1].source]))], [rows[2].source]);
   const rs = read("src-tauri/src/file_ops.rs");
   assert.match(rs, new RegExp(`FREE_SPACE_HEADROOM_BYTES: u64 = 256 \\* 1024 \\* 1024`), "TS/Rust headroom must match");
   assert.equal(H, 256 * 1024 * 1024);
