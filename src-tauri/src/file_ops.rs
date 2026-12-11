@@ -846,7 +846,9 @@ fn parse_cue_same_folder_files(cue_path: &Path) -> CueParseOutcome {
     }
 }
 
-/// Computes a dry-run preview of moving `sources` into a validated `ingest_root` using `template`.
+/// Computes a dry-run preview of moving `sources` into a validated `ingest_root` using `template`
+/// (no catalog badges). Test-only: the app always previews with the catalog.
+#[cfg(test)]
 pub fn preview_move(
     sources: &[String],
     ingest_root: &str,
@@ -1256,6 +1258,7 @@ fn publish_no_replace(stage_unc: &Path, dst_unc: &Path) -> Result<(), String> {
 /// Copies `src_unc` to an operation-owned exclusive staging file in `dst_unc.parent()`,
 /// verifies byte length + `blake3`, `sync_all`s, and publishes atomically without replace.
 /// On any failure before publish, removes ONLY the owned staging file.
+#[cfg(test)]
 fn stage_verify_and_publish(
     src_unc: &Path,
     dst_unc: &Path,
@@ -1414,31 +1417,9 @@ fn short_file_label(path: &str) -> String {
         .to_string()
 }
 
-/// Executes a failsafe, journaled move into the validated `ingest_root`.
-#[allow(dead_code)]
-pub fn execute_move(
-    sources: &[String],
-    ingest_root: &str,
-    template: &str,
-) -> Result<MoveExecuteResult, String> {
-    let journal_dir = paths::move_journals_dir();
-    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, |_| {})
-}
-
-#[allow(dead_code)]
-pub fn execute_move_with_progress<F>(
-    sources: &[String],
-    ingest_root: &str,
-    template: &str,
-    on_progress: F,
-) -> Result<MoveExecuteResult, String>
-where
-    F: FnMut(MoveProgress),
-{
-    let journal_dir = paths::move_journals_dir();
-    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, on_progress)
-}
-
+/// Test fixture: preview + execute every `ready` item in one call. Production goes through
+/// `execute_approved_move_with_progress` with the pairs the user approved in the preview.
+#[cfg(test)]
 pub fn execute_move_with_journal_dir(
     sources: &[String],
     ingest_root: &str,
@@ -1448,6 +1429,7 @@ pub fn execute_move_with_journal_dir(
     execute_move_with_journal_dir_progress(sources, ingest_root, template, journal_dir, |_| {})
 }
 
+#[cfg(test)]
 pub fn execute_move_with_journal_dir_progress<F>(
     sources: &[String],
     ingest_root: &str,
@@ -1968,15 +1950,9 @@ where
     })
 }
 
-/// Reverses a previous `execute_move` operation strictly by its server-issued `operation_id`.
+/// Reverses a previous move operation strictly by its server-issued `operation_id`.
 /// Verifies recorded `blake3` + byte length before restoring each file and prunes only
 /// verified operation-created directories.
-#[allow(dead_code)]
-pub fn undo_move_by_id(operation_id: &str) -> Result<MoveExecuteResult, String> {
-    let journal_dir = paths::move_journals_dir();
-    undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, |_| {})
-}
-
 pub fn undo_move_by_id_with_progress<F>(
     operation_id: &str,
     on_progress: F,
@@ -1988,6 +1964,7 @@ where
     undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, on_progress)
 }
 
+#[cfg(test)]
 pub fn undo_move_by_id_with_journal_dir(
     operation_id: &str,
     journal_dir: &Path,
