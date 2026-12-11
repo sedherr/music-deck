@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **all steps done** (0a, 0b, 1–8; §12–§19). Remaining from §8: the Windows sandbox checklist (smoke plan, layer C). Revision 2 (2026-12-11), after Gemini's
+Status: **all steps done** (0a, 0b, 1–8; §12–§19). Remaining from §8: the Windows sandbox checklist (smoke plan, layer C). It has passed except Tagger (blocked by MusicBrainz 503s). Radio is accepted as a sandbox limitation; see the smoke plan's Layer C run notes. Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).

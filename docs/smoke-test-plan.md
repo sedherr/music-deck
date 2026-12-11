@@ -81,6 +81,28 @@ Checklist, one line per command group. Every IPC command gets exercised at least
 
 Record the result per row (pass / fail + note) in the PR description.
 
+### Layer C run, 2026-12-11 (branch `claude/dreamy-morse-9841d4`)
+
+Every row passed or partly passed except these two. Per-row notes go in the PR description.
+
+- **Radio: accepted as a sandbox limitation (decided 2026-12-11).** With `music-core` online
+  (`.smoke\launch-core.ps1`: sandbox config/data, the real core at `127.0.0.1:7700` with its
+  bearer token in the process env only), the Auto DJ view opens and core's
+  `/v1/radio/plan-arc` returns a full arc in about 1.8 s. But `radio_start` resolves each arc
+  track in the *local* catalog, and the 14-track sandbox catalog doesn't contain core's
+  real-index tracks, so no deck loads. The error said "could not decode", which was misleading.
+  `f27cfd0` now names the actual cause. The offline producer (the Rust SQLite fallback) can't be
+  reached from the UI, because with core unreachable Auto DJ sits behind the "DJ Mode" opt-in
+  (`mountTier2Gate`). A full pass needs the real index and real telemetry, which is out of scope
+  for a sandbox run. Both producers' wire shapes are covered by Layer A goldens
+  (`music_core_radio_arc_item`, `radio_crates`, `music_core_radio_crates`).
+- **Tagger: still open.** MusicBrainz returned 503 during the run and again in a later check.
+  Re-run when it's back.
+- Non-IPC findings to file separately: the transport stays stale after a failed corrupt-file
+  play, and there's a first-run `catalog open (\\?\…)` log line.
+- Restore checks passed after both runs: `EBWebView` restored, `config.json` unchanged, real
+  telemetry intact (605 `play_events` before and after).
+
 ## Layer D: edge-case catalogue for the IPC migration
 
 Each item is either covered by an automated test (✓A) or by a layer-C row (✓C). An item with
