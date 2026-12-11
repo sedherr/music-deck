@@ -7,7 +7,8 @@ import {
   type TrackPropertiesReport,
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
-import { fmtTime, toast } from "../store";
+import { toast } from "../store";
+import { fmtTime } from "../format";
 import { esc } from "../html";
 
 function fmtBytes(bytes: number | null | undefined): string {

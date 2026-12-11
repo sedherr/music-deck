@@ -473,3 +473,18 @@ test("html.esc escapes markup and quotes; null/undefined become empty", async ()
   assert.equal(esc(0), "0");
   assert.equal(esc("&amp;"), "&amp;amp;", "escapes are not idempotent: never double-pass");
 });
+
+test("format: fmtTime / fmtRate / codecLabel keep their display contracts", async () => {
+  const { fmtTime, fmtRate, codecLabel } = await loadPureModule("src/format.ts");
+  assert.equal(fmtTime(null), "–:––");
+  assert.equal(fmtTime(Number.NaN), "–:––");
+  assert.equal(fmtTime(-5), "0:00");
+  assert.equal(fmtTime(61_999), "1:01", "seconds are floored");
+  assert.equal(fmtTime(3_725_000), "1:02:05");
+  assert.equal(fmtRate(0), "–");
+  assert.equal(fmtRate(44_100), "44.1 kHz");
+  assert.equal(fmtRate(96_000), "96 kHz");
+  assert.equal(codecLabel("pcm_s24le"), "WAV");
+  assert.equal(codecLabel(null, "D:\\x\\song.flac"), "FLAC");
+  assert.equal(codecLabel(undefined), "—");
+});

@@ -12,7 +12,8 @@ import {
 } from "../api";
 import { icons } from "../icons";
 import { createLatestRunner } from "../dom";
-import { fmtTime, store, toast } from "../store";
+import { store, toast } from "../store";
+import { fmtTime } from "../format";
 import { esc } from "../html";
 
 const LANES: readonly {

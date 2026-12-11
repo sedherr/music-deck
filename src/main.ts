@@ -8,11 +8,8 @@ import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom"
 import { icons } from "./icons";
 import { formatChord, keymap } from "./keymap";
 import {
-  codecLabel,
   dispatchMediaKey,
   enqueueAfterCurrent,
-  fmtRate,
-  fmtTime,
   initStoreEvents,
   initSessionPersistence,
   loadSavedSession,
@@ -35,6 +32,7 @@ import {
   triggerLastUndo,
   refreshCoreHealth,
 } from "./store";
+import { codecLabel, fmtRate, fmtTime } from "./format";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
 import { OnboardingModal } from "./views/OnboardingModal";

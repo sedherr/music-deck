@@ -5,11 +5,8 @@ import { drawCover } from "../covers";
 import { createLatestRunner, uiPrefs } from "../dom";
 import {
   clearUpcomingQueue,
-  codecLabel,
   dislikeAndSkip,
   enqueueAfterCurrent,
-  fmtRate,
-  fmtTime,
   jumpToQueueIndex,
   moveQueueItem,
   playFrom,
@@ -19,6 +16,7 @@ import {
   surpriseMe,
   toast,
 } from "../store";
+import { codecLabel, fmtRate, fmtTime } from "../format";
 import { esc } from "../html";
 
 export type DrawerTab = "queue" | "inspector";

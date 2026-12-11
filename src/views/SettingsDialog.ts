@@ -28,9 +28,7 @@ import {
   type ActionId,
 } from "../keymap";
 import {
-  codecLabel,
   enqueueAfterCurrent,
-  fmtRate,
   installAvailableUpdate,
   loadLibrary,
   playFrom,
@@ -45,6 +43,7 @@ import {
   toast,
   toastAction,
 } from "../store";
+import { codecLabel, fmtRate } from "../format";
 import { esc } from "../html";
 
 export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";

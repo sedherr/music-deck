@@ -34,9 +34,7 @@ import {
 } from "../playlistOps";
 import {
   appendToQueue,
-  codecLabel,
   enqueueAfterCurrent,
-  fmtTime,
   insertIntoQueueAt,
   playFrom,
   primeRestoredSession,
@@ -46,6 +44,7 @@ import {
   toast,
   toastAction,
 } from "../store";
+import { codecLabel, fmtTime } from "../format";
 import { planSessionRestore, type SessionSnapshot, type SessionSource } from "../session";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
 import { PropertiesModal } from "./PropertiesModal";
