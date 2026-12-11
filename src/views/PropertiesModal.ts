@@ -7,7 +7,7 @@ import {
   type TrackPropertiesReport,
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
-import { toast } from "../store";
+import { toast } from "../toast";
 import { fmtTime } from "../format";
 import { esc } from "../html";
 

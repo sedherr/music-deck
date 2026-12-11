@@ -26,12 +26,10 @@ import {
   seekTo,
   store,
   surpriseMe,
-  toast,
-  toastAction,
   togglePlay,
-  triggerLastUndo,
   refreshCoreHealth,
 } from "./store";
+import { toast, toastAction, triggerLastUndo } from "./toast";
 import { codecLabel, fmtRate, fmtTime } from "./format";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";

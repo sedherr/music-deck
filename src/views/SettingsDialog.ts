@@ -40,9 +40,8 @@ import {
   setRowHeight,
   setSurpriseScope,
   store,
-  toast,
-  toastAction,
 } from "../store";
+import { toast, toastAction } from "../toast";
 import { codecLabel, fmtRate } from "../format";
 import { esc } from "../html";
 

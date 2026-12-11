@@ -16,7 +16,8 @@ import {
   type WantlistItem,
 } from "../api";
 import { icons } from "../icons";
-import { store, toast, togglePlay } from "../store";
+import { store, togglePlay } from "../store";
+import { toast } from "../toast";
 import { esc } from "../html";
 
 type ScoutSubTab = "new_drop" | "similar_artist" | "wantlist" | "mutes";

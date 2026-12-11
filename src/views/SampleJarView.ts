@@ -12,7 +12,8 @@ import {
 } from "../api";
 import { icons } from "../icons";
 import { createLatestRunner } from "../dom";
-import { store, toast } from "../store";
+import { store } from "../store";
+import { toast } from "../toast";
 import { fmtTime } from "../format";
 import { esc } from "../html";
 

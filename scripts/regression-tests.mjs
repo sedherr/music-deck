@@ -11,17 +11,25 @@ const root = process.cwd();
 // Normalised to LF so regexes with a literal `\n` also pass on `core.autocrlf=true` checkouts.
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 
-const moduleCache = new Map();
-/** Transpiles a dependency-free TS module (type-only imports allowed) and imports it. */
-function loadPureModule(rel) {
-  if (!moduleCache.has(rel)) {
+const moduleUrls = new Map();
+/**
+ * Transpiles a DOM-free TS module to a data: URL. Relative imports are resolved the same way
+ * (recursively), so pure modules may import other pure modules; type-only imports are erased.
+ */
+function pureModuleUrl(rel) {
+  if (!moduleUrls.has(rel)) {
     const { outputText } = ts.transpileModule(read(rel), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
     });
-    moduleCache.set(rel, import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`));
+    const linked = outputText.replace(/(\bfrom\s*|\bimport\s*)"(\.{1,2}\/[^"]+)"/g, (_, kw, spec) => {
+      const target = path.posix.join(path.posix.dirname(rel), spec.endsWith(".ts") ? spec : `${spec}.ts`);
+      return `${kw}"${pureModuleUrl(target)}"`;
+    });
+    moduleUrls.set(rel, `data:text/javascript;base64,${Buffer.from(linked).toString("base64")}`);
   }
-  return moduleCache.get(rel);
+  return moduleUrls.get(rel);
 }
+const loadPureModule = (rel) => import(pureModuleUrl(rel));
 
 const loadPlaylistOps = () => loadPureModule("src/playlistOps.ts");
 
@@ -345,7 +353,7 @@ test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack a
   const store = read("src/store.ts");
   const toggle = sliceBetween(store, "export async function togglePlay", "export async function surpriseMe");
   assert.match(toggle, /store\.restorePending[\s\S]*jumpToQueueIndex\(store\.queueIndex\)/);
-  const prime = sliceBetween(store, "export function primeRestoredSession", "export function triggerLastUndo");
+  const prime = sliceBetween(store, "export function primeRestoredSession", "\n}\n");
   assert.doesNotMatch(prime, /playTrack/, "restore must not start playback");
   const main = read("src/main.ts");
   assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
@@ -506,4 +514,23 @@ test("format: fmtTime / fmtRate / codecLabel keep their display contracts", asyn
   assert.equal(codecLabel("pcm_s24le"), "WAV");
   assert.equal(codecLabel(null, "D:\\x\\song.flac"), "FLAC");
   assert.equal(codecLabel(undefined), "—");
+});
+
+test("libraryColumns: projected rows render missing entries, formats and playlist locators", async () => {
+  const { COLS, formatOf, toPlaylistItemInput } = await loadPureModule("src/views/libraryColumns.ts");
+  const col = (k) => COLS.find((c) => c.key === k);
+  const track = { id: "flac_1", path: "D:\\M\\a.flac", codec: "flac", bit_depth: 24, sample_rate: 96000,
+    title: "T", artist: "A", album: "B", track_no: 3, duration_ms: 61_000, cue_start_sample: null };
+  assert.equal(formatOf(track), "FLAC 24/96");
+  assert.equal(formatOf({ ...track, codec: null, bit_depth: null, sample_rate: 44100, path: "x.wav" }), "WAV 44.1");
+  const missing = { key: "e1", trackId: null, track: null, entry: { resolution: "missing", display_name: "Gone", locator: "D:\\gone.flac", cue_locator: null }, ordinal: 4 };
+  assert.equal(col("title").text(missing), "Gone");
+  assert.equal(col("album").text(missing), "[Missing]");
+  assert.equal(col("format").text(missing), "MISSING");
+  assert.equal(col("track_no").text(missing), "5", "falls back to the playlist ordinal");
+  assert.equal(col("duration").text({ key: "k", trackId: "flac_1", track }), "1:01");
+  assert.deepEqual(toPlaylistItemInput(missing), { locator: "D:\\gone.flac", cue_locator: null, track_id_hint: null });
+  assert.deepEqual(toPlaylistItemInput({ key: "k", trackId: "flac_1", track: { ...track, cue_start_sample: 0 } }),
+    { locator: "D:\\M\\a.flac", cue_locator: "0", track_id_hint: "flac_1" });
+  assert.equal(toPlaylistItemInput({ key: "k", trackId: null, track: null }), null);
 });

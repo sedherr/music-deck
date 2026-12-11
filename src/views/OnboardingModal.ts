@@ -3,7 +3,8 @@
 
 import { api, type AppConfig } from "../api";
 import { escapeStack } from "../dom";
-import { loadLibrary, store, toast } from "../store";
+import { loadLibrary, store } from "../store";
+import { toast } from "../toast";
 import { esc } from "../html";
 
 export class OnboardingModal {

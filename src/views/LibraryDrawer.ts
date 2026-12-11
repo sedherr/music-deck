@@ -14,8 +14,8 @@ import {
   setSurpriseScope,
   store,
   surpriseMe,
-  toast,
 } from "../store";
+import { toast } from "../toast";
 import { codecLabel, fmtRate, fmtTime } from "../format";
 import { esc } from "../html";
 

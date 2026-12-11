@@ -3,7 +3,8 @@
 import { api, type Track } from "../api";
 import { drawCover } from "../covers";
 import { createLatestRunner, escapeStack, uiPrefs } from "../dom";
-import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store, toast } from "../store";
+import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store } from "../store";
+import { toast } from "../toast";
 import { buildGalaxyDataset, type GalaxyDataset, type GalaxyPalette, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
 import { GalaxyRenderer } from "../galaxy/renderer";

@@ -6,7 +6,6 @@ import {
   api,
   type InspectTrackInput,
   type PlaylistDetail,
-  type PlaylistEntry,
   type PlaylistItemInput,
   type PlaylistMutationOp,
   type PlaylistMutationResult,
@@ -18,6 +17,7 @@ import { drawCover } from "../covers";
 import {
   bindPointerScrub,
   createLatestRunner,
+  h,
   escapeStack,
   isEditableTarget,
   persistJson,
@@ -30,7 +30,6 @@ import {
   playingRowIndex,
   buildSelectedAlbumSortOrder,
   computeAppendSnapPlan,
-  computeRangeBottomScrollTop,
 } from "../playlistOps";
 import {
   appendToQueue,
@@ -41,27 +40,20 @@ import {
   removeTracksByPath,
   startRadioFromTrack,
   store,
-  toast,
-  toastAction,
 } from "../store";
-import { codecLabel, fmtTime } from "../format";
+import { toast, toastAction } from "../toast";
+import { fmtTime } from "../format";
 import { planSessionRestore, type SessionSnapshot, type SessionSource } from "../session";
+import { COLS, toPlaylistItemInput, type ColDef, type ColKey, type ProjectedRow } from "./libraryColumns";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
 import { PropertiesModal } from "./PropertiesModal";
 import { TaggerDialog } from "./TaggerDialog";
+import { VirtualList } from "./VirtualList";
 
 const CASCADE_ROW_H = 22;
-const OVERSCAN = 6;
 const DRAG_THRESHOLD_PX = 6;
 const EDGE_SCROLL_PX = 36;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-
-const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", attrs: Record<string, string> = {}) => {
-  const el = document.createElement(tag);
-  if (cls) el.className = cls;
-  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-  return el;
-};
 
 function newRequestId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -70,247 +62,7 @@ function newRequestId(): string {
   return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-// ---------------------------------------------------------------------------- VirtualList
-
-/**
- * Fixed-row-height virtual list. Row elements are pooled and mapped by `index % pool`,
- * so scrolling one row re-renders exactly one element; all moves are compositor-only
- * `translateY` transforms batched into a single rAF.
- */
-export class VirtualList<T> {
-  items: T[] = [];
-  private spacer = h("div", "vlist-spacer");
-  private layer = h("div", "vlist-layer");
-  private pool: { el: HTMLElement; index: number }[] = [];
-  private raf = 0;
-  private viewH = 0;
-  private ro: ResizeObserver;
-  private onScroll: () => void;
-  private destroyed = false;
-
-  constructor(
-    readonly viewport: HTMLElement,
-    private rowH: number,
-    private create: () => HTMLElement,
-    private render: (el: HTMLElement, item: T, index: number) => void,
-  ) {
-    viewport.classList.add("vlist");
-    viewport.append(this.spacer, this.layer);
-    this.onScroll = () => this.schedule();
-    viewport.addEventListener("scroll", this.onScroll, { passive: true });
-    this.ro = new ResizeObserver(() => {
-      this.viewH = viewport.clientHeight;
-      this.schedule();
-    });
-    this.ro.observe(viewport);
-  }
-
-  destroy() {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    this.ro.disconnect();
-    this.viewport.removeEventListener("scroll", this.onScroll);
-    if (this.raf) {
-      cancelAnimationFrame(this.raf);
-      this.raf = 0;
-    }
-  }
-
-  setItems(items: T[], keepScroll = false) {
-    this.items = items;
-    this.spacer.style.height = `${items.length * this.rowH}px`;
-    if (!keepScroll) this.viewport.scrollTop = 0;
-    this.invalidate();
-  }
-
-  setRowHeight(px: number) {
-    if (this.rowH === px) return;
-    const prevTopIndex = this.rowH > 0 ? this.viewport.scrollTop / this.rowH : 0;
-    this.rowH = px;
-    this.spacer.style.height = `${this.items.length * this.rowH}px`;
-    for (const p of this.pool) p.el.style.height = `${px}px`;
-    this.viewport.scrollTop = Math.round(prevTopIndex * this.rowH);
-    this.invalidate();
-  }
-
-  /** Re-render every visible row (data changed, same items). */
-  invalidate() {
-    for (const p of this.pool) p.index = -1;
-    this.schedule();
-  }
-
-  /** Drop pooled rows (row template changed, e.g. optional columns toggled). */
-  rebuild() {
-    this.layer.textContent = "";
-    this.pool = [];
-    this.schedule();
-  }
-
-  scrollToIndex(i: number, center = false) {
-    const top = i * this.rowH;
-    const vh = this.viewport.clientHeight;
-    if (center) this.viewport.scrollTop = Math.max(0, top - vh / 2 + this.rowH / 2);
-    else if (top < this.viewport.scrollTop) this.viewport.scrollTop = top;
-    else if (top + this.rowH > this.viewport.scrollTop + vh) this.viewport.scrollTop = top + this.rowH - vh;
-    this.schedule();
-  }
-
-  /** Scrolls so the appended range `[firstIdx, lastIdx]` is cleanly visible at the bottom. */
-  scrollToRangeBottom(firstIdx: number, lastIdx: number) {
-    const vh = this.viewport.clientHeight || this.viewH;
-    this.viewport.scrollTop = computeRangeBottomScrollTop(firstIdx, lastIdx, this.rowH, vh);
-    this.schedule();
-  }
-
-  pageSize() {
-    return Math.max(1, Math.floor(this.viewport.clientHeight / this.rowH) - 1);
-  }
-
-  private schedule() {
-    if (this.destroyed) return;
-    if (!this.raf) {
-      this.raf = requestAnimationFrame(() => {
-        this.raf = 0;
-        if (!this.destroyed) this.paint();
-      });
-    }
-  }
-
-  private paint() {
-    const vh = this.viewH || this.viewport.clientHeight;
-    const first = Math.max(0, Math.floor(this.viewport.scrollTop / this.rowH) - OVERSCAN);
-    const want = Math.ceil(vh / this.rowH) + OVERSCAN * 2;
-    if (this.pool.length < want) {
-      while (this.pool.length < want) {
-        const el = this.create();
-        el.style.height = `${this.rowH}px`;
-        this.layer.append(el);
-        this.pool.push({ el, index: -1 });
-      }
-      for (const p of this.pool) p.index = -1;
-    }
-    const n = this.pool.length;
-    const seen = new Set<number>();
-    for (let idx = first; idx < first + n; idx++) {
-      const slotNo = idx % n;
-      seen.add(slotNo);
-      const slot = this.pool[slotNo];
-      if (idx >= this.items.length) {
-        if (slot.index !== -2) {
-          slot.el.hidden = true;
-          slot.index = -2;
-        }
-        continue;
-      }
-      if (slot.index !== idx) {
-        slot.el.hidden = false;
-        slot.el.style.transform = `translateY(${idx * this.rowH}px)`;
-        slot.el.dataset.index = String(idx);
-        slot.index = idx;
-        this.render(slot.el, this.items[idx], idx);
-      }
-    }
-    for (let s = 0; s < n; s++) if (!seen.has(s)) this.pool[s].el.hidden = true;
-  }
-}
-
 // ---------------------------------------------------------------------------- columns & projected rows
-
-type ColKey = "artist" | "track_no" | "title" | "album" | "year" | "format" | "bpm" | "key" | "dr" | "rate" | "duration";
-
-interface ProjectedRow {
-  /** Projected identity: playlist `entry_id` inside playlists, `track.id` in Library, unique key in Recently Played. */
-  key: string;
-  trackId: string | null;
-  track: Track | null;
-  entry?: PlaylistEntry;
-  ordinal?: number;
-}
-
-interface ColDef {
-  key: ColKey;
-  label: string;
-  width: string;
-  optional?: boolean;
-  end?: boolean;
-  sort?: (r: ProjectedRow) => string | number | null;
-  text: (r: ProjectedRow) => string;
-}
-
-const formatOf = (t: Track) => {
-  const bits = t.bit_depth ? `${t.bit_depth}/` : "";
-  const rate = t.sample_rate ? `${+(t.sample_rate / 1000).toFixed(1)}` : "";
-  return `${codecLabel(t.codec, t.path)} ${bits}${rate}`.trim();
-};
-
-const COLS: ColDef[] = [
-  { key: "artist", label: "Artist", width: "minmax(130px, 1.3fr)", sort: (r) => r.track?.artist ?? "", text: (r) => r.track?.artist ?? "—" },
-  {
-    key: "track_no",
-    label: "#",
-    width: "42px",
-    end: true,
-    sort: (r) => r.track?.track_no ?? null,
-    text: (r) => (r.track?.track_no ? String(r.track.track_no) : r.ordinal != null ? String(r.ordinal + 1) : ""),
-  },
-  {
-    key: "title",
-    label: "Title",
-    width: "minmax(180px, 2.2fr)",
-    sort: (r) => r.track?.title ?? r.entry?.display_name ?? "",
-    text: (r) => r.track?.title ?? r.entry?.display_name ?? "(Missing file)",
-  },
-  {
-    key: "album",
-    label: "Album",
-    width: "minmax(140px, 1.6fr)",
-    sort: (r) => r.track?.album ?? "",
-    text: (r) => (r.track ? r.track.album : r.entry?.resolution === "missing" ? "[Missing]" : ""),
-  },
-  { key: "year", label: "Date", width: "56px", end: true, sort: (r) => r.track?.year ?? null, text: (r) => (r.track?.year ? String(r.track.year) : "") },
-  {
-    key: "format",
-    label: "Format",
-    width: "96px",
-    sort: (r) => (r.track ? formatOf(r.track) : ""),
-    text: (r) => (r.track ? formatOf(r.track) : "MISSING"),
-  },
-  {
-    key: "bpm",
-    label: "BPM",
-    width: "56px",
-    end: true,
-    optional: true,
-    sort: (r) => r.track?.bpm ?? null,
-    text: (r) => (r.track?.bpm ? r.track.bpm.toFixed(1) : ""),
-  },
-  {
-    key: "key",
-    label: "Key",
-    width: "48px",
-    optional: true,
-    sort: (r) => r.track?.musical_key ?? null,
-    text: (r) => r.track?.musical_key ?? "",
-  },
-  {
-    key: "dr",
-    label: "DR",
-    width: "44px",
-    end: true,
-    optional: true,
-    sort: (r) => r.track?.dr ?? null,
-    text: (r) => (r.track?.dr != null ? `DR${Math.round(r.track.dr)}` : ""),
-  },
-  { key: "rate", label: "", width: "58px", text: () => "" },
-  {
-    key: "duration",
-    label: "Length",
-    width: "98px",
-    end: true,
-    sort: (r) => r.track?.duration_ms ?? null,
-    text: (r) => (r.track ? fmtTime(r.track.duration_ms) : "—"),
-  },
-];
 
 type FacetMode = "genre" | "scene" | "label";
 type ArtistMode = "moniker" | "creator";
@@ -373,24 +125,6 @@ export interface AppendPlaylistOutcome {
 }
 
 const albumKey = (t: Track) => `${t.album}␟${t.album_artist ?? t.artist}`;
-
-function toPlaylistItemInput(r: ProjectedRow): PlaylistItemInput | null {
-  if (r.entry?.locator) {
-    return {
-      locator: r.entry.locator,
-      cue_locator: r.entry.cue_locator,
-      track_id_hint: r.trackId,
-    };
-  }
-  if (r.track?.path) {
-    return {
-      locator: r.track.path,
-      cue_locator: r.track.cue_start_sample != null ? String(r.track.cue_start_sample) : null,
-      track_id_hint: r.track.id,
-    };
-  }
-  return null;
-}
 
 // ---------------------------------------------------------------------------- view
 

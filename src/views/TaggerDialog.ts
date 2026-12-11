@@ -11,7 +11,8 @@ import {
   type TagUndoCandidate,
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
-import { store, toast, toastAction } from "../store";
+import { store } from "../store";
+import { toast, toastAction } from "../toast";
 import {
   fmtTrackLength,
   selectedTagEdits,
