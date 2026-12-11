@@ -38,7 +38,7 @@ These are the traps a mechanical split would fall into:
 | # | Finding | Payoff | Risk | Status |
 |---|---------|--------|------|--------|
 | 1 | Baseline `npm run check` red on CRLF checkouts (test regex has literal `\n`) | High | None | **Done** |
-| 2 | `esc()` HTML escaper copy-pasted in 12 files | Med | None | **Done** |
+| 2 | `esc()` HTML escaper copy-pasted in 11 files | Med | None | **Done** |
 | 3 | Test-only Rust fns compiled into the binary (6 `never used` warnings) | Med | None | **Done** |
 | 4 | Dead Rust items hidden behind `#[allow(dead_code)]` | Low–Med | None | **Done** |
 | 5 | Dead TS: `covers.atlasBitmap`; duplicate `loadPlaylistOps` loader in tests | Low | None | **Done** |
@@ -164,11 +164,13 @@ since they are pure and well tested.
 | `telemetry::append_playlist_tracks`, `list_playlist_additions` | test-only → `#[cfg(test)]` (**done**) |
 | `shell_menu::parse_cli_open_args` | test-only → `#[cfg(test)]` (**done**) |
 | `tagger::flac_meta` `VorbisComments::get` / `set` | test-only → `#[cfg(test)]` (**done**) |
-| `file_ops::stage_verify_and_publish`, `execute_move_with_journal_dir(_progress)`, `undo_move_by_id_with_journal_dir` | test-only → `#[cfg(test)]` (**done**, separate commit) |
+| `file_ops::stage_verify_and_publish`, `preview_move`, `execute_move_with_journal_dir(_progress)`, `undo_move_by_id_with_journal_dir` | test-only → `#[cfg(test)]` (**done**, separate commit) |
 | `file_ops::execute_move`, `execute_move_with_progress`, `undo_move_by_id` (masked by `allow(dead_code)`) | unused → removed (**done**) |
 | `decoder::path()`, `decoder::slice_bounds()`, `wasapi_out::is_exclusive()`, `telemetry::begin_play` (masked) | unused → removed (**done**) |
-| `cpal_out::unpack_int` `#[allow(dead_code)]` | stale: the fn is used → attribute dropped (**done**) |
+| `cpal_out::unpack_int` `#[allow(dead_code)]` | probably stale (it is re-exported by `audio/output.rs`), but `cpal_out` only builds on macOS/Linux. Left alone: it can't be verified on Windows. |
 | `RadioCatalogRow`, `CueSlice`, `PreparedDeckTrack::sample_rate` (masked) | fields are written but never read. Left as is (data structs). |
+
+After Phase 2, `cargo build` of the binary reports **0 warnings**.
 
 Note: the non-approved `execute_move*` path (preview + execute in one call) is now test-only.
 Production goes through `execute_approved_move_*` exclusively. The tests still use it as a fixture.
@@ -222,7 +224,7 @@ per-item `same_volume` plus the constant in the payload.
 - Durations: `fmtTime` (`h:mm:ss`, `–:––` for null), `tagOps.fmtTrackLength` (`m:ss`, `""`
   for null, documented as matching Rust `fmtDuration`), and an inline `fmt` in `RadioView`.
   Different contracts on purpose. Leave them.
-- `esc()` ×12: **unified** in `src/html.ts`.
+- `esc()` ×11: **unified** in `src/html.ts`.
 
 ## 5. Test layout (#7)
 
@@ -272,14 +274,17 @@ merges to avoid conflicts. Not done here.
 
 ## 8. Phase 2: what was done
 
-Each step is a small commit, with `npm run check` green before every one:
+Each step is a small commit, with `npm run check` green before every one (invariants PASS,
+regression tests 24 → 26, `tsc` clean, `cargo test` 89 passed):
 
 1. `test: normalise CRLF in regression-test source reads; reuse loadPureModule`
-2. `refactor: share one esc() HTML escaper (src/html.ts)`
-3. `refactor: move fmtTime/fmtRate/codecLabel to pure src/format.ts`
+2. `refactor: share one esc() HTML escaper (src/html.ts)` (adds a test)
+3. `refactor: move fmtTime/fmtRate/codecLabel to pure src/format.ts` (importers repointed, adds a test)
 4. `chore: remove unused covers.atlasBitmap`
 5. `chore(rust): gate test-only helpers behind cfg(test); drop dead accessors`
-6. `chore(file_ops): gate test-only move wrappers behind cfg(test); drop unused ones`
+6. `chore(file_ops): gate test-only move wrappers behind cfg(test); drop unused ones`. This is
+   compile-verified dead code only, with no move logic touched. It is a separate commit so it can
+   be dropped on its own if you'd rather leave `file_ops.rs` alone until v0.5.7 ships.
 
 Not done, and needs a decision before it starts: #9–#15 (module splits), #12 (path keys), #16
 (IPC removals), symphonia feature trim.
