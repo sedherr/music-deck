@@ -48,7 +48,15 @@ type PreviewHandlers = { [K in keyof Commands]: Handler<K> };
 /** Browser-only stand-in. Deterministic data, simulated transport, no audio output. */
 export function createPreviewBackend(): Backend {
   const listeners = new Map<string, Set<(p: unknown) => void>>();
-  const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach((cb) => cb(payload));
+  /** Typed like the real backend's events (`EventMap`), so a malformed mock payload is a tsc error. */
+  const emit = <K extends keyof EventMap>(event: K, payload: EventMap[K]) => listeners.get(event)?.forEach((cb) => cb(payload));
+  // Real TrackStarted/TrackEnded events carry a playback sequence number: each start takes the
+  // next one, and the matching end repeats it.
+  let playbackSeq = 0;
+  const trackStarted = (e: Omit<EventMap["audio://track-started"], "playbackSeq">) =>
+    emit("audio://track-started", { ...e, playbackSeq: ++playbackSeq });
+  const trackEnded = (e: Omit<EventMap["audio://track-ended"], "playbackSeq">) =>
+    emit("audio://track-ended", { ...e, playbackSeq });
 
   let seed = 0x5eed;
   const rand = () => {
@@ -172,7 +180,7 @@ export function createPreviewBackend(): Backend {
     const t = byId.get(tid);
     if (!t) throw `track ${tid} not found`;
     if (status.track_id != null) {
-      emit("audio://track-ended", { trackId: status.track_id, listenedMs: status.position_ms, durationMs: status.duration_ms ?? 0, completed: false });
+      trackEnded({ trackId: status.track_id, listenedMs: status.position_ms, durationMs: status.duration_ms ?? 0, completed: false });
     }
     Object.assign(status, {
       track_id: tid,
@@ -186,7 +194,7 @@ export function createPreviewBackend(): Backend {
       playing: true,
       omakase_session: session,
     });
-    emit("audio://track-started", { trackId: tid, outputMode: mode(), omakaseSession: session });
+    trackStarted({ trackId: tid, title: t.title, artist: t.artist, outputMode: mode(), omakaseSession: session });
     publish();
   };
 
@@ -195,7 +203,7 @@ export function createPreviewBackend(): Backend {
     status.position_ms += 100 * (status.dac_locked ? 1 : 1 + status.pitch / 100);
     const dur = status.duration_ms ?? 0;
     if (status.position_ms >= dur) {
-      emit("audio://track-ended", { trackId: status.track_id, listenedMs: dur, durationMs: dur, completed: true });
+      trackEnded({ trackId: status.track_id, listenedMs: dur, durationMs: dur, completed: true });
       const nxt = queued;
       queued = null;
       status.track_id = null;
@@ -426,7 +434,7 @@ export function createPreviewBackend(): Backend {
         is_5star: out.is_5star,
       });
       if (radio.played.length > 50) radio.played.length = 50;
-      emit("audio://track-ended", { trackId: out.track_id, listenedMs: out.position_ms - out.cue_in_ms, durationMs: out.duration_ms, completed: true });
+      trackEnded({ trackId: out.track_id, listenedMs: out.position_ms - out.cue_in_ms, durationMs: out.duration_ms, completed: true });
     }
     radio.active_deck = radio.active_deck === "A" ? "B" : "A";
     radio.crossfader = radio.active_deck === "B" ? 1 : 0;
@@ -434,7 +442,7 @@ export function createPreviewBackend(): Backend {
     glide = null;
     loadCued();
     const inc = activeDeck();
-    if (inc.track_id) emit("audio://track-started", { trackId: inc.track_id, outputMode: "32f DJ", omakaseSession: null });
+    if (inc.track_id) trackStarted({ trackId: inc.track_id, title: inc.title, artist: inc.artist, outputMode: "32f DJ", omakaseSession: null });
     syncRadioStatus();
   };
 
@@ -755,7 +763,8 @@ export function createPreviewBackend(): Backend {
         return;
       }
       status.position_ms = Math.min(positionMs, status.duration_ms ?? 0);
-      emit("audio://position", { trackId: status.track_id, positionMs: status.position_ms, durationMs: status.duration_ms });
+      if (status.track_id != null)
+        emit("audio://position", { trackId: status.track_id, positionMs: status.position_ms, durationMs: status.duration_ms ?? 0 });
     },
     set_volume: ({ volume }) => {
       status.volume = volume;
@@ -940,7 +949,7 @@ export function createPreviewBackend(): Backend {
       radio.planner = "preview";
       status.playing = true;
       status.mode = "32f DJ";
-      if (a) emit("audio://track-started", { trackId: a.track_id, outputMode: "32f DJ", omakaseSession: null });
+      if (a) trackStarted({ trackId: a.track_id, title: a.title, artist: a.artist, outputMode: "32f DJ", omakaseSession: null });
       syncRadioStatus();
       publishRadio();
     },

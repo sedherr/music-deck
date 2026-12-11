@@ -94,11 +94,20 @@ fn null_as_unmeasured_lufs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32
     Ok(Option::<f32>::deserialize(d)?.unwrap_or(UNMEASURED_LUFS))
 }
 
+/// A usable tempo: finite and positive, at most 1000 BPM. Anything else (0, negative, corrupt
+/// huge values) would divide by zero in the planner or overflow `effective_bpm` to `null` on the
+/// wire, so such rows are left out of planning.
+pub(crate) fn sane_bpm(bpm: f64) -> bool {
+    (1.0..=1000.0).contains(&bpm) // false for NaN and ±inf
+}
+
 /// Reads a `music-core` plan-arc response. `Ok(None)` when it has no usable arc (absent or empty);
 /// `Err` when items are there but don't match `RadioArcItem` (a contract break worth logging).
 pub fn parse_core_arc(v: &serde_json::Value) -> Result<Option<(String, Vec<RadioArcItem>)>, String> {
     let Some(arc) = v.get("arc") else { return Ok(None) };
     let mut items: Vec<RadioArcItem> = serde_json::from_value(arc.clone()).map_err(|e| format!("music-core arc rejected: {e}"))?;
+    // A tempo outside sane_bpm can't be mixed; drop the item rather than guess at its beat grid.
+    items.retain(|it| sane_bpm(it.bpm) && sane_bpm(it.effective_bpm));
     for it in &mut items {
         // f32 fields: a large number from core is `inf` here (W4).
         it.pitch_pct = super::finite_or(it.pitch_pct, 0.0).clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
@@ -375,7 +384,7 @@ pub fn plan_arc_sqlite(
         .filter(|r| {
             !banned_ids.contains(&r.id)
                 && r.nearest_neg_pole_sim.unwrap_or(0.0) <= 0.78
-                && r.bpm.is_some()
+                && r.bpm.is_some_and(sane_bpm)
                 && r.camelot_key.is_some()
                 && r.duration_ms >= 45_000
         })

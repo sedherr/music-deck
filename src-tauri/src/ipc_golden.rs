@@ -1650,6 +1650,25 @@ mod non_finite_floats {
         assert_numbers(&serde_json::to_value(&arc[0]).unwrap(), &["/pitch_pct", "/lufs_integrated"]);
     }
 
+    /// Arc items with a zero, negative or corrupt-huge tempo are dropped: they would divide by
+    /// zero in the planner or overflow `effective_bpm` (bpm × ratio × 10) to inf → `null`.
+    #[test]
+    fn core_arc_item_bpm() {
+        let good = super::audio_radio_events::core_arc_item();
+        let mut items = vec![good.clone()];
+        for (field, v) in [("bpm", 0.0), ("bpm", -90.0), ("bpm", 1e308), ("effective_bpm", 1e308)] {
+            let mut it = good.clone();
+            it[field] = json!(v);
+            items.push(it);
+        }
+        let (_, arc) = parse_core_arc(&json!({ "arc": items })).unwrap().unwrap();
+        assert_eq!(arc.len(), 1);
+        let mut only_bad = good.clone();
+        only_bad["bpm"] = json!(0.0);
+        assert!(parse_core_arc(&json!({ "arc": [only_bad] })).unwrap().is_none(), "falls back to the built-in planner");
+        assert!(crate::audio::radio::sane_bpm(174.0) && !crate::audio::radio::sane_bpm(0.0));
+    }
+
     /// Catalog numbers: a stored inf/NaN, or text too long for an f64, reads as absent.
     #[test]
     fn catalog_numbers() {

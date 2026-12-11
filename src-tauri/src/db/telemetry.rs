@@ -367,7 +367,7 @@ impl Telemetry {
                     started_at: r.get(1)?,
                     listen_mode: r.get(2)?,
                     listened_ms: r.get(3)?,
-                    completion_ratio: r.get(4)?,
+                    completion_ratio: crate::db::v_f64(r.get_ref(4)?).unwrap_or(0.0),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -674,7 +674,7 @@ impl Telemetry {
                     external_url: r.get(8)?,
                     preview_url: r.get(9)?,
                     seed_reason: r.get(10)?,
-                    score: r.get(11)?,
+                    score: crate::db::v_f64(r.get_ref(11)?).unwrap_or(0.0),
                     fetched_at: r.get(12)?,
                     dismissed_at: r.get(13)?,
                 })

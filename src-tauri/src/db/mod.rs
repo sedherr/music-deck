@@ -41,7 +41,11 @@ fn v_f64_raw(v: ValueRef<'_>) -> Option<f64> {
 }
 
 pub(crate) fn v_i64(v: ValueRef<'_>) -> Option<i64> {
-    v_f64(v).map(|f| f as i64)
+    match v {
+        // exact: going through f64 would round integers past 2^53
+        ValueRef::Integer(i) => Some(i),
+        _ => v_f64(v).map(|f| f as i64),
+    }
 }
 
 pub(crate) fn v_json(v: ValueRef<'_>) -> Value {
