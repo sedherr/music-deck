@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1, 2, 3, 4 (§12–§15). Next: step 5 (type the untyped `Value` commands). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1–5 (§12–§16). Next: step 6 (swap `api.ts` to the generated types). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -415,3 +415,32 @@ Side changes:
   `serialize_with`, which don't affect the generated types.
 - `v_i64` (built on `v_f64`) now reads a non-finite stored number as absent instead of
   saturating it.
+
+## 16. Step 5 results
+
+I read each of the 8 `Value` commands against its producer, rather than assuming the shape was ours.
+
+| Command | Producer | Decision |
+|---|---|---|
+| `list_radio_crates` | Rust catalog fallback **and** the `music-core` proxy | **Typed** (`4bb736b`): `RadioCrates` / `RadioCrate` / `RadioCohortCrate`. music-core's extra fields pass through a `#[ts(skip)]` flatten map, so both wire shapes stay identical. A music-core response that doesn't parse is now logged and falls back to the catalog. Goldens: `radio_crates` (fallback) and `music_core_radio_crates` (shaped like `radio.py`; must round-trip unchanged). |
+| `core_health`, `core_sync`, `core_enrich_delta`, `request_stems`, `get_stem_job`, `search_loops` | Pure proxies of `music-core` | **Stay `JsonValue`.** Rust never reads these shapes, so a Rust struct would only add a second copy that can drift. |
+| `list_scenes` | `SELECT * FROM scenes` (columns come from music-core's schema) | **Stays `JsonValue`.** **Not called anywhere in the UI** (`api.listScenes` has no callers). It's a candidate to cut, which would be a separate change. |
+
+The hand-written TS types for the six proxies were checked against the `music-core` source
+(`server/routes_v1.py`, `server/app.py`, `server/loops.py`):
+- `CoreHealth`, `CoreSyncStatus` and `CoreEnrichStatus` match.
+- `CoreEnrichTriggerResponse` matches.
+- `StemJobResponse` matches, including the 4 statuses.
+- `LoopSearchItem` and the `{status, count, loops}` envelope match.
+
+**No drift found.** In step 6 these stay in `api.ts` as the music-core contract types, and the
+6 call sites keep their `call<T>` narrowing.
+
+Out of scope here, and left untyped on purpose:
+- `Diagnostics.anomalies/taste_gaps/catalog/telemetry`: free-form diagnostic key/value data that the
+  UI only displays.
+- `CoreStatus.last_sync`: music-core's sync status, passed through.
+- `RoulettePackSummary.provenance`: read from a pack's JSON file, which ableton-sample-roulette
+  writes. `RoulettePackLane` / `RouletteLaneName` stay TS-side narrowings.
+
+Drift report: 55 → **54**. The remaining untyped findings are exactly the decisions above.
