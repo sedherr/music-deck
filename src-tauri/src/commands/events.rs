@@ -88,10 +88,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 let _ = app.emit("audio://status", s);
             }
             EngineEvent::Position { track_id, position_ms, duration_ms } => {
-                let _ = app.emit(
-                    "audio://position",
-                    json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms }),
-                );
+                let _ = app.emit("audio://position", position_payload(&track_id, position_ms, duration_ms));
             }
             EngineEvent::TrackStarted {
                 playback_seq,
@@ -118,14 +115,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 }
                 let _ = app.emit(
                     "audio://track-started",
-                    json!({
-                        "playbackSeq": playback_seq,
-                        "trackId": track_id,
-                        "title": title,
-                        "artist": artist,
-                        "outputMode": output_mode,
-                        "omakaseSession": omakase_session
-                    }),
+                    track_started_payload(playback_seq, &track_id, &title, &artist, &output_mode, &omakase_session),
                 );
             }
             EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed } => {
@@ -140,13 +130,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 }
                 let _ = app.emit(
                     "audio://track-ended",
-                    json!({
-                        "playbackSeq": playback_seq,
-                        "trackId": track_id,
-                        "listenedMs": listened_ms,
-                        "durationMs": duration_ms,
-                        "completed": completed
-                    }),
+                    track_ended_payload(playback_seq, &track_id, listened_ms, duration_ms, completed),
                 );
             }
             EngineEvent::Spectrum(bands) => {
@@ -204,4 +188,42 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
             }
         }
     }
+}
+
+// The three ad-hoc event payloads (camelCase keys, unlike the snake_case structs). Kept as pure
+// functions so `ipc_golden` can pin them; ipc-types-plan step 2 turns them into named structs.
+
+/// `audio://position`.
+pub(crate) fn position_payload(track_id: &str, position_ms: u64, duration_ms: Option<u64>) -> Value {
+    json!({ "trackId": track_id, "positionMs": position_ms, "durationMs": duration_ms })
+}
+
+/// `audio://track-started`.
+pub(crate) fn track_started_payload(
+    playback_seq: u64,
+    track_id: &str,
+    title: &Option<String>,
+    artist: &Option<String>,
+    output_mode: &str,
+    omakase_session: &Option<String>,
+) -> Value {
+    json!({
+        "playbackSeq": playback_seq,
+        "trackId": track_id,
+        "title": title,
+        "artist": artist,
+        "outputMode": output_mode,
+        "omakaseSession": omakase_session
+    })
+}
+
+/// `audio://track-ended`.
+pub(crate) fn track_ended_payload(playback_seq: u64, track_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> Value {
+    json!({
+        "playbackSeq": playback_seq,
+        "trackId": track_id,
+        "listenedMs": listened_ms,
+        "durationMs": duration_ms,
+        "completed": completed
+    })
 }
