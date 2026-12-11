@@ -1,0 +1,73 @@
+{
+  "empty": {
+    "parsed": {
+      "anchor_gravity": 0.699999988079071,
+      "arc_drift": 0.3499999940395355,
+      "auto_chop": false,
+      "bumper_mode": "cuts",
+      "crate_type": "none",
+      "crate_value": null,
+      "screw_bias_pct": 0.0,
+      "seed_query": null,
+      "seed_track_id": null,
+      "station": "blend",
+      "unheard_ratio": 0.25
+    },
+    "send": {}
+  },
+  "full_roundtrip": {
+    "parsed": {
+      "anchor_gravity": 0.25,
+      "arc_drift": 0.5,
+      "auto_chop": true,
+      "bumper_mode": "occasional",
+      "crate_type": "scene",
+      "crate_value": "Houston",
+      "screw_bias_pct": -25.0,
+      "seed_query": "slow ✓",
+      "seed_track_id": "sha256:ab12",
+      "station": "screw",
+      "unheard_ratio": 0.125
+    },
+    "send": {
+      "anchor_gravity": 0.25,
+      "arc_drift": 0.5,
+      "auto_chop": true,
+      "bumper_mode": "occasional",
+      "crate_type": "scene",
+      "crate_value": "Houston",
+      "screw_bias_pct": -25.0,
+      "seed_query": "slow ✓",
+      "seed_track_id": "sha256:ab12",
+      "station": "screw",
+      "unheard_ratio": 0.125
+    }
+  },
+  "partial": {
+    "parsed": {
+      "anchor_gravity": 0.699999988079071,
+      "arc_drift": 0.3499999940395355,
+      "auto_chop": true,
+      "bumper_mode": "cuts",
+      "crate_type": "none",
+      "crate_value": null,
+      "screw_bias_pct": 0.0,
+      "seed_query": null,
+      "seed_track_id": null,
+      "station": "screw",
+      "unheard_ratio": 0.25
+    },
+    "send": {
+      "auto_chop": true,
+      "station": "screw"
+    }
+  },
+  "wrong_type_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "arc_drift": "high"
+    }
+  }
+}

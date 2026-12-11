@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slice 1 (library, playlists, config). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slices 1–2 (library, playlists, config; audio, radio, events). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -106,8 +106,9 @@ silently change it.
    - `Track.atlas_uv` / `rg_track_peak` (a corrupt `cover_atlas_uv` or `true_peak_dbtp`)
    - `RadioArcItem` floats arriving unvalidated from `music-core`
 
-   JSON can't carry `NaN` *into* Rust, so these come from internal maths or stored data. The fix
-   is a finite check at each source, with a test per source.
+   JSON can't carry `NaN` *into* Rust, but it can carry `±inf`: `1e40` overflows an `f32`
+   (pinned by the `radio_deck_action` golden). `clamp(inf)` is safe, so the `NaN` sources are
+   internal maths and stored data. The fix is a finite check at each source, with a test per source.
 8. **String fields the TS narrows to unions.** Rust keeps them as `String`, but the TS types
    them as unions:
    - `EngineStatus.mode` → `OutputMode`
@@ -263,3 +264,11 @@ v0.5.7 merges.
 | Q7: ordering and size | Accepted | Freshness gate moved to step 1; slices; two-way assignability; separate preview step |
 | P2: `ValuesRepr` isn't IPC | Yes | §4.4 rewritten; journals never exported |
 | Minor: 3 `json!` events, not 4 | Yes | Fixed |
+
+## 11. Drift found while writing the goldens (input for step 3/4)
+
+| # | Found in | Drift | Effect today |
+|---|---|---|---|
+| D1 | slice 2, `music_core_radio_arc_item` golden | `music-core` `_make_item` sends `artist`, `album`, `lufs_integrated` via `row.get(...)`, so they can be `null`. Rust `RadioArcItem` has them as `String`/`f32`. | One such item makes `plan_arc_with_fallback` drop the **whole** core arc (`.ok()`), and the radio silently uses the Rust planner. Fix: make them `Option`/defaulted in Rust (or non-null in core), and log when a core arc is rejected. |
+| D2 | slice 2, `radio_deck_action` golden | `deck` is a `String`; `"C"` is accepted. | Depends on the engine's handling; to check in step 3 (§4.8). |
+| D3 | slice 2, `radio_params` golden | `f32` fields widen on the wire (`0.7` → `0.699999988079071`). | Cosmetic; the UI must not compare these for equality with literals. |

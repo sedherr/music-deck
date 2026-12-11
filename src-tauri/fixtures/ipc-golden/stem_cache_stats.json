@@ -1,0 +1,14 @@
+{
+  "full": {
+    "bytes": 4000000000000,
+    "cap_bytes": 8000000000000,
+    "file_count": 120000,
+    "path": "\\\\?\\D:\\Stems\\Ça"
+  },
+  "min": {
+    "bytes": 0,
+    "cap_bytes": 0,
+    "file_count": 0,
+    "path": ""
+  }
+}

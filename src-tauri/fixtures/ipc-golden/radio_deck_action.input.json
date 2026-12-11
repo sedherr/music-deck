@@ -1,0 +1,148 @@
+{
+  "dislike_cut": {
+    "parsed": "DislikeCut { track_id: Some(\"sha256:ab12\") }",
+    "send": {
+      "action": "dislike_cut",
+      "track_id": "sha256:ab12"
+    }
+  },
+  "dislike_cut_no_track": {
+    "parsed": "DislikeCut { track_id: None }",
+    "send": {
+      "action": "dislike_cut"
+    }
+  },
+  "drop_next": {
+    "parsed": "DropNext",
+    "send": {
+      "action": "drop_next"
+    }
+  },
+  "eject_queue": {
+    "parsed": "EjectQueue { index: 3 }",
+    "send": {
+      "action": "eject_queue",
+      "index": 3
+    }
+  },
+  "negative_index_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "action": "eject_queue",
+      "index": -1
+    }
+  },
+  "reroll_b": {
+    "parsed": "RerollB",
+    "send": {
+      "action": "reroll_b"
+    }
+  },
+  "reroll_cued": {
+    "parsed": "RerollCued",
+    "send": {
+      "action": "reroll_cued"
+    }
+  },
+  "seek_deck": {
+    "parsed": "SeekDeck { deck: \"B\", position_ms: 36000000 }",
+    "send": {
+      "action": "seek_deck",
+      "deck": "B",
+      "position_ms": 36000000
+    }
+  },
+  "set_auto_chop": {
+    "parsed": "SetAutoChop { enabled: false }",
+    "send": {
+      "action": "set_auto_chop",
+      "enabled": false
+    }
+  },
+  "set_auto_mix": {
+    "parsed": "SetAutoMix { enabled: true }",
+    "send": {
+      "action": "set_auto_mix",
+      "enabled": true
+    }
+  },
+  "set_bass_owner": {
+    "parsed": "SetBassOwner { deck: \"B\" }",
+    "send": {
+      "action": "set_bass_owner",
+      "deck": "B"
+    }
+  },
+  "set_crossfader": {
+    "parsed": "SetCrossfader { value: 0.5 }",
+    "send": {
+      "action": "set_crossfader",
+      "value": 0.5
+    }
+  },
+  "set_crossfader_overflow": {
+    "parsed": "SetCrossfader { value: inf }",
+    "send": {
+      "action": "set_crossfader",
+      "value": 1e+40
+    }
+  },
+  "set_pitch": {
+    "parsed": "SetPitch { deck: \"A\", pitch_pct: -8.5 }",
+    "send": {
+      "action": "set_pitch",
+      "deck": "A",
+      "pitch_pct": -8.5
+    }
+  },
+  "toggle_half_time": {
+    "parsed": "ToggleHalfTime { deck: \"B\" }",
+    "send": {
+      "action": "toggle_half_time",
+      "deck": "B"
+    }
+  },
+  "toggle_hold": {
+    "parsed": "ToggleHold { deck: \"A\" }",
+    "send": {
+      "action": "toggle_hold",
+      "deck": "A"
+    }
+  },
+  "toggle_hold_a": {
+    "parsed": "ToggleHoldA",
+    "send": {
+      "action": "toggle_hold_a"
+    }
+  },
+  "trigger_chop": {
+    "parsed": "TriggerChop { beats: Some(2.0) }",
+    "send": {
+      "action": "trigger_chop",
+      "beats": 2.0
+    }
+  },
+  "trigger_chop_no_beats": {
+    "parsed": "TriggerChop { beats: None }",
+    "send": {
+      "action": "trigger_chop"
+    }
+  },
+  "unknown_action_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "action": "self_destruct"
+    }
+  },
+  "unknown_deck_accepted": {
+    "parsed": "ToggleHold { deck: \"C\" }",
+    "send": {
+      "action": "toggle_hold",
+      "deck": "C"
+    }
+  }
+}

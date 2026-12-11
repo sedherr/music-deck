@@ -472,3 +472,277 @@ mod library_playlists_config {
         );
     }
 }
+
+// ============================================================================ slice 2: audio,
+// radio, events
+
+mod audio_radio_events {
+    use super::*;
+    use crate::audio::engine::EngineStatus;
+    use crate::audio::radio::{
+        RadioArcItem, RadioDeckAction, RadioDeckSnapshot, RadioParams, RadioPlayedItem, RadioStatePayload,
+    };
+
+    /// One arc item as `music_core/server/radio.py::_make_item` emits it (incl. the extra
+    /// `cosine_sim` / `beat_regularity` keys Rust ignores).
+    fn core_arc_item() -> Value {
+        json!({
+            "track_id": "sha256:ab12", "title": "Ça 🎧", "artist": "Björk", "album": "Début",
+            "bpm": 140.0, "pitch_pct": -12.5, "half_time": false, "effective_bpm": 122.5,
+            "base_key": "8A", "shifted_key": "6A", "delta_camelot": 2, "fold_mode": "start",
+            "cue_in_ms": 500, "cue_out_ms": 300_000, "lufs_integrated": -9.5,
+            "is_5star": true, "is_unheard": false, "needs_bumper": true,
+            "cosine_sim": 0.87654, "beat_regularity": null, "transition_style": "cut"
+        })
+    }
+    use crate::commands::{position_payload, track_ended_payload, track_started_payload, StemCacheStats};
+
+    fn engine_full() -> EngineStatus {
+        EngineStatus {
+            playing: true,
+            track_id: Some("sha256:ab12".into()),
+            mode: "Bit-Perfect".into(),
+            codec: Some("flac".into()),
+            lossless: true,
+            sample_rate: Some(384_000),
+            bit_depth: Some(32),
+            channels: Some(8),
+            container: Some("32/24".into()),
+            device: Some("Speakers (Realtek®)".into()),
+            preferred_device: Some("DAC ✓".into()),
+            dac_locked: true,
+            volume: 0.75,
+            pitch: -8.5,
+            position_ms: 35_999_999,
+            duration_ms: Some(36_000_000),
+            note: Some("Ça".into()),
+            omakase_session: Some("om-1".into()),
+        }
+    }
+
+    #[test]
+    fn engine_status() {
+        let mut nonfinite = EngineStatus::default();
+        nonfinite.pitch = f32::NAN; // plan §4.7: `SetPitch` can store NaN today; it reaches the UI as null.
+        assert_output("engine_status", vec![("min", EngineStatus::default()), ("full", engine_full()), ("nonfinite", nonfinite)]);
+    }
+
+    #[test]
+    fn stem_cache_stats() {
+        assert_output(
+            "stem_cache_stats",
+            vec![
+                ("min", StemCacheStats { path: String::new(), bytes: 0, cap_bytes: 0, file_count: 0 }),
+                (
+                    "full",
+                    StemCacheStats {
+                        path: r"\\?\D:\Stems\Ça".into(),
+                        bytes: 4_000_000_000_000,
+                        cap_bytes: 8_000_000_000_000,
+                        file_count: 120_000,
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn spectrum_media_key_error_events() {
+        // `audio://spectrum` (Vec<f32>), `audio://media-key` and `audio://error` (String) payloads.
+        assert_output("spectrum_event", vec![("empty", vec![]), ("bands", vec![0.0f32, 0.5, 1.0, 0.25])]);
+        assert_output(
+            "media_key_event",
+            vec![("next", "next".to_string()), ("previous", "previous".to_string()), ("toggle", "toggle".to_string())],
+        );
+    }
+
+    #[test]
+    fn playback_events() {
+        assert_output(
+            "audio_position_event",
+            vec![
+                ("min", position_payload("t1", 0, None)),
+                ("full", position_payload("ext:9f86", 35_999_999, Some(36_000_000))),
+            ],
+        );
+        assert_output(
+            "audio_track_started_event",
+            vec![
+                ("min", track_started_payload(0, "t1", &None, &None, "Shared", &None)),
+                (
+                    "full",
+                    track_started_payload(9_007, "sha256:ab12", &Some("Ça 🎧".into()), &Some("Björk".into()), "32f Radio", &Some("om-1".into())),
+                ),
+            ],
+        );
+        assert_output(
+            "audio_track_ended_event",
+            vec![
+                ("min", track_ended_payload(0, "t1", 0, 0, false)),
+                ("full", track_ended_payload(9_007, "sha256:ab12", 35_999_999, 36_000_000, true)),
+            ],
+        );
+    }
+
+    fn params_full() -> RadioParams {
+        RadioParams {
+            station: "screw".into(),
+            crate_type: "scene".into(),
+            crate_value: Some("Houston".into()),
+            seed_track_id: Some("sha256:ab12".into()),
+            seed_query: Some("slow ✓".into()),
+            screw_bias_pct: -25.0,
+            arc_drift: 0.5,
+            anchor_gravity: 0.25,
+            unheard_ratio: 0.125,
+            bumper_mode: "occasional".into(),
+            auto_chop: true,
+        }
+    }
+
+    fn deck_full() -> RadioDeckSnapshot {
+        RadioDeckSnapshot {
+            track_id: Some("sha256:ab12".into()),
+            title: "Ça 🎧".into(),
+            artist: "Björk".into(),
+            album: "Début".into(),
+            base_bpm: 140.0,
+            effective_bpm: 70.5,
+            pitch_pct: -33.0,
+            half_time: true,
+            base_key: "8A".into(),
+            shifted_key: "3A".into(),
+            semitones: -7,
+            position_ms: 1_000,
+            duration_ms: 36_000_000,
+            cue_in_ms: 500,
+            cue_out_ms: 35_000_000,
+            hold: true,
+            is_5star: true,
+            is_unheard: true,
+            next_chop_ms: Some(2_000),
+        }
+    }
+
+    #[test]
+    fn radio_params_and_state() {
+        assert_output("radio_params", vec![("default", RadioParams::default()), ("full", params_full())]);
+        assert_output("radio_deck_snapshot", vec![("min", RadioDeckSnapshot::default()), ("full", deck_full())]);
+        let full = RadioStatePayload {
+            active: true,
+            playing: true,
+            planner: "clap_beam".into(),
+            params: params_full(),
+            deck_a: deck_full(),
+            deck_b: RadioDeckSnapshot::default(),
+            active_deck: "B".into(),
+            auto_mix: true,
+            chop_active: true,
+            chop_pattern: Some("stutter".into()),
+            chop_delay_ms: 250,
+            chop_seq: 7,
+            peaks_seq: 9,
+            crossfader: 0.5,
+            bass_owner: "A".into(),
+            lufs_out: -14.0,
+            limiter_gr_db: -1.25,
+            vocal_clash: 0.125,
+            queue: vec![serde_json::from_value(core_arc_item()).unwrap()],
+            played: vec![RadioPlayedItem {
+                track_id: "t0".into(),
+                title: "Prev".into(),
+                artist: "A".into(),
+                album: "B".into(),
+                effective_bpm: 70.5,
+                pitch_pct: -33.0,
+                shifted_key: "3A".into(),
+                is_5star: false,
+            }],
+        };
+        let mut nonfinite = RadioStatePayload::default();
+        nonfinite.crossfader = f32::NAN; // plan §4.7 (SetCrossfader clamps without is_finite)
+        assert_output("radio_state", vec![("min", RadioStatePayload::default()), ("full", full), ("nonfinite", nonfinite)]);
+    }
+
+    // ------------------------------------------------------------------------- inputs
+
+    #[test]
+    fn radio_params_input() {
+        let full = serde_json::to_value(params_full()).unwrap();
+        assert_input(
+            "radio_params",
+            via_serde::<RadioParams>,
+            vec![
+                // `radio_start(params?: Partial<RadioParams>)`: partial objects fill from defaults.
+                ("empty", json!({})),
+                ("partial", json!({ "station": "screw", "auto_chop": true })),
+                ("full_roundtrip", full),
+                ("wrong_type_rejected", json!({ "arc_drift": "high" })),
+            ],
+        );
+    }
+
+    #[test]
+    fn radio_deck_action_input() {
+        // Deserialize-only, so the parsed form is pinned through `Debug`.
+        let debug = |v: Value| match serde_json::from_value::<RadioDeckAction>(v) {
+            Ok(a) => json!(format!("{a:?}")),
+            Err(_) => json!({ "rejected": true }),
+        };
+        assert_input(
+            "radio_deck_action",
+            debug,
+            vec![
+                ("set_pitch", json!({ "action": "set_pitch", "deck": "A", "pitch_pct": -8.5 })),
+                ("toggle_half_time", json!({ "action": "toggle_half_time", "deck": "B" })),
+                ("toggle_hold_a", json!({ "action": "toggle_hold_a" })),
+                ("toggle_hold", json!({ "action": "toggle_hold", "deck": "A" })),
+                ("set_crossfader", json!({ "action": "set_crossfader", "value": 0.5 })),
+                ("set_crossfader_overflow", json!({ "action": "set_crossfader", "value": 1e40 })),
+                ("set_auto_mix", json!({ "action": "set_auto_mix", "enabled": true })),
+                ("set_auto_chop", json!({ "action": "set_auto_chop", "enabled": false })),
+                ("seek_deck", json!({ "action": "seek_deck", "deck": "B", "position_ms": 36_000_000 })),
+                ("set_bass_owner", json!({ "action": "set_bass_owner", "deck": "B" })),
+                ("trigger_chop_no_beats", json!({ "action": "trigger_chop" })),
+                ("trigger_chop", json!({ "action": "trigger_chop", "beats": 2.0 })),
+                ("drop_next", json!({ "action": "drop_next" })),
+                ("reroll_b", json!({ "action": "reroll_b" })),
+                ("reroll_cued", json!({ "action": "reroll_cued" })),
+                ("dislike_cut_no_track", json!({ "action": "dislike_cut" })),
+                ("dislike_cut", json!({ "action": "dislike_cut", "track_id": "sha256:ab12" })),
+                ("eject_queue", json!({ "action": "eject_queue", "index": 3 })),
+                ("unknown_deck_accepted", json!({ "action": "toggle_hold", "deck": "C" })),
+                ("negative_index_rejected", json!({ "action": "eject_queue", "index": -1 })),
+                ("unknown_action_rejected", json!({ "action": "self_destruct" })),
+            ],
+        );
+    }
+
+    /// Dual producer (plan §6): `music-core` `POST /v1/radio/plan-arc` items, shaped like
+    /// `music_core/server/radio.py::_make_item`, must deserialize into `RadioArcItem`. When they
+    /// don't, `plan_arc_with_fallback` drops the **whole** core arc (`.ok()`) and silently uses the
+    /// Rust planner. The `nullable_*` cases pin that behaviour today: core sends `artist`, `album`
+    /// and `lufs_integrated` via `row.get(...)`, which can be `null` (ipc-types-plan step-4 drift).
+    #[test]
+    fn music_core_radio_arc_item_input() {
+        let item = core_arc_item;
+        let with = |k: &str, v: Value| {
+            let mut i = item();
+            i[k] = v;
+            i
+        };
+        let mut no_style = item();
+        no_style.as_object_mut().unwrap().remove("transition_style");
+        assert_input(
+            "music_core_radio_arc_item",
+            via_serde::<RadioArcItem>,
+            vec![
+                ("core_item", item()),
+                ("no_transition_style_defaults_blend", no_style),
+                ("nullable_artist", with("artist", Value::Null)),
+                ("nullable_album", with("album", Value::Null)),
+                ("nullable_lufs", with("lufs_integrated", Value::Null)),
+            ],
+        );
+    }
+}

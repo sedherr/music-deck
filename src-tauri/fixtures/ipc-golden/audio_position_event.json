@@ -1,0 +1,12 @@
+{
+  "full": {
+    "durationMs": 36000000,
+    "positionMs": 35999999,
+    "trackId": "ext:9f86"
+  },
+  "min": {
+    "durationMs": null,
+    "positionMs": 0,
+    "trackId": "t1"
+  }
+}
