@@ -76,6 +76,7 @@ impl VorbisBlock {
     }
 
     /// First value for `key` (case-insensitive), lossy UTF-8.
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<String> {
         self.entries.iter().find_map(|e| {
             let k = Self::key_of(e)?;
@@ -121,6 +122,7 @@ impl VorbisBlock {
     }
 
     /// Removes every `key` entry; inserts `value` (if any) where the first one was, else appends.
+    #[cfg(test)]
     pub fn set(&mut self, key: &str, value: Option<&str>) {
         let first = self.entries.iter().position(|e| {
             Self::key_of(e).is_some_and(|k| k.eq_ignore_ascii_case(key.as_bytes()))

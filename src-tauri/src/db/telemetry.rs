@@ -298,11 +298,6 @@ impl Telemetry {
         &mut self.conn
     }
 
-    #[allow(dead_code)]
-    pub fn begin_play(&self, track_id: &str, listen_mode: &str, omakase: Option<&str>) -> Result<String, String> {
-        self.begin_play_with_ratio(track_id, listen_mode, 1.0, omakase)
-    }
-
     pub fn begin_play_with_ratio(
         &self,
         track_id: &str,
@@ -825,6 +820,7 @@ impl Telemetry {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn append_playlist_tracks(
         &self,
         playlist_id: &str,
@@ -855,6 +851,7 @@ impl Telemetry {
         Ok(inserted)
     }
 
+    #[cfg(test)]
     pub fn list_playlist_additions(&self) -> Result<HashMap<String, Vec<(String, String)>>, String> {
         let mut st = self
             .conn

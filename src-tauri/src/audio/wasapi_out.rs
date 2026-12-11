@@ -255,11 +255,6 @@ impl AudioOutput {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn is_exclusive(&self) -> bool {
-        matches!(self.kind, OutKind::Exclusive { .. })
-    }
-
     pub fn available_frames(&self) -> Result<usize, String> {
         self.client.get_available_space_in_frames().map(|n| n as usize).map_err(e)
     }

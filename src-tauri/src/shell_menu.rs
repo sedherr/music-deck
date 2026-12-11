@@ -175,6 +175,7 @@ fn resolve_arg_path(raw: &str, cwd: Option<&str>) -> String {
 }
 
 /// Parses `--play` / `--enqueue` CLI arguments without a sender `cwd`.
+#[cfg(test)]
 pub fn parse_cli_open_args(args: &[String]) -> Option<ShellOpenPayload> {
     parse_cli_open_args_with_cwd(args, None)
 }
