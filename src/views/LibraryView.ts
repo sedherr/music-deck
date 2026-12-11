@@ -49,6 +49,7 @@ import {
 import { planSessionRestore, type SessionSnapshot, type SessionSource } from "../session";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
 import { PropertiesModal } from "./PropertiesModal";
+import { TaggerDialog } from "./TaggerDialog";
 
 const CASCADE_ROW_H = 22;
 const OVERSCAN = 6;
@@ -455,6 +456,7 @@ export class LibraryView {
   private unsubs: (() => void)[] = [];
   private unbindSplitter?: () => void;
   private propertiesModal = new PropertiesModal();
+  private taggerDialog = new TaggerDialog();
 
   private railList = h("ul", "rail-list", { role: "listbox", "aria-label": "Library, Smart Crates, and Playlists" });
   private incomingBar = h("div", "incoming-bar", { hidden: "" });
@@ -725,6 +727,7 @@ export class LibraryView {
     this.closeMenu(false);
     this.closeCratePopover(false);
     this.propertiesModal.destroy();
+    this.taggerDialog.close(false);
     this.playlistLoadRunner.cancelAll();
     this.abortCtrl.abort();
     this.unbindSplitter?.();
@@ -2092,6 +2095,7 @@ export class LibraryView {
       <div class="incoming-bar-actions">
         <button type="button" class="btn-subtle" id="incoming-refresh-btn" title="Rescan Incoming folder">Refresh</button>
         <button type="button" class="btn-subtle" id="incoming-folder-btn" title="Change Incoming folder">Folder…</button>
+        <button type="button" class="btn-subtle" id="incoming-tag-btn" ${moveTargets.length ? "" : "disabled"} title="Look up tags on MusicBrainz / Discogs and fix them before moving">Find Tags…</button>
         <button type="button" class="btn-primary" id="incoming-move-btn" ${moveTargets.length ? "" : "disabled"}>
           ${selectedExternalPaths.length ? `Move ${selectedExternalPaths.length} to Library…` : "Move All to Library…"}
         </button>
@@ -2110,6 +2114,10 @@ export class LibraryView {
     });
     this.incomingBar.querySelector("#incoming-folder-btn")?.addEventListener("click", () => {
       void this.pickIncomingFolder();
+    });
+    const tagBtn = this.incomingBar.querySelector<HTMLButtonElement>("#incoming-tag-btn");
+    tagBtn?.addEventListener("click", () => {
+      if (moveTargets.length) this.taggerDialog.open(moveTargets, tagBtn);
     });
     this.incomingBar.querySelector("#incoming-move-btn")?.addEventListener("click", () => {
       if (moveTargets.length) this.onMoveToLibrary?.(moveTargets);
@@ -3283,6 +3291,16 @@ export class LibraryView {
         void this.recycleFiles(recyclePaths);
       },
       { disabled: !recyclePaths.length, danger: true, hint: recyclePaths.length ? "trash" : "no standalone files" },
+    );
+
+    item(
+      "Find Tags…",
+      () => this.taggerDialog.open(physicalPaths, restoreFocus),
+      {
+        keepFocus: true,
+        disabled: !physicalPaths.length,
+        hint: "MusicBrainz · Discogs",
+      },
     );
 
     item(

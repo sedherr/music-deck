@@ -353,3 +353,28 @@ test("v0.5.7 free-space pre-flight: same-volume needs the largest file, cross-vo
   assert.match(rs, new RegExp(`FREE_SPACE_HEADROOM_BYTES: u64 = 256 \\* 1024 \\* 1024`), "TS/Rust headroom must match");
   assert.equal(H, 256 * 1024 * 1024);
 });
+
+test("v0.5.7 tagger: apply payload keeps only taggable, checked files and fields", async () => {
+  const { selectedTagEdits, tagChangeKey, TAG_FIELD_LABELS } = await loadPureModule("src/tagOps.ts");
+  const files = [
+    { path: "a.flac", taggable: true, changes: [{ field: "title", current: "x", proposed: "A" }, { field: "album", current: null, proposed: "LP" }] },
+    { path: "b.mp3", taggable: false, reason: "Tagging needs an ID upgrade (Step 2)", changes: [{ field: "title", current: null, proposed: "B" }] },
+    { path: "c.flac", taggable: true, changes: [{ field: "title", current: null, proposed: "C" }] },
+    { path: "d.flac", taggable: true, changes: [] },
+  ];
+  const edits = selectedTagEdits(files, new Set(["c.flac"]), new Set([tagChangeKey("a.flac", "album")]));
+  assert.deepEqual(edits, [{ path: "a.flac", set: { title: "A" } }]);
+  assert.equal(Object.keys(TAG_FIELD_LABELS).length, 17, "labels cover every Rust TagField");
+  const rs = read("src-tauri/src/tagger/mod.rs");
+  assert.match(rs, /pub const ALL: \[TagField; 17\]/);
+});
+
+test("v0.5.7 tagger wiring: Find Tags in the context menu and Incoming bar; token never persisted in localStorage/config", () => {
+  const lib = read("src/views/LibraryView.ts");
+  assert.match(lib, /"Find Tags…"/);
+  assert.match(lib, /incoming-tag-btn/);
+  const settings = read("src/views/SettingsDialog.ts");
+  const section = settings.slice(settings.indexOf("private appendTaggingSection"), settings.indexOf("private renderAudio"));
+  assert.match(section, /type="password"/);
+  assert.doesNotMatch(section, /localStorage|saveConfigPatch|uiPrefs/, "token goes only to the OS credential store");
+});

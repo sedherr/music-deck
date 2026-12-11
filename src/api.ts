@@ -386,6 +386,97 @@ export interface MovePreviewItem {
   existing_codec?: string | null;
 }
 
+// ---------------------------------------------------------------- auto-tagger (v0.5.7 Step 1)
+
+export type TagField =
+  | "artist" | "album_artist" | "album" | "title" | "track_number" | "track_total"
+  | "disc_number" | "disc_total" | "date" | "label" | "catalog_number" | "genre" | "style"
+  | "musicbrainz_release_id" | "musicbrainz_recording_id" | "musicbrainz_release_group_id"
+  | "discogs_release_id";
+
+export interface ReleaseCandidate {
+  source: "musicbrainz" | "discogs";
+  id: string;
+  title: string;
+  artist: string;
+  year: string | null;
+  country: string | null;
+  label: string | null;
+  catalog_no: string | null;
+  format: string | null;
+  track_count: number | null;
+  score: number;
+}
+
+export interface ReleaseTrack {
+  disc: number;
+  position: number;
+  title: string;
+  artist: string | null;
+  length_ms: number | null;
+  recording_id: string | null;
+}
+
+export interface ReleaseDetail {
+  source: "musicbrainz" | "discogs";
+  id: string;
+  title: string;
+  artist: string;
+  date: string | null;
+  label: string | null;
+  catalog_no: string | null;
+  genre: string | null;
+  style: string | null;
+  release_group_id: string | null;
+  disc_total: number;
+  tracks: ReleaseTrack[];
+}
+
+export interface TagSearchResponse {
+  artist: string;
+  album: string;
+  file_count: number;
+  candidates: ReleaseCandidate[];
+  discogs_enabled: boolean;
+  errors: string[];
+}
+
+export interface TagFieldChange {
+  field: TagField;
+  current: string | null;
+  proposed: string;
+}
+
+export interface TagPreviewFile {
+  path: string;
+  taggable: boolean;
+  reason: string | null;
+  matched: { disc: number; position: number; title: string; length_ms: number | null } | null;
+  duration_warning: boolean;
+  changes: TagFieldChange[];
+}
+
+export interface TagPreview {
+  release: ReleaseDetail;
+  files: TagPreviewFile[];
+  unmatched_tracks: number;
+}
+
+export interface TagApplyFile {
+  path: string;
+  set: Partial<Record<TagField, string>>;
+}
+
+export interface TagApplyResult {
+  operation_id: string;
+  applied: number;
+  skipped: number;
+  failed: number;
+  undo_available: boolean;
+  changed_paths: string[];
+  errors: string[];
+}
+
 export interface MovePreviewResult {
   destination_root: string;
   template: string;
@@ -973,6 +1064,18 @@ export const api = {
     backend.call<boolean>("cancel_move_to_library", { operationId: operationId ?? null }),
   undoMoveToLibrary: (operationId: string) =>
     backend.call<MoveExecuteResult>("undo_move_to_library", { operationId }),
+  taggerSearch: (paths: string[], artist?: string | null, album?: string | null) =>
+    backend.call<TagSearchResponse>("tagger_search", { pathsIn: paths, artist: artist ?? null, album: album ?? null }),
+  taggerRelease: (source: string, id: string) => backend.call<ReleaseDetail>("tagger_release", { source, id }),
+  taggerPreview: (paths: string[], release: ReleaseDetail) =>
+    backend.call<TagPreview>("tagger_preview", { pathsIn: paths, release }),
+  taggerApply: (files: TagApplyFile[], source: string | null, releaseId: string | null) =>
+    backend.call<TagApplyResult>("tagger_apply", { files, source, releaseId }),
+  taggerUndo: (operationId: string) => backend.call<TagApplyResult>("tagger_undo", { operationId }),
+  discogsTokenStatus: () => backend.call<boolean>("discogs_token_status"),
+  discogsTokenSet: (token: string) => backend.call<boolean>("discogs_token_set", { token }),
+  discogsTokenClear: () => backend.call<void>("discogs_token_clear"),
+  discogsTokenTest: () => backend.call<string>("discogs_token_test"),
   scanIncomingFolders: () => backend.call<IncomingScanResult>("scan_incoming_folders"),
   setIncomingFolders: (folders: string[]) => backend.call<string[]>("set_incoming_folders", { folders }),
   moveToRecycleBin: (pathsToTrash: string[]) =>
@@ -2085,6 +2188,16 @@ function createPreviewBackend(): Backend {
       recovery_needed: false,
     }),
     cancel_move_to_library: () => true,
+    tagger_search: (): TagSearchResponse => ({
+      artist: "", album: "", file_count: 0, candidates: [], discogs_enabled: false, errors: [],
+    }),
+    tagger_apply: (): TagApplyResult => ({
+      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [],
+    }),
+    tagger_undo: (): TagApplyResult => ({
+      operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [],
+    }),
+    discogs_token_status: () => false,
     undo_move_to_library: (): MoveExecuteResult => ({
       undo_available: true,
       operation_id: "preview-op",

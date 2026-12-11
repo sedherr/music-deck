@@ -5859,3 +5859,122 @@ input[type="range"].rd-slider:focus-visible {
   display: flex;
   justify-content: center;
 }
+
+/* ---------------------------------------------------------------- auto-tagger dialog (v0.5.7) */
+.tagger-modal {
+  width: min(860px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 48px));
+}
+.tagger-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+}
+.tagger-search {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+.tagger-list,
+.tagger-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tagger-cand {
+  display: grid;
+  grid-template-columns: 34px 62px 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 8px;
+  align-items: center;
+  text-align: left;
+  padding: 6px 8px;
+  border: 1px solid var(--active-border);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.tagger-cand:hover,
+.tagger-cand:focus-visible {
+  background: color-mix(in oklab, currentColor 8%, transparent);
+}
+.tagger-score {
+  grid-row: span 2;
+  font-weight: 600;
+  text-align: right;
+}
+.tagger-src {
+  grid-row: span 2;
+  font-size: 10px;
+  text-align: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.8;
+}
+.tagger-src-discogs {
+  color: #f0b86c;
+}
+.tagger-src-musicbrainz {
+  color: #c792ea;
+}
+.tagger-cand-meta {
+  font-size: 11.5px;
+  opacity: 0.7;
+}
+.tagger-release {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.tagger-file {
+  border: 1px solid var(--active-border);
+  border-radius: 5px;
+  padding: 6px 8px;
+}
+.tagger-file.is-off {
+  opacity: 0.55;
+}
+.tagger-file-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12.5px;
+}
+.tagger-fname {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tagger-match {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+.tagger-reason {
+  font-size: 11.5px;
+  color: #f0b86c;
+  margin: 2px 0 2px 24px;
+}
+.tagger-change {
+  display: grid;
+  grid-template-columns: 18px 130px minmax(0, 1fr) 14px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+  font-size: 12px;
+  padding-left: 6px;
+}
+.tagger-field {
+  opacity: 0.75;
+}
+.tagger-old {
+  opacity: 0.6;
+  text-decoration: line-through;
+  overflow-wrap: anywhere;
+}
+.tagger-new {
+  color: #79d8a6;
+  overflow-wrap: anywhere;
+}

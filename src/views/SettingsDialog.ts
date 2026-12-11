@@ -72,6 +72,8 @@ export class SettingsController {
   private stemStats: StemCacheStats | null = null;
   private aiReadiness: AiReadiness | null = null;
   private shellMenuStatus: ShellMenuStatus | null = null;
+  /** Whether a Discogs token is stored in the OS credential store (never the token itself). */
+  private discogsTokenSaved: boolean | null = null;
   private moveSources: string[] = [];
   private autoPreviewOnOpen = false;
   private moveDestRoot = "";
@@ -535,6 +537,13 @@ export class SettingsController {
         toast(`Could not list audio devices: ${e}`, "error");
       }
     } else if (tab === "library") {
+      void api
+        .discogsTokenStatus()
+        .then((saved) => {
+          this.discogsTokenSaved = saved;
+          if (this.dialog.open && this.activeTab === "library") this.renderBody();
+        })
+        .catch(() => {});
       try {
         this.shellMenuStatus = await api.getShellMenuStatus();
         if (this.dialog.open && this.activeTab === "library") this.renderBody();
@@ -581,10 +590,72 @@ export class SettingsController {
     if (!body) return;
     if (this.activeTab === "audio") this.renderAudio(body);
     else if (this.activeTab === "playback") this.renderPlayback(body);
-    else if (this.activeTab === "library") this.renderLibrary(body);
+    else if (this.activeTab === "library") {
+      this.renderLibrary(body);
+      this.appendTaggingSection(body);
+    }
     else if (this.activeTab === "shortcuts") this.renderShortcuts(body);
     else if (this.activeTab === "core") this.renderCore(body);
     else this.renderDiag(body);
+  }
+
+  /** Settings → Library → Tagging: Discogs personal access token (OS credential store). */
+  private appendTaggingSection(body: HTMLElement) {
+    const sec = document.createElement("div");
+    sec.className = "settings-section";
+    const saved = this.discogsTokenSaved;
+    sec.innerHTML = `
+      <h3>Tagging</h3>
+      <div class="settings-hint">Find Tags (right-click tracks, or Incoming → Find Tags…) looks up MusicBrainz, and Discogs when a token is set. Tags are edited in place; files are never renamed or moved.</div>
+      <label class="settings-field">
+        <span class="settings-label">Discogs personal access token</span>
+        <input type="password" id="set-discogs-token" class="settings-input" autocomplete="off" spellcheck="false"
+          placeholder="${saved ? "Saved in the system credential store (enter a new one to replace)" : "Paste your token"}" />
+        <span class="settings-hint">Stored in ${navigator.userAgent.includes("Mac") ? "the macOS Keychain" : "the system credential store"}, never in config.json. Status: ${
+          saved == null ? "checking…" : saved ? "saved" : "not set"
+        }.</span>
+      </label>
+      <div class="settings-row" style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="settings-btn" id="set-discogs-save">Save</button>
+        <button type="button" class="settings-btn" id="set-discogs-test" ${saved ? "" : "disabled"}>Test</button>
+        <button type="button" class="settings-btn" id="set-discogs-clear" ${saved ? "" : "disabled"}>Remove</button>
+        <button type="button" class="settings-btn" id="set-discogs-link">Get a token…</button>
+      </div>`;
+    body.append(sec);
+    const input = sec.querySelector<HTMLInputElement>("#set-discogs-token")!;
+    sec.querySelector("#set-discogs-save")?.addEventListener("click", async () => {
+      const token = input.value.trim();
+      if (!token) return toast("Paste a token first", "error");
+      try {
+        this.discogsTokenSaved = await api.discogsTokenSet(token);
+        input.value = "";
+        toast("Discogs token saved");
+      } catch (e) {
+        toast(String(e), "error");
+      }
+      this.renderBody();
+    });
+    sec.querySelector("#set-discogs-test")?.addEventListener("click", async () => {
+      try {
+        const user = await api.discogsTokenTest();
+        toast(`Discogs token works (signed in as ${user})`);
+      } catch (e) {
+        toast(`Discogs test failed: ${e}`, "error");
+      }
+    });
+    sec.querySelector("#set-discogs-clear")?.addEventListener("click", async () => {
+      try {
+        await api.discogsTokenClear();
+        this.discogsTokenSaved = false;
+        toast("Discogs token removed");
+      } catch (e) {
+        toast(String(e), "error");
+      }
+      this.renderBody();
+    });
+    sec.querySelector("#set-discogs-link")?.addEventListener("click", () => {
+      void api.openExternalUrl("https://www.discogs.com/settings/developers").catch((e) => toast(String(e), "error"));
+    });
   }
 
   private renderAudio(body: HTMLElement) {
