@@ -20,30 +20,34 @@ const ROOT = new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "
 const RUST = join(ROOT, "src-tauri", "src");
 const COMMANDS_TS = join(ROOT, "src", "commands.ts");
 
-/** Places where the TS type is deliberately narrower than the Rust one. Key: `cmd.arg`,
- *  `cmd.ret` or `event:channel`; value: the canonical TS type allowed there. */
+/** Places where the TS type is deliberately narrower than the Rust one, or is not the generated
+ *  binding of the same name. Key: `cmd.arg`, `cmd.ret` or `event:channel`; value: the canonical
+ *  Rust and TS types expected there. Both must match, so a change on either side fails. */
 const REFINEMENTS = {
   // Rust takes a mip level 0..=2 as u8.
-  "load_cover_atlas.mip": "0|1|2|null",
+  "load_cover_atlas.mip": { rust: "null|number", ts: "0|1|2|null" },
   // Missing fields are filled by RadioParams' container-level #[serde(default)].
-  "radio_start.params": "Partial<RadioParams>|null",
+  "radio_start.params": { rust: "RadioParams|null", ts: "Partial<RadioParams>|null" },
   // 0..5 star rating; `Stars` is `number`, named for readers.
-  "rate_track.stars": "Stars|null",
+  "rate_track.stars": { rust: "null|number", ts: "Stars|null" },
   // Rust fills absent fields from AppConfig::default() (container #[serde(default)]).
-  "save_app_config.config": "Partial<AppConfig>",
+  "save_app_config.config": { rust: "AppConfig", ts: "Partial<AppConfig>" },
   // music-core responses passed through unchanged; checked by hand against music-core (§16).
-  "search_loops.ret": "{count:number;loops:LoopSearchItem[];status:string}",
-  "request_stems.body": "Record<string,unknown>",
-  "request_stems.ret": "StemJobResponse",
-  "get_stem_job.ret": "StemJobResponse",
-  "core_sync.ret": "unknown",
-  "core_health.ret": "CoreHealth",
-  "core_enrich_delta.ret": "CoreEnrichTriggerResponse",
-  "list_scenes.ret": "Record<string,unknown>[]",
+  "search_loops.ret": { rust: "JsonValue", ts: "{count:number;loops:LoopSearchItem[];status:string}" },
+  "request_stems.body": { rust: "JsonValue", ts: "Record<string,unknown>" },
+  "request_stems.ret": { rust: "JsonValue", ts: "StemJobResponse" },
+  "get_stem_job.ret": { rust: "JsonValue", ts: "StemJobResponse" },
+  "core_sync.ret": { rust: "JsonValue", ts: "unknown" },
+  "core_health.ret": { rust: "JsonValue", ts: "CoreHealth" },
+  "core_enrich_delta.ret": { rust: "JsonValue", ts: "CoreEnrichTriggerResponse" },
+  "list_scenes.ret": { rust: "JsonValue[]", ts: "Record<string,unknown>[]" },
   // Hotkeys and the OS media controls only ever send these three.
-  "event:audio://media-key": '"next"|"previous"|"toggle"',
-  "event:core://event": "unknown",
-  "event:core://sync": "unknown",
+  "event:audio://media-key": { rust: "string", ts: '"next"|"previous"|"toggle"' },
+  "event:core://event": { rust: "JsonValue", ts: "unknown" },
+  "event:core://sync": { rust: "JsonValue", ts: "unknown" },
+  // api.ts derives these from the binding (Omit<…Wire> & {…}) to type its JSON pass-through fields.
+  "get_diagnostics.ret": { rust: "Diagnostics", ts: "Diagnostics" },
+  "list_roulette_packs.ret": { rust: "RoulettePackSummary[]", ts: "RoulettePackSummary[]" },
 };
 
 const EXTRACTORS = /^(?:tauri::)?(?:State<.*>|AppHandle(?:<.*>)?|Window(?:<.*>)?|WebviewWindow(?:<.*>)?|ipc::Request<.*>|Request<.*>|ipc::Channel<.*>|Channel<.*>)$/;
@@ -136,8 +140,74 @@ const union = (...ts) => [...new Set(ts.flatMap((t) => splitTop(t, "|")))].sort(
 
 // ---------------------------------------------------------------------------- Rust side
 
+/** Rust source → { code, bare }, both the same length as `s` with newlines kept:
+ *  `code` has comments and `#[cfg(test)] mod … { … }` blocks blanked; `bare` also has string
+ *  and char literal contents blanked (for brace matching and call searches). */
+function scrubRust(s) {
+  const code = s.split("");
+  const bare = s.split("");
+  const blank = (arr, a, b) => {
+    for (let k = a; k < b; k++) if (arr[k] !== "\n") arr[k] = " ";
+  };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "/" && s[i + 1] === "/") {
+      const end = s.indexOf("\n", i) === -1 ? s.length : s.indexOf("\n", i);
+      blank(code, i, end), blank(bare, i, end);
+      i = end;
+    } else if (c === "/" && s[i + 1] === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < s.length && depth) {
+        if (s[j] === "/" && s[j + 1] === "*") (depth++, (j += 2));
+        else if (s[j] === "*" && s[j + 1] === "/") (depth--, (j += 2));
+        else j++;
+      }
+      blank(code, i, j), blank(bare, i, j);
+      i = j;
+    } else if ((c === "r" || (c === "b" && s[i + 1] === "r")) && /^b?r#*"/.test(s.slice(i, i + 260)) && !/\w/.test(s[i - 1] ?? "")) {
+      const m = /^b?r(#*)"/.exec(s.slice(i));
+      const close = '"' + m[1];
+      const end = s.indexOf(close, i + m[0].length);
+      const stop = end === -1 ? s.length : end + close.length;
+      blank(bare, i + m[0].length, stop - close.length);
+      i = stop;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') j += s[j] === "\\" ? 2 : 1;
+      blank(bare, i + 1, j);
+      i = j + 1;
+    } else if (c === "'") {
+      // char literal ('x', '\n', '\u{..}') vs lifetime ('a)
+      const m = /^'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'/.exec(s.slice(i, i + 12));
+      if (m) {
+        blank(bare, i + 1, i + m[0].length - 1);
+        i += m[0].length;
+      } else i++;
+    } else i++;
+  }
+  // Test modules: blank from the attribute to the module's closing brace.
+  const b = bare.join("");
+  for (const m of b.matchAll(/#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{/g)) {
+    let depth = 1;
+    let j = m.index + m[0].length;
+    while (j < b.length && depth) {
+      if (b[j] === "{") depth++;
+      else if (b[j] === "}") depth--;
+      j++;
+    }
+    blank(code, m.index, j), blank(bare, m.index, j);
+  }
+  return { code: code.join(""), bare: bare.join("") };
+}
+
 function readRust() {
-  const files = rustFiles(RUST).map((p) => ({ p, s: readFileSync(p, "utf8").replace(/\r\n/g, "\n") }));
+  const files = rustFiles(RUST).map((p) => {
+    const raw = readFileSync(p, "utf8").replace(/\r\n/g, "\n");
+    const { code, bare } = scrubRust(raw);
+    return { p, s: code, bare };
+  });
   const main = files.find((f) => f.p.endsWith(join("src", "main.rs"))).s;
   const list = /generate_handler!\s*\[([\s\S]*?)\]/.exec(main);
   if (!list) throw new Error("generate_handler! not found in main.rs");
@@ -191,18 +261,20 @@ function readRust() {
     events.set(m[3], { ts: rustToTs(m[2]), konst: m[1] });
   }
   // Events go out only through EmitEvent::emit_event; a raw emit bypasses the payload type.
-  for (const { p, s } of files) {
+  // Comments, string contents and test modules are blanked in `bare`; method and UFCS calls
+  // (`Emitter::emit(&app, …)`) both count.
+  for (const { p, bare } of files) {
     if (p === ev.p) continue;
-    const code = s.split(/#\[cfg\(test\)\]\s*\nmod /)[0];
-    for (const m of code.matchAll(/\.emit(?:_to|_filter|_str|_str_to)?\s*\(/g)) {
-      const line = code.slice(0, m.index).split("\n").length;
-      problems.push(`${relative(ROOT, p)}:${line}: raw .emit( — use app.emit_event(ipc_events::CHANNEL, &payload)`);
+    for (const m of bare.matchAll(/(?:\.\s*|\bEmitter\s*::\s*)emit(?:_to|_filter|_str|_str_to)?\s*(?:::\s*<[^>]*>\s*)?\(/g)) {
+      const line = bare.slice(0, m.index).split("\n").length;
+      problems.push(`${relative(ROOT, p)}:${line}: raw emit — use app.emit_event(ipc_events::CHANNEL, &payload)`);
     }
   }
   return { commands, events, problems };
 }
 
-const camel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+// Tauri renames with heck's lowerCamelCase, which drops leading underscores (`_paths` → `paths`).
+const camel = (s) => s.replace(/^_+/, "").replace(/_+([a-z0-9])/g, (_, c) => c.toUpperCase());
 
 // ------------------------------------------------------------------------------ TS side
 
@@ -257,7 +329,33 @@ function readTs() {
   }
   const events = new Map();
   for (const m of find("EventMap")?.members ?? []) events.set(m.name.getText(sf).replace(/^"|"$/g, ""), canonTs(m.type, sf));
-  return { commands, events };
+  // Where each type name used in commands.ts comes from: an import's module, or "local".
+  const origin = new Map();
+  for (const s of sf.statements) {
+    if (ts.isImportDeclaration(s)) {
+      const from = s.moduleSpecifier.text;
+      const nb = s.importClause?.namedBindings;
+      if (nb && ts.isNamedImports(nb)) for (const e of nb.elements) origin.set(e.name.text, { from, imported: (e.propertyName ?? e.name).text });
+    } else if ((ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s)) && !["Commands", "EventMap"].includes(s.name.text)) {
+      origin.set(s.name.text, { from: "local" });
+    }
+  }
+  return { commands, events, origin };
+}
+
+const TS_BUILTINS = new Set(["Record", "Partial", "Array", "Omit", "Pick", "Readonly", "ArrayBuffer"]);
+
+/** Type names in a canonical TS string that are not the generated binding of the same name
+ *  (imported from elsewhere, renamed, declared in commands.ts, or not imported at all). */
+function notFromBindings(tsTs, origin) {
+  const bad = [];
+  for (const [id] of tsTs.replace(/"[^"]*"/g, "").matchAll(/\b[A-Z]\w*/g)) {
+    if (TS_BUILTINS.has(id)) continue;
+    const o = origin.get(id);
+    const ok = o && o.imported === id && (o.from === `./bindings/${id}` || o.from === `./bindings/serde_json/${id}`);
+    if (!ok) bad.push(`${id} (${o ? (o.from === "local" ? "declared in commands.ts" : `from ${o.from}`) : "not imported"})`);
+  }
+  return [...new Set(bad)];
 }
 
 // -------------------------------------------------------------------------------- compare
@@ -280,10 +378,18 @@ if (process.argv.includes("--draft")) {
 const tsSide = readTs();
 const problems = [...rust.problems];
 const used = new Set();
+/** A slot matches when both sides agree and every TS type name is its generated binding, or
+ *  when REFINEMENTS lists exactly this pair (so a Rust-side change still fails the check). */
 const allowed = (key, rustTs, tsTs) => {
-  if (rustTs === tsTs) return true;
-  if (REFINEMENTS[key] === tsTs) return used.add(key);
-  return false;
+  const r = REFINEMENTS[key];
+  if (r && r.rust === rustTs && r.ts === tsTs) return used.add(key);
+  if (rustTs !== tsTs) return false;
+  const bad = notFromBindings(tsTs, tsSide.origin);
+  if (bad.length) {
+    problems.push(`${key}: ${bad.join(", ")} is not the generated binding; import it from ./bindings/ or list the slot in REFINEMENTS`);
+    return true; // reported above; don't also report a type mismatch
+  }
+  return true;
 };
 
 for (const [name, r] of rust.commands) {

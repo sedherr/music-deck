@@ -261,6 +261,59 @@ const NARROWED: &[Narrowed] = &[
 
 /// The statement starting at `at`: up to the first `;` outside braces, or the close of a block
 /// opened before it (an `fn` body).
+/// `src` without its `#[cfg(test)] mod name { … }` blocks, wherever they sit in the file
+/// (a test module can be followed by more production code). Braces inside string and char
+/// literals are skipped.
+fn drop_test_mods(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        let after = &rest[at + "#[cfg(test)]".len()..];
+        let head = after.trim_start();
+        let is_mod = head.starts_with("mod ") || head.starts_with("pub mod ");
+        let open = after.find('{');
+        let (true, Some(open)) = (is_mod, open) else {
+            out.push_str(&rest[..at + "#[cfg(test)]".len()]);
+            rest = after;
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        let body = &after[open + 1..];
+        let (mut depth, mut in_str, mut esc) = (1i32, false, false);
+        let mut end = body.len();
+        let bytes = body.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'\'' && j + 2 < bytes.len() && bytes[j + 2] == b'\'' {
+                j += 2; // char literal such as '{' or '"'
+            } else if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = j + 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        rest = &body[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn statement(src: &str) -> &str {
     let mut depth = 0i32;
     for (j, c) in src.char_indices() {
@@ -283,7 +336,7 @@ fn statement(src: &str) -> &str {
 fn produced_literals((file, region, prefix): &Producer) -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
     let full = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-    let src = full.split("#[cfg(test)]\nmod ").next().unwrap(); // drop the test module
+    let src = &*drop_test_mods(&full);
     let regions: Vec<&str> = if region.is_empty() {
         vec![src]
     } else {
