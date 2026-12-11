@@ -48,7 +48,7 @@ These are the traps a mechanical split would fall into:
 | 9 | `commands.rs` (3.4k) → `commands/` by its existing section banners | High | Low–Med | **Done** |
 | 10 | `main.ts` (1.6k) → transport bar / search modules | High | Med | Later; see §9 for the import-time trap |
 | 11 | `LibraryView.ts` (3.5k) → VirtualList, context menu, drag, Incoming, cascade | High | Med | VirtualList + columns **done**; rest after a `LibraryModel` (§9) |
-| 12 | Path-key normalisation implemented 6× in TS, 3× in Rust (two real bugs, §9) | High | Med | Next, after v0.5.7 merges; ask first |
+| 12 | Path-key normalisation implemented 6× in TS, 3× in Rust (two real bugs, §9) | High | Med | **Done** (§10) |
 | 13 | `store.ts` (1k) → queue/transport, session persistence, toast | Med | Med | `toast.ts` **done**; queue only after a playback state machine (§9) |
 | 14 | `file_ops.rs` (3k) → `file_ops/` (naming, dedupe, sizing, execute, undo) | Med | **High** | Ask first (move path) |
 | 15 | `SettingsDialog.ts` (2k): Move preview/progress lives in a settings dialog | Med | Med | Proposed (move UI) |
@@ -327,7 +327,7 @@ Its findings were re-checked here before acting.
   `loadPureModule` links relative imports), and the lazy preview backend (#8). The preview
   backend is now a separate 25.7 kB chunk; it still ships in `dist` but Tauri never loads it.
 
-### Pre-existing bugs it surfaced (verified here, not fixed)
+### Pre-existing bugs it surfaced (verified here; the first two are fixed in §10)
 - `tagOps.tagPathKey("\\?\UNC\NAS\Share\A.flac")` returns `UNC\NAS\Share\A.flac`, which
   never equals `\\nas\share\a.flac`. So the Find Tags "currently playing" check misses NAS paths
   that arrive in extended form.
@@ -362,3 +362,42 @@ Its findings were re-checked here before acting.
 7. **`file_ops.rs` (#14)**: leave as one file (agreed). Clippy gate after triaging the 44
    diagnostics. Optional `.gitattributes` (`* text=auto eol=lf`): its renormalisation touches
    every working copy, so it needs your call.
+
+## 10. Path keys unified (2026-12-11)
+
+**One key, two mirrors, one fixture.** `paths::compare_key` (Rust) and `pathKey()` in
+`src/pathKey.ts` (TS) are the only path comparison keys. Format: `d:/music/a.flac`,
+`//nas/share/a.flac`, `/home/u/A.flac`. `/` separators, no `\\?\`, no trailing separator,
+`.`/`..` resolved. Windows-shaped paths fold case with full Unicode; POSIX paths stay
+case-sensitive. `src-tauri/fixtures/path-keys.json` holds 20 rows. `cargo test` checks the rows
+for its OS and `node --test` checks all of them, so a change to either side that isn't mirrored
+fails CI.
+
+**Why not Rust-emitted `path_key` fields (Gemini's suggestion):** the key is a pure string
+function, so a shared fixture proves parity without adding ~1 MB to `list_tracks` (18k tracks).
+Rust still owns the *identity* key (`paths::identity_key`: junctions, symlinks, 8.3 names), which
+TS cannot compute and does not need for UI lookups.
+
+**What changed:**
+- Rust: `normalize_compare_key` and `is_inside` fold Unicode case (were ASCII-only).
+  Unicode-equal is a strict superset of ASCII-equal, so the forbidden-root denylist can only
+  catch more, and the allowlists only admit names NTFS already treats as the same.
+  `catalog::normalize_key` was removed; `path_index`, playlist relinking, Incoming scan and the
+  recycle bin now use `compare_key`. On macOS/Linux these keys are now case-sensitive, which is
+  correct (`normalize_key` lowercased them).
+- TS: `pathKey` / `parentKey` / `samePath` replace `store.normalizePathKey`,
+  `tagOps.tagPathKey`, `moveOps.parentDir` and the inline `toLowerCase()` compares in
+  LibraryView, SettingsDialog, OnboardingModal and SampleJarView. A regression test forbids the
+  old helpers from coming back.
+- Fixes: Find Tags now recognises the playing file when it arrives as `\\?\UNC\…`. Move
+  companions group correctly across `\\?\` / case / separator forms. Accented folder names
+  match on Windows.
+
+**Deliberately unchanged:** `commands::shell::norm_match_path` is the material hashed into
+`ext:<blake3>` ids, which saved sessions persist. It is marked FROZEN, and a golden test pins
+its output. Keys are never persisted and never sent back to Rust as file locators; the UI keeps
+sending raw paths.
+
+**Not verified here:** the macOS/Linux runs of the new Rust tests (traced by hand; CI covers
+them). No test literals differ only by case, so the POSIX case-sensitivity change should not
+affect existing tests.
