@@ -58,7 +58,7 @@ These are the traps a mechanical split would fall into:
 | 19 | Regression slices pass vacuously when a marker is renamed (red-team) | High | None | **Done** (`sliceBetween`) |
 | 20 | `[readonly-archive]` passes a whole file on one `assert_writable`; misses copy/hard_link/OpenOptions (red-team) | High | Low | **Done** (per-function rule, mutation-checked) |
 | 21 | Binary-only rustc warnings invisible to `npm run check` / CI (red-team) | High | None | **Done** (`check-rust-warnings.mjs`) |
-| 22 | Hand-synced IPC types in `api.ts` (~675 lines) drift from Rust (red-team) | High | Med | Proposed: `specta`/`ts-rs` |
+| 22 | Hand-synced IPC types in `api.ts` (~675 lines) drift from Rust (red-team) | High | Med | **Planned:** `ts-rs` + checked command map, see [`ipc-types-plan.md`](ipc-types-plan.md) |
 | 23 | `Result<T, String>` errors matched by English substrings in the UI (red-team) | Med | Med | Proposed: `{ code, message }` |
 
 ## 2. Oversized modules: proposed split lines
