@@ -68,6 +68,118 @@ pub struct MovePreviewResult {
     #[serde(default)]
     pub upgrade_count: usize,
     pub total_bytes: u64,
+    /// Free bytes available to this user on the destination volume (`None` if unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    /// True when every ready source sits on the destination volume. Moves stage-copy one file
+    /// at a time and delete the source after verifying, so only the largest file needs headroom.
+    #[serde(default)]
+    pub same_volume: bool,
+    /// Bytes the destination must have free for the ready set (see `same_volume`).
+    #[serde(default)]
+    pub required_bytes: u64,
+    /// Pre-flight warning when `required_bytes` (+ headroom) exceeds `free_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_warning: Option<String>,
+}
+
+/// Safety headroom kept free on the destination beyond the bytes a move needs.
+pub const FREE_SPACE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+fn fmt_gib(bytes: u64) -> String {
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 10.0 {
+        format!("{gib:.0} GB")
+    } else if gib >= 0.1 {
+        format!("{gib:.1} GB")
+    } else {
+        format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Returns a warning when `required` bytes plus headroom do not fit into `free` bytes.
+pub fn free_space_warning(required: u64, free: Option<u64>) -> Option<String> {
+    let free = free?;
+    if required == 0 || required.saturating_add(FREE_SPACE_HEADROOM_BYTES) <= free {
+        return None;
+    }
+    Some(format!(
+        "Not enough free space on the destination drive: needs {} (plus {} headroom), {} free",
+        fmt_gib(required),
+        fmt_gib(FREE_SPACE_HEADROOM_BYTES),
+        fmt_gib(free)
+    ))
+}
+
+/// Nearest existing ancestor of `path` (the ingest root may not exist yet).
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Free bytes available to the caller on the volume holding `path`.
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = existing_ancestor(path)?;
+    let mut s = dir.to_string_lossy().to_string();
+    if !s.ends_with('\\') {
+        s.push('\\');
+    }
+    let mut free: u64 = 0;
+    // SAFETY: valid NUL-terminated wide string; out-pointer lives for the call.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(s), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(unix)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = existing_ancestor(path)?;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `st` is a properly sized out-parameter.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Opaque volume identity for `path` (nearest existing ancestor), used to detect same-volume moves.
+#[cfg(windows)]
+fn volume_key(path: &Path) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let dir = existing_ancestor(path)?;
+    let mut buf = [0u16; 1024];
+    // SAFETY: buffer is writable and sized; input is a valid wide string.
+    unsafe { GetVolumePathNameW(&HSTRING::from(dir.as_os_str()), &mut buf) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(paths::display_path(&String::from_utf16_lossy(&buf[..len])).to_lowercase())
+}
+
+#[cfg(unix)]
+fn volume_key(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = existing_ancestor(path)?;
+    fs::metadata(dir).ok().map(|m| m.dev().to_string())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn volume_key(_path: &Path) -> Option<String> {
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -990,6 +1102,26 @@ pub fn preview_move_with_catalog(
         .map(|i| i.size_bytes)
         .sum();
 
+    // Pre-flight free-space check (advisory; the move itself still fails safely per file).
+    let free_bytes = available_space(&dest_root_unc);
+    let dest_volume = volume_key(&dest_root_unc);
+    let same_volume = dest_volume.is_some()
+        && items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .all(|i| volume_key(&paths::to_unc_path(&i.source)) == dest_volume);
+    let required_bytes = if same_volume {
+        items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| i.size_bytes)
+            .max()
+            .unwrap_or(0)
+    } else {
+        total_bytes
+    };
+    let space_warning = free_space_warning(required_bytes, free_bytes);
+
     Ok(MovePreviewResult {
         destination_root: dest_root_clean,
         template: tpl,
@@ -1000,6 +1132,10 @@ pub fn preview_move_with_catalog(
         duplicate_count,
         upgrade_count,
         total_bytes,
+        free_bytes,
+        same_volume,
+        required_bytes,
+        space_warning,
     })
 }
 
@@ -2249,6 +2385,37 @@ mod tests {
         assert!(album.join("album.cue").exists());
         assert!(a1.exists() && a2.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn free_space_warning_respects_headroom_and_preview_reports_space() {
+        let gib = 1024 * 1024 * 1024u64;
+        assert_eq!(free_space_warning(gib, None), None, "unknown free space never warns");
+        assert_eq!(free_space_warning(0, Some(0)), None);
+        assert_eq!(free_space_warning(gib, Some(10 * gib)), None);
+        let w = free_space_warning(5 * gib, Some(2 * gib)).unwrap();
+        assert!(w.contains("5.0 GB") && w.contains("2.0 GB"), "{w}");
+        // Fits exactly, but not with headroom.
+        assert!(free_space_warning(gib, Some(gib + 1)).is_some());
+
+        let root = test_root("free_space");
+        let src = root.join("Src");
+        let ingest = root.join("Ingest").join("NotYetCreated");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.flac"), vec![0u8; 4096]).unwrap();
+        fs::write(src.join("b.flac"), vec![0u8; 1024]).unwrap();
+        assert!(available_space(&ingest).is_some_and(|b| b > 0));
+        let prev = preview_move(
+            &[src.to_string_lossy().to_string()],
+            &ingest.to_string_lossy(),
+            "{filename}",
+        )
+        .unwrap();
+        assert!(prev.free_bytes.is_some());
+        assert!(prev.same_volume, "temp src and ingest share a volume");
+        assert_eq!(prev.required_bytes, 4096, "same volume needs only the largest file");
+        assert_eq!(prev.space_warning, None);
         let _ = fs::remove_dir_all(&root);
     }
 

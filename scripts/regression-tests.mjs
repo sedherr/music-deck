@@ -340,3 +340,16 @@ test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack a
   const main = read("src/main.ts");
   assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
 });
+
+test("v0.5.7 free-space pre-flight: same-volume needs the largest file, cross-volume the total", async () => {
+  const { moveSpaceShortfall, FREE_SPACE_HEADROOM_BYTES: H } = await loadPureModule("src/moveOps.ts");
+  const GB = 1024 ** 3;
+  assert.equal(moveSpaceShortfall([GB, GB], null, false), null, "unknown free space never warns");
+  assert.equal(moveSpaceShortfall([], 0, false), null);
+  assert.deepEqual(moveSpaceShortfall([GB, GB], 1.5 * GB, false), { requiredBytes: 2 * GB, freeBytes: 1.5 * GB });
+  assert.equal(moveSpaceShortfall([GB, GB], 1.5 * GB, true), null, "same volume: one file at a time");
+  assert.ok(moveSpaceShortfall([GB], GB + H - 1, true), "headroom is enforced");
+  const rs = read("src-tauri/src/file_ops.rs");
+  assert.match(rs, new RegExp(`FREE_SPACE_HEADROOM_BYTES: u64 = 256 \\* 1024 \\* 1024`), "TS/Rust headroom must match");
+  assert.equal(H, 256 * 1024 * 1024);
+});

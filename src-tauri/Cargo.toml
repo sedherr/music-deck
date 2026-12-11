@@ -59,6 +59,7 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 cpal = "0.15"
+libc = "0.2"
 souvlaki = "0.7"
 
 [profile.release]

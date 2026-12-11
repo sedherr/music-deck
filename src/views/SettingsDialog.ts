@@ -18,6 +18,7 @@ import {
   type Track,
 } from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
+import { FREE_SPACE_HEADROOM_BYTES, moveSpaceShortfall } from "../moveOps";
 import {
   eventToChord,
   findConflicts,
@@ -740,6 +741,13 @@ export class SettingsController {
     const moveGroups = mp ? this.groupMovePreview(mp) : [];
     const selectedReadyCount = moveGroups.reduce((acc, g) => acc + g.selectedReady.length, 0);
     const selectedBytes = moveGroups.reduce((acc, g) => acc + g.selectedBytes, 0);
+    const spaceShortfall = mp
+      ? moveSpaceShortfall(
+          moveGroups.flatMap((g) => g.selectedReady.map((i) => i.size_bytes)),
+          mp.free_bytes,
+          Boolean(mp.same_volume),
+        )
+      : null;
     const totalIssues = mp ? mp.conflict_count + mp.blocked_count : 0;
     const totalDups = mp?.duplicate_count ?? 0;
     const totalUpgrades = mp?.upgrade_count ?? 0;
@@ -835,6 +843,11 @@ export class SettingsController {
                      ${mp.conflict_count ? `<span class="move-badge-warn">${mp.conflict_count} conflict (skipped)</span>` : ""}
                      ${mp.blocked_count ? `<span class="move-badge-err">${mp.blocked_count} protected (blocked)</span>` : ""}
                    </div>
+                   ${
+                     spaceShortfall
+                       ? `<div class="move-space-warning" role="alert">Not enough free space on the destination drive: this move needs ${fmtBytes(spaceShortfall.requiredBytes)} (plus ${fmtBytes(FREE_SPACE_HEADROOM_BYTES)} headroom) but only ${fmtBytes(spaceShortfall.freeBytes)} is free. Uncheck some files or free up space first.</div>`
+                       : ""
+                   }
                    ${
                      totalIssues > 0 || totalDups > 0 || totalUpgrades > 0
                        ? `<div class="move-filter-row">

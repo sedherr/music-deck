@@ -2703,6 +2703,15 @@ kbd {
 .move-badge-up {
   color: #79d8a6;
 }
+.move-space-warning {
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #f07a7a;
+  background: color-mix(in oklab, #f07a7a 12%, transparent);
+  border: 1px solid color-mix(in oklab, #f07a7a 35%, transparent);
+}
 .move-pill-tag {
   font-size: 10px;
   font-family: var(--font-sans, system-ui, sans-serif);

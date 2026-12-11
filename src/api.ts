@@ -396,6 +396,12 @@ export interface MovePreviewResult {
   duplicate_count?: number;
   upgrade_count?: number;
   total_bytes: number;
+  /** Free bytes on the destination volume, when the OS reports it. */
+  free_bytes?: number | null;
+  /** All ready sources already live on the destination volume. */
+  same_volume?: boolean;
+  required_bytes?: number;
+  space_warning?: string | null;
 }
 
 export interface ApprovedMovePair {

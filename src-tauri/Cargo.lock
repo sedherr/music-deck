@@ -2827,6 +2827,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures-util",
  "image",
+ "libc",
  "lofty",
  "parquet",
  "reqwest 0.12.28",
