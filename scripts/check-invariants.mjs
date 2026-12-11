@@ -25,6 +25,9 @@ function walk(dir, exts) {
   return out;
 }
 
+// Normalised to LF so multi-line patterns behave the same on `core.autocrlf=true` checkouts.
+const readText = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
 function stripJsComments(code) {
   return code
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -76,7 +79,7 @@ const forbiddenAudioPatterns = [
 
 for (const file of [...walk(path.join(root, "src"), [".ts", ".tsx", ".js"]), path.join(root, "index.html")]) {
   if (!fs.existsSync(file)) continue;
-  const raw = fs.readFileSync(file, "utf8");
+  const raw = readText(file);
   const stripped = file.endsWith(".html") ? stripHtmlComments(raw) : stripJsComments(raw);
   const rel = path.relative(root, file);
   for (const { name, re } of forbiddenAudioPatterns) {
@@ -89,7 +92,7 @@ for (const file of [...walk(path.join(root, "src"), [".ts", ".tsx", ".js"]), pat
 // 2. Single-Writer SQLite Rule: catalog.sqlite strictly read-only, telemetry.sqlite WAL + assert_writable.
 const catalogPath = path.join(root, "src-tauri", "src", "db", "catalog.rs");
 if (fs.existsSync(catalogPath)) {
-  const catalogSrc = stripRustCommentsAndTests(fs.readFileSync(catalogPath, "utf8"));
+  const catalogSrc = stripRustCommentsAndTests(readText(catalogPath));
   if (!catalogSrc.includes("SQLITE_OPEN_READ_ONLY")) {
     failures.push("[sqlite-readonly] src-tauri/src/db/catalog.rs must open catalog.sqlite with SQLITE_OPEN_READ_ONLY.");
   }
@@ -103,7 +106,7 @@ if (fs.existsSync(catalogPath)) {
 
 const telemetryPath = path.join(root, "src-tauri", "src", "db", "telemetry.rs");
 if (fs.existsSync(telemetryPath)) {
-  const telemetrySrc = stripRustCommentsAndTests(fs.readFileSync(telemetryPath, "utf8"));
+  const telemetrySrc = stripRustCommentsAndTests(readText(telemetryPath));
   if (!telemetrySrc.includes("paths::assert_writable")) {
     failures.push("[sqlite-wal] src-tauri/src/db/telemetry.rs must guard writes with paths::assert_writable.");
   }
@@ -112,27 +115,73 @@ if (fs.existsSync(telemetryPath)) {
   }
 }
 
-// 3. Read-Only Media Archive Guard: no unguarded fs writes/deletes/renames in Rust backend.
+// 3. Read-Only Media Archive Guard: every Rust fs write/delete/rename/copy/link (and every
+// OpenOptions write flag) must be guarded *in its own function*: that function calls
+// paths::assert_writable / assert_tag_writable / assert_move_destination, or calls a same-file
+// helper that does, or it is a private helper whose every call site is in such a function.
+// (The old file-level `includes("assert_writable")` let any new unguarded write pass once a
+// file had one guard anywhere; red-team 2026-12-11.)
 const fsWritePatterns = [
-  { name: "File::create", re: /\bFile::create\s*\(/ },
-  { name: "fs::write", re: /\bfs::write\s*\(/ },
-  { name: "fs::remove_file", re: /\bfs::remove_file\s*\(/ },
-  { name: "fs::remove_dir", re: /\bfs::remove_dir(?:_all)?\s*\(/ },
-  { name: "fs::rename", re: /\bfs::rename\s*\(/ },
+  { name: "File::create", re: /\bFile::create\s*\(/g },
+  { name: "fs::write", re: /\bfs::write\s*\(/g },
+  { name: "fs::remove_file", re: /\bfs::remove_file\s*\(/g },
+  { name: "fs::remove_dir", re: /\bfs::remove_dir(?:_all)?\s*\(/g },
+  { name: "fs::rename", re: /\bfs::rename\s*\(/g },
+  { name: "fs::copy", re: /\bfs::copy\s*\(/g },
+  { name: "fs::hard_link", re: /\bfs::hard_link\s*\(/g },
+  { name: "OpenOptions write flag", re: /\.(?:write|append|create|create_new|truncate)\s*\(\s*true\s*\)/g },
 ];
+const GUARD_RE = /\bassert_(?:writable|tag_writable|move_destination)\s*\(/;
+
+/** Every `fn` with a body: name, whether it is `pub`, and its brace-balanced body span. */
+function rustFns(src) {
+  const out = [];
+  const re = /^[ \t]*((?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*)fn\s+(\w+)[^{;]*\{/gm;
+  for (let m = re.exec(src); m; m = re.exec(src)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = open;
+    for (; i < src.length; i++) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}" && --depth === 0) break;
+    }
+    out.push({ name: m[2], isPub: /\bpub\b/.test(m[1]), start: open, end: i, body: src.slice(open, i + 1) });
+  }
+  return out;
+}
+
+/** Innermost fn whose body contains `idx`. */
+const fnAt = (fns, idx) =>
+  fns.filter((f) => f.start <= idx && idx <= f.end).sort((a, b) => b.start - a.start)[0] ?? null;
+const callRe = (name, flags = "") => new RegExp(`\\b${name}\\s*\\(`, flags);
 
 for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (rel.endsWith("invariants_test.rs")) continue;
   // `foo/tests.rs` files are `#[cfg(test)] mod tests;` modules (checked below).
   if (rel.endsWith("/tests.rs")) continue;
-  const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+  const src = stripRustCommentsAndTests(readText(file));
   if (src.includes("paths::assert_move_destination") && !rel.endsWith("/file_ops.rs")) {
     failures.push(`[move-only] Additive media publication is restricted to file_ops.rs: ${rel}`);
   }
+  const fns = rustFns(src);
+  const selfGuarded = fns.filter((f) => GUARD_RE.test(f.body)).map((f) => f.name);
+  // Guarded directly, or through a same-file helper that guards (e.g. prepare_journal_dir).
+  const guarded = (f) => selfGuarded.includes(f.name) || selfGuarded.some((n) => callRe(n).test(f.body));
+  // A private helper is covered when every same-file call site sits in a guarded fn.
+  const callersGuarded = (f) => {
+    if (f.isPub) return false;
+    const callers = [...src.matchAll(callRe(f.name, "g"))].map((m) => fnAt(fns, m.index)).filter((c) => c && c !== f);
+    return callers.length > 0 && callers.every(guarded);
+  };
   for (const { name, re } of fsWritePatterns) {
-    if (re.test(src) && !src.includes("assert_writable")) {
-      failures.push(`[readonly-archive] Unguarded ${name} in ${rel}. Validate target with paths::assert_writable first.`);
+    for (const m of src.matchAll(re)) {
+      const f = fnAt(fns, m.index);
+      if (f && (guarded(f) || callersGuarded(f))) continue;
+      failures.push(
+        `[readonly-archive] Unguarded ${name} in ${rel} (fn ${f?.name ?? "<top level>"}). Validate the target with ` +
+          "paths::assert_writable / assert_tag_writable / assert_move_destination in that fn or in every caller.",
+      );
     }
   }
 }
@@ -144,13 +193,13 @@ for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (!rel.endsWith("/tests.rs")) continue;
   const parent = path.join(path.dirname(file), "mod.rs");
-  if (!fs.existsSync(parent) || !/#\[cfg\(test\)\]\s*mod\s+tests\s*;/.test(stripRustComments(fs.readFileSync(parent, "utf8")))) {
+  if (!fs.existsSync(parent) || !/#\[cfg\(test\)\]\s*mod\s+tests\s*;/.test(stripRustComments(readText(parent)))) {
     failures.push(`[readonly-archive] ${rel} must be declared as #[cfg(test)] mod tests; in its mod.rs`);
   }
 }
 const taggerDir = path.join(root, "src-tauri", "src", "tagger");
 if (fs.existsSync(taggerDir)) {
-  const taggerMod = stripRustCommentsAndTests(fs.readFileSync(path.join(taggerDir, "mod.rs"), "utf8"));
+  const taggerMod = stripRustCommentsAndTests(readText(path.join(taggerDir, "mod.rs")));
   const writeFn = taggerMod.slice(taggerMod.indexOf("fn write_and_verify"));
   if (!/paths::assert_tag_writable\(/.test(writeFn.slice(0, 600))) {
     failures.push("[tag-in-place] tagger::write_and_verify must start with paths::assert_tag_writable.");
@@ -158,7 +207,7 @@ if (fs.existsSync(taggerDir)) {
   for (const file of walk(taggerDir, [".rs"])) {
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel.endsWith("/tests.rs")) continue;
-    const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+    const src = stripRustCommentsAndTests(readText(file));
     if (/\.save_to_path\s*\(|\bfs::rename\s*\(/.test(src.replace(/fs::rename\(&tmp, &path\)/g, "") /* journal JSON commit, not media */)) {
       failures.push(`[tag-in-place] ${rel}: tag writes must edit through the open handle (no save_to_path / rename).`);
     }
@@ -172,7 +221,7 @@ for (const file of [
 ]) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (rel.endsWith("core_client.rs") || rel.endsWith("invariants_test.rs")) continue;
-  const raw = fs.readFileSync(file, "utf8");
+  const raw = readText(file);
   const stripped = rel.endsWith(".rs") ? stripRustCommentsAndTests(raw) : stripJsComments(raw);
   if (/127\.0\.0\.1:7700|localhost:7700/.test(stripped)) {
     failures.push(`[core-url] Hardcoded music-core URL in ${rel}. Use core_client::core_base() / MUSIC_CORE_URL.`);
@@ -183,7 +232,7 @@ for (const file of [
 for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (rel.endsWith("invariants_test.rs")) continue;
-  const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+  const src = stripRustCommentsAndTests(readText(file));
   if (/Command::new\s*\(\s*"cmd(?:\.exe)?"\s*\)/i.test(src)) {
     failures.push(`[no-shell-exec] Forbidden Command::new("cmd") in ${rel}. Use os_shell native Win32 Shell APIs.`);
   }
