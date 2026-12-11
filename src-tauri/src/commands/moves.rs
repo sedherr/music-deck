@@ -206,7 +206,7 @@ pub async fn execute_move_to_library(
             op_id_for_worker,
             Some(cancel_for_worker.as_ref()),
             |prog| {
-                let _ = app_emit.emit("file-ops://move-progress", prog);
+                app_emit.emit_event(crate::ipc_events::MOVE_PROGRESS, &prog);
             },
         )
     })
@@ -215,9 +215,9 @@ pub async fn execute_move_to_library(
     let res = match move_res {
         Ok(r) => r,
         Err(e) => {
-            let _ = app.emit(
-                "file-ops://move-progress",
-                file_ops::MoveProgress {
+            app.emit_event(
+                crate::ipc_events::MOVE_PROGRESS,
+                &file_ops::MoveProgress {
                     phase: "error".into(),
                     operation_id: Some(op_id),
                     current: 0,
@@ -276,7 +276,7 @@ pub async fn execute_move_to_library(
         0
     };
     if relinked_playlist_entries > 0 {
-        let _ = app.emit("playlists://updated", relinked_playlist_entries);
+        app.emit_event(crate::ipc_events::PLAYLISTS_UPDATED, &relinked_playlist_entries);
     }
 
     // Trigger incremental sync / library rescan whenever ANY file was published to the
@@ -504,15 +504,15 @@ pub async fn undo_move_to_library(
     let op_for_worker = operation_id.clone();
     let undo_res = tokio::task::spawn_blocking(move || {
         file_ops::undo_move_by_id_with_progress(&op_for_worker, |prog| {
-            let _ = app_emit.emit("file-ops://move-progress", prog);
+            app_emit.emit_event(crate::ipc_events::MOVE_PROGRESS, &prog);
         })
     })
     .await
     .map_err(|e| format!("undo join failed: {e}"))?;
     if let Err(ref e) = undo_res {
-        let _ = app.emit(
-            "file-ops://move-progress",
-            file_ops::MoveProgress {
+        app.emit_event(
+            crate::ipc_events::MOVE_PROGRESS,
+            &file_ops::MoveProgress {
                 phase: "error".into(),
                 operation_id: Some(operation_id),
                 current: 0,
@@ -531,7 +531,7 @@ pub async fn undo_move_to_library(
     if !result.moved_pairs.is_empty() {
         match state.with_telemetry_mut(|tel| relink_restored_playlists(tel, &result)) {
             Ok(count) if count > 0 => {
-                let _ = app.emit("playlists://updated", count);
+                app.emit_event(crate::ipc_events::PLAYLISTS_UPDATED, &count);
             }
             Ok(_) => {}
             Err(e) => result.errors.push(format!("Files restored, but playlist links could not be updated: {e}")),

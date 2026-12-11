@@ -86,9 +86,9 @@ pub fn spawn_standalone_rescan(app: AppHandle) {
         let res = crate::db::indexer::run_standalone_scan(|prog| {
             if (prog.phase == "scanning" && prog.scanned > 0) || prog.phase == "done" {
                 app_cb.state::<AppState>().reload_databases();
-                let _ = app_cb.emit("library://updated", &prog);
+                app_cb.emit_event(crate::ipc_events::LIBRARY_UPDATED, &prog);
             }
-            let _ = app_cb.emit("indexer://progress", &prog);
+            app_cb.emit_event(crate::ipc_events::INDEXER_PROGRESS, &prog);
         });
         if let Err(e) = res {
             app.state::<AppState>().push_log("indexer", &e);
@@ -115,15 +115,15 @@ pub fn start_library_scan(app: AppHandle) -> R<()> {
                 let is_batch_ready = prog.phase == "scanning" && prog.scanned > 0;
                 if is_batch_ready || prog.phase == "done" {
                     app_cb.state::<AppState>().reload_databases();
-                    let _ = app_cb.emit("library://updated", &prog);
+                    app_cb.emit_event(crate::ipc_events::LIBRARY_UPDATED, &prog);
                 }
-                let _ = app_cb.emit("indexer://progress", &prog);
+                app_cb.emit_event(crate::ipc_events::INDEXER_PROGRESS, &prog);
             });
             if let Err(e) = res {
                 app.state::<AppState>().push_log("indexer", &e);
-                let _ = app.emit(
-                    "indexer://progress",
-                    crate::db::indexer::ScanProgress {
+                app.emit_event(
+                    crate::ipc_events::INDEXER_PROGRESS,
+                    &crate::db::indexer::ScanProgress {
                         phase: "error".into(),
                         scanned: 0,
                         total: 0,
@@ -443,9 +443,9 @@ pub async fn install_update(app: AppHandle) -> R<()> {
         .download_and_install(
             move |chunk_len, content_len| {
                 downloaded += chunk_len as u64;
-                let _ = app_for_progress.emit(
-                    "update-progress",
-                    UpdateProgressEvent {
+                app_for_progress.emit_event(
+                    crate::ipc_events::UPDATE_PROGRESS,
+                    &UpdateProgressEvent {
                         stage: "downloading".into(),
                         downloaded,
                         total: content_len,
@@ -453,9 +453,9 @@ pub async fn install_update(app: AppHandle) -> R<()> {
                 );
             },
             move || {
-                let _ = app_for_finish.emit(
-                    "update-progress",
-                    UpdateProgressEvent {
+                app_for_finish.emit_event(
+                    crate::ipc_events::UPDATE_PROGRESS,
+                    &UpdateProgressEvent {
                         stage: "installing".into(),
                         downloaded: 0,
                         total: None,

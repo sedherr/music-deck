@@ -7,8 +7,8 @@
     "dev": "vite",
     "lint:invariants": "node scripts/check-invariants.mjs",
     "gen:bindings": "node scripts/gen-bindings.mjs",
-    "check": "node scripts/check-invariants.mjs && node --test scripts/regression-tests.mjs && tsc --noEmit && node scripts/check-rust-warnings.mjs && cargo test --manifest-path src-tauri/Cargo.toml",
-    "build": "node scripts/check-invariants.mjs && tsc --noEmit && vite build",
+    "check": "node scripts/check-invariants.mjs && node scripts/check-ipc-contract.mjs && node --test scripts/regression-tests.mjs && tsc --noEmit && node scripts/check-rust-warnings.mjs && cargo test --manifest-path src-tauri/Cargo.toml",
+    "build": "node scripts/check-invariants.mjs && node scripts/check-ipc-contract.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

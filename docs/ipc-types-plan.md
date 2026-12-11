@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1–6 (§12–§17). Next: step 7 (command/event contract checker). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1–7 (§12–§18). Next: step 8 (typed preview backend). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -468,3 +468,53 @@ Drift report: 55 → **54**. The remaining untyped findings are exactly the deci
   code outside `previewBackend`.
 - **Drift report:** now follows re-exports and `Omit`/`&` types. 12 findings remain, all the
   deliberate untyped-JSON decisions in §16.
+
+## 18. Step 7 results
+
+- **`src/commands.ts`** holds `Commands` (all 96 commands: camelCase args and return type) and
+  `EventMap` (all 19 channels). `api.ts` re-exports both.
+- **Typed calls.** The signature is `Backend.call<K extends keyof Commands>(cmd: K, ...args: CallArgs<K>)`.
+  - `args` may be left out only when every key is optional.
+  - All 96 hand-written `call<T>` generics are gone: the return type now comes from `Commands`.
+  - `tsc` passed with no call-site changes, so every existing call already matched Rust.
+- **Events (`src-tauri/src/ipc_events.rs`).** One typed `Channel<T>` constant per channel. All 32
+  emit sites now go through `app.emit_event(CHANNEL, &payload)`, so rustc checks each payload.
+  - This is a trait method (`EmitEvent`) rather than the free function in §5.2, because the
+    sites emit from `AppHandle`, `&AppHandle` and closures alike.
+  - No file outside `ipc_events.rs` imports `tauri::Emitter` any more, so a raw `.emit(` won't
+    compile without re-adding it, and the checker rejects one anyway.
+- **`scripts/check-ipc-contract.mjs`**, in `npm run check` and `npm run build`:
+  - It parses every `generate_handler!` entry's signature, wherever its fn lives.
+  - It fails closed on `#[tauri::command(...)]` and on duplicate or missing fns.
+  - It drops extractor params and maps Rust types to a canonical TS string.
+  - It compares that against `commands.ts`, which it reads with the TypeScript compiler API.
+  - It checks channels and payloads against `EventMap`, and rejects raw emits.
+  - `--draft` prints a `Commands` map derived from Rust, for adding new commands.
+- **The refinement table** has 15 entries, and an unused or stale entry fails the check. It
+  differs from §5.3 in four ways:
+  - `radio_update_params.params` is gone: Rust takes a full `RadioParams` and the UI sends one.
+  - `save_app_config.config` (`Partial<AppConfig>`) and `request_stems.body` are added.
+  - The 7 music-core/`Value` returns are listed (they were the allowlist).
+  - So are 3 event refinements: `media-key`'s three literals, and `core://event` and
+    `core://sync` as `unknown`.
+- **Mutation-tested, 18 cases, all caught by the gate they target:**
+  - Rust side:
+    - renamed param
+    - dropped, unlisted and renamed commands
+    - changed return type
+    - two-line raw `.emit(`
+    - unlisted channel
+    - changed channel payload (both the checker and rustc catch it)
+    - `#[tauri::command(rename_all)]`
+  - TS side:
+    - wrong arg key
+    - unknown command name
+    - missing required args
+    - wrong arg type
+    - `Commands` arg type drift
+    - optional arg on a required param
+    - `EventMap` payload drift (two cases)
+- **Drift report** now reads call-site return types from the typed calls. It still shows the same
+  12 deliberate findings.
+- **Not run:** the real Tauri app. The Rust change only swaps how each emit is spelled, with the
+  same channel names and the same serialized payloads (rustc-checked).

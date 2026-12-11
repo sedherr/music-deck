@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
+use crate::ipc_events::EmitEvent;
 
 use crate::audio::engine::{is_ephemeral_pack_id, EngineCmd, EngineEvent, EngineHandle, EngineStatus, PlayableTrack};
 use crate::audio::radio::{

@@ -13,7 +13,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use crate::ipc_events::EmitEvent;
+use tauri::AppHandle;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -528,13 +529,13 @@ pub fn is_core_enabled() -> bool {
                 me.ensure_daemon_running().await;
                 match me.sync_incremental().await {
                     Ok(v) => {
-                        let _ = app.emit("core://sync", v);
+                        app.emit_event(crate::ipc_events::CORE_SYNC, &v);
                     }
                     Err(e) => {
-                        let _ = app.emit("core://error", e);
+                        app.emit_event(crate::ipc_events::CORE_ERROR, &e);
                     }
                 }
-                let _ = app.emit("core://status", me.snapshot());
+                app.emit_event(crate::ipc_events::CORE_STATUS, &me.snapshot());
             }
             me.events_loop(app).await;
         });
@@ -567,20 +568,20 @@ pub fn is_core_enabled() -> bool {
                         s.ws_connected = true;
                         s.reachable = true;
                     });
-                    let _ = app.emit("core://status", self.snapshot());
+                    app.emit_event(crate::ipc_events::CORE_STATUS, &self.snapshot());
                     while let Some(msg) = ws.next().await {
                         match msg {
                             Ok(Message::Text(t)) => {
                                 let v: Value =
                                     serde_json::from_str(t.as_str()).unwrap_or_else(|_| Value::String(t.as_str().to_string()));
-                                let _ = app.emit("core://event", v);
+                                app.emit_event(crate::ipc_events::CORE_EVENT, &v);
                             }
                             Ok(Message::Close(_)) | Err(_) => break,
                             Ok(_) => {}
                         }
                     }
                     self.note(|s| s.ws_connected = false);
-                    let _ = app.emit("core://status", self.snapshot());
+                    app.emit_event(crate::ipc_events::CORE_STATUS, &self.snapshot());
                 }
                 Err(e) => self.note(|s| {
                     s.ws_connected = false;

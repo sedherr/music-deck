@@ -122,13 +122,14 @@ for (const s of checker.getExportsOfModule(apiSym)) {
   const d = t.declarations?.[0];
   if (d && (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d))) apiTypes.set(s.name, checker.getDeclaredTypeOfSymbol(t));
 }
-// backend.call<T>("cmd") sites
+// backend.call("cmd", …) sites; since step 7 the return type comes from Commands[cmd]["ret"].
 const apiCalls = [];
 (function visit(n) {
-  if (ts.isCallExpression(n) && n.typeArguments?.length === 1 && ts.isPropertyAccessExpression(n.expression) &&
+  if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
       n.expression.name.text === "call" && n.arguments[0] && ts.isStringLiteral(n.arguments[0])) {
-    apiCalls.push({ cmd: n.arguments[0].text, type: checker.getTypeFromTypeNode(n.typeArguments[0]),
-      text: n.typeArguments[0].getText(apiSf), line: apiSf.getLineAndCharacterOfPosition(n.getStart()).line + 1 });
+    const type = checker.getAwaitedType(checker.getTypeAtLocation(n));
+    apiCalls.push({ cmd: n.arguments[0].text, type,
+      text: checker.typeToString(type), line: apiSf.getLineAndCharacterOfPosition(n.getStart()).line + 1 });
   }
   n.forEachChild(visit);
 })(apiSf);
@@ -249,7 +250,7 @@ for (const t of report.types.filter((t) => shown(t.findings).length)) {
   console.log(`${t.name}${t.apiName !== t.name ? ` (ts: ${t.apiName})` : ""}${t.input ? "  [input]" : ""}`);
   t.findings.forEach((f) => console.log(fmt(f)));
 }
-console.log(`\n## command return types (api.ts call<T> vs Rust)\n`);
+console.log(`\n## command return types (api.ts calls vs Rust)\n`);
 for (const c of report.commands.filter((c) => shown(c.findings).length)) {
   c.findings = shown(c.findings);
   total += c.findings.length;

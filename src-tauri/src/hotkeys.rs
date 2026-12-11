@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use tauri::{AppHandle, Emitter, Manager};
+use crate::ipc_events::EmitEvent;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 /// Registers the initial global transport hotkeys configured in `config.json`.
@@ -19,7 +20,7 @@ pub fn spawn(app: AppHandle) {
             conflicts.join(", ")
         );
         app.state::<crate::commands::AppState>().push_log("hotkeys", &msg);
-        let _ = app.emit("audio://error", msg);
+        app.emit_event(crate::ipc_events::AUDIO_ERROR, &msg);
     }
 }
 
@@ -56,7 +57,7 @@ pub fn apply_bindings(app: &AppHandle, bindings: &HashMap<String, String>) -> Ve
                     return;
                 }
             }
-            let _ = app_handle.emit("audio://media-key", action_owned.as_str());
+            app_handle.emit_event(crate::ipc_events::AUDIO_MEDIA_KEY, &action_owned);
         });
         if let Err(e) = res {
             warnings.push(format!("{raw} ({e})"));

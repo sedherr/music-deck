@@ -16,7 +16,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter};
+use crate::ipc_events::EmitEvent;
+use tauri::AppHandle;
 
 use crate::config;
 use crate::db::catalog::Track;
@@ -831,9 +832,9 @@ pub async fn run_scout_refresh(app: Option<&AppHandle>, input: ScoutRefreshInput
 
     let emit = |phase: &str, done: usize, msg: String, found: usize| {
         if let Some(h) = app {
-            let _ = h.emit(
-                "scout://progress",
-                ScoutProgress {
+            h.emit_event(
+                crate::ipc_events::SCOUT_PROGRESS,
+                &ScoutProgress {
                     phase: phase.into(),
                     done,
                     total: total_steps,
@@ -1118,9 +1119,9 @@ pub async fn run_rabbit_hole(app: Option<&AppHandle>, input: RabbitHoleInput) ->
     let total_steps = 5usize;
     let emit = |phase: &str, done: usize, msg: String, found: usize| {
         if let Some(h) = app {
-            let _ = h.emit(
-                "scout://progress",
-                ScoutProgress {
+            h.emit_event(
+                crate::ipc_events::SCOUT_PROGRESS,
+                &ScoutProgress {
                     phase: phase.into(),
                     done,
                     total: total_steps,

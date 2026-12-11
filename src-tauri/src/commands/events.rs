@@ -85,10 +85,10 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
     for ev in rx {
         match ev {
             EngineEvent::Status(s) => {
-                let _ = app.emit("audio://status", s);
+                app.emit_event(crate::ipc_events::AUDIO_STATUS, &s);
             }
             EngineEvent::Position { track_id, position_ms, duration_ms } => {
-                let _ = app.emit("audio://position", position_payload(&track_id, position_ms, duration_ms));
+                app.emit_event(crate::ipc_events::AUDIO_POSITION, &position_payload(&track_id, position_ms, duration_ms));
             }
             EngineEvent::TrackStarted {
                 playback_seq,
@@ -113,9 +113,9 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                         omakase_session: omakase_session.clone(),
                     });
                 }
-                let _ = app.emit(
-                    "audio://track-started",
-                    track_started_payload(playback_seq, &track_id, &title, &artist, &output_mode, &omakase_session),
+                app.emit_event(
+                    crate::ipc_events::AUDIO_TRACK_STARTED,
+                    &track_started_payload(playback_seq, &track_id, &title, &artist, &output_mode, &omakase_session),
                 );
             }
             EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed } => {
@@ -128,16 +128,16 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                         completed,
                     });
                 }
-                let _ = app.emit(
-                    "audio://track-ended",
-                    track_ended_payload(playback_seq, &track_id, listened_ms, duration_ms, completed),
+                app.emit_event(
+                    crate::ipc_events::AUDIO_TRACK_ENDED,
+                    &track_ended_payload(playback_seq, &track_id, listened_ms, duration_ms, completed),
                 );
             }
             EngineEvent::Spectrum(bands) => {
-                let _ = app.emit("audio://spectrum", bands);
+                app.emit_event(crate::ipc_events::AUDIO_SPECTRUM, &bands);
             }
             EngineEvent::RadioState(rs) => {
-                let _ = app.emit("radio://state", rs);
+                app.emit_event(crate::ipc_events::RADIO_STATE, &rs);
             }
             EngineEvent::RadioNeedReplenish {
                 gen,
@@ -180,11 +180,11 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 });
             }
             EngineEvent::MediaKey(k) => {
-                let _ = app.emit("audio://media-key", k);
+                app.emit_event(crate::ipc_events::AUDIO_MEDIA_KEY, &k);
             }
             EngineEvent::Error(e) => {
                 app.state::<AppState>().push_log("audio", &e);
-                let _ = app.emit("audio://error", e);
+                app.emit_event(crate::ipc_events::AUDIO_ERROR, &e);
             }
         }
     }
