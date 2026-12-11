@@ -88,6 +88,8 @@ const NESTED_COVERAGE: &[(&str, &str)] = &[
     ("TagPreviewFile", "tag_preview"),
     ("TasteSeed", "taste_profile"),
     ("InspectedTrackProperties", "track_properties_report"),
+    ("RadioCrate", "radio_crates"),
+    ("RadioCohortCrate", "radio_crates"),
 ];
 
 // ----------------------------------------------------------------------------- shared fixtures
@@ -761,6 +763,59 @@ mod audio_radio_events {
                 ("nullable_artist", with("artist", Value::Null)),
                 ("nullable_album", with("album", Value::Null)),
                 ("nullable_lufs", with("lufs_integrated", Value::Null)),
+            ],
+        );
+    }
+
+    /// `list_radio_crates`, offline fallback shape (built from the catalog): scenes and labels have
+    /// no `unheard_count`, cohorts always do.
+    #[test]
+    fn radio_crates() {
+        use crate::db::catalog::{RadioCohortCrate, RadioCrate, RadioCrates};
+        let c = |id: &str, n: i64| RadioCrate { id: id.into(), label: format!("{id} ✦"), count: n, unheard_count: None, extra: Default::default() };
+        check(
+            "radio_crates",
+            json!({
+                "empty": RadioCrates { scenes: vec![], labels: vec![], cohorts: vec![] },
+                "fallback": RadioCrates {
+                    scenes: vec![c("uk-bass", 412)],
+                    labels: vec![c("Hyperdub", 88)],
+                    cohorts: vec![RadioCohortCrate { id: "2026-11-30".into(), label: "2026-11-30".into(), count: 40, unheard_count: 12, extra: Default::default() }],
+                },
+            }),
+        );
+    }
+
+    /// Dual producer: `music-core` `GET /v1/radio/crates`, shaped exactly like
+    /// `music_core/server/radio.py::list_radio_crates`. It must parse into `RadioCrates` and come
+    /// back out unchanged (its extra fields pass through), so typing the command changed nothing
+    /// for the online path. A response that doesn't parse now falls back to the catalog (logged).
+    #[test]
+    fn music_core_radio_crates_input() {
+        let core = || {
+            json!({
+                "scenes": [{ "id": "uk-bass", "label": "UK Bass", "count": 412, "unheard_count": 97,
+                              "scene_id": "uk-bass", "display_name": "UK Bass", "total": 412, "unheard": 97 }],
+                "labels": [{ "id": "Hyperdub", "label": "Hyperdub", "count": 88, "unheard_count": 3,
+                              "label_id": 17, "name": "Hyperdub", "total": 88, "unheard": 3 }],
+                "cohorts": [{ "id": "2026-11-30", "label": "2026-11-30", "count": 40, "unheard_count": 12,
+                               "cohort": "2026-11-30", "total": 40, "unheard": 12 }],
+            })
+        };
+        let parsed = via_serde::<crate::db::catalog::RadioCrates>(core());
+        assert_eq!(parsed, core(), "the online path must reach the UI unchanged");
+        let mut no_cohort_unheard = core();
+        no_cohort_unheard["cohorts"][0].as_object_mut().unwrap().remove("unheard_count");
+        let mut numeric_id = core();
+        numeric_id["scenes"][0]["id"] = json!(7);
+        assert_input(
+            "music_core_radio_crates",
+            via_serde::<crate::db::catalog::RadioCrates>,
+            vec![
+                ("core_response", core()),
+                ("empty", json!({ "scenes": [], "labels": [], "cohorts": [] })),
+                ("cohort_without_unheard_count_rejected", no_cohort_unheard),
+                ("numeric_id_rejected", numeric_id),
             ],
         );
     }

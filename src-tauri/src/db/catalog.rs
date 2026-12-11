@@ -82,6 +82,42 @@ pub struct RadioCatalogRow {
     pub binge_cohort: Option<String>,
 }
 
+/// One radio crate (a scene or label). Built here as the offline fallback, and also parsed from
+/// `music-core` `GET /v1/radio/crates`, whose extra fields (`scene_id`, `total`, `unheard`, …) pass
+/// through unchanged in `extra` but stay out of the TS type: the UI reads only the typed fields.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCrate {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    /// Sent by `music-core` for every crate; the offline fallback has it only for cohorts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unheard_count: Option<i64>,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// A binge-cohort crate: both producers always send `unheard_count`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCohortCrate {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    pub unheard_count: i64,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// `list_radio_crates`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCrates {
+    pub scenes: Vec<RadioCrate>,
+    pub labels: Vec<RadioCrate>,
+    pub cohorts: Vec<RadioCohortCrate>,
+}
+
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct UmapPoint {
     pub id: String,
@@ -731,7 +767,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
             Ok(Some(ids))
         }
 
-        pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<Value, String> {
+        pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<RadioCrates, String> {
             let mut scenes = Vec::new();
             if self.schema.tables.contains_key("track_scenes") {
                 let mut st = self.conn.prepare(
@@ -739,11 +775,13 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                      FROM scenes sc JOIN track_scenes ts ON ts.scene_id = sc.scene_id
                      GROUP BY sc.scene_id HAVING c >= 15 ORDER BY c DESC"
                 ).map_err(|e| e.to_string())?;
-                for row in st.query_map([], |r| Ok(serde_json::json!({
-                    "id": r.get::<_, String>(0)?,
-                    "label": r.get::<_, String>(1)?,
-                    "count": r.get::<_, i64>(2)?,
-                }))).map_err(|e| e.to_string())?.flatten() {
+                for row in st.query_map([], |r| Ok(RadioCrate {
+                    id: r.get::<_, String>(0)?,
+                    label: r.get::<_, String>(1)?,
+                    count: r.get::<_, i64>(2)?,
+                    unheard_count: None,
+                    extra: Default::default(),
+                })).map_err(|e| e.to_string())?.flatten() {
                     scenes.push(row);
                 }
             }
@@ -757,7 +795,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                 ).map_err(|e| e.to_string())?;
                 for row in st.query_map([], |r| {
                     let name: String = r.get(0)?;
-                    Ok(serde_json::json!({ "id": name, "label": name, "count": r.get::<_, i64>(1)? }))
+                    Ok(RadioCrate { id: name.clone(), label: name, count: r.get::<_, i64>(1)?, unheard_count: None, extra: Default::default() })
                 }).map_err(|e| e.to_string())?.flatten() {
                     labels.push(row);
                 }
@@ -778,10 +816,10 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                 let mut list: Vec<_> = counts.into_iter().collect();
                 list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
                 for (c, (tot, unh)) in list.into_iter().take(24) {
-                    cohorts.push(serde_json::json!({ "id": c, "label": c, "count": tot, "unheard_count": unh }));
+                    cohorts.push(RadioCohortCrate { id: c.clone(), label: c, count: tot, unheard_count: unh, extra: Default::default() });
                 }
             }
-            Ok(serde_json::json!({ "scenes": scenes, "labels": labels, "cohorts": cohorts }))
+            Ok(RadioCrates { scenes, labels, cohorts })
         }
 
         pub fn bar_window_for_position(&self, track_id: &str, pos_ms: u64, bars: u32) -> (i64, i64) {

@@ -37,6 +37,7 @@ fn export_all(out_dir: &Path) {
         // slice 1: library, playlists, config
         crate::db::catalog::UmapPoint,
         crate::db::telemetry::RecentPlayItem,
+        crate::db::catalog::RadioCrates,
         crate::db::playlists::PlaylistSummary,
         crate::db::playlists::PlaylistDetail,
         crate::db::playlists::PlaylistMutationResult,

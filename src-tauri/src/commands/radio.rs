@@ -172,9 +172,13 @@ pub fn load_radio_peaks(state: State<'_, AppState>, track_id: String) -> R<Respo
 }
 
 #[tauri::command]
-pub async fn list_radio_crates(state: State<'_, AppState>) -> R<Value> {
+pub async fn list_radio_crates(state: State<'_, AppState>) -> R<crate::db::catalog::RadioCrates> {
     if let Ok(v) = state.core.radio_crates().await {
-        return Ok(v);
+        match serde_json::from_value(v) {
+            Ok(crates) => return Ok(crates),
+            // used to be passed to the UI as-is; now it falls back like an offline core
+            Err(e) => state.push_log("radio", &format!("music-core crates rejected: {e}; using the catalog")),
+        }
     }
     let counts = state.with_telemetry(|t| t.play_counts()).unwrap_or_default();
     state.with_catalog(|c| c.list_radio_crates(&counts))
