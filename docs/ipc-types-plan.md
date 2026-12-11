@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slices 1–3 (library, playlists, config; audio, radio, events; moves, tagger, scout, sample jar). Next: slice 4. Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b, all 4 slices (every command return type and all 19 event channels pinned, except the `music-core` passthrough `core://sync`/`core://event`, which Rust never shapes). Next: step 1. Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -19,7 +19,7 @@ describe every message by hand, and nothing checks that the two descriptions agr
 | Rust types with `#[derive(Serialize)]` | 85 |
 | Structs that embed `serde_json::Value` | `CoreStatus`, `RoulettePackSummary.provenance`, `Diagnostics` (incl. `log: Vec<Value>`) |
 | Hand-written TS types in `src/api.ts` | 87, of which **9 have no Rust struct at all** (`LoopSearchItem`, `RoulettePackLane`, `StemJobResponse`, `RadioCrate(s)`, `CoreHealth`, `CoreSyncStatus`, `CoreEnrichStatus`, `CoreEnrichTriggerResponse`) |
-| Event channels | 18 names in `EventMap`, ~32 emit sites in several modules (`events.rs`, `hotkeys.rs`, `smtc.rs`, `media_controls.rs`, …); 3 payloads are ad-hoc `json!({...})` |
+| Event channels | **19** channels, ~32 emit sites in several modules (a whitespace-tolerant scan; `update-progress` and `scout://progress` put the channel name on the next line) (`events.rs`, `hotkeys.rs`, `smtc.rs`, `media_controls.rs`, …); 3 payloads are ad-hoc `json!({...})` |
 | Types defined differently per OS | `AudioDeviceInfo` (`wasapi_out.rs` vs `cpal_out.rs`) |
 | 64-bit integer fields / float fields | ~138 / 61 |
 
@@ -149,7 +149,8 @@ must match. Multi-producer channels like `audio://media-key` (hotkeys, SMTC, med
 
 ### 5.3 `scripts/check-ipc-contract.mjs`
 
-This runs in `npm run check`. It's built to resist the patterns Gemini found in today's code:
+This runs in `npm run check`. Every pattern must tolerate line breaks: `update-progress` and
+`scout://progress` are emitted as `.emit(\n "channel", …)`, which a `.emit("` grep misses. It's built to resist the patterns Gemini found in today's code:
 - Collect handlers from `generate_handler!`, whatever module path they live in (`commands::*`
   and `tagger::commands::*`). Then find each fn by name across `src-tauri/src/`.
 - Allow any attributes between `#[tauri::command]` and the `fn` (e.g. `#[allow(clippy::…)]`).

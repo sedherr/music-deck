@@ -1,0 +1,107 @@
+{
+  "full": {
+    "anomalies": [
+      {
+        "kind": "zero_duration",
+        "track_id": "t1"
+      }
+    ],
+    "catalog": {
+      "mode": "read-only",
+      "path": "D:\\Music_Index\\catalog.sqlite",
+      "tables": [
+        "tracks",
+        "covers"
+      ],
+      "tracks": 18087
+    },
+    "core": {
+      "last_error": "timeout ✗",
+      "last_sync": {
+        "status": "ok",
+        "tracks": 18087
+      },
+      "last_sync_at": "2026-12-11T10:00:00Z",
+      "reachable": true,
+      "ws_connected": true
+    },
+    "engine": {
+      "bit_depth": null,
+      "channels": null,
+      "codec": null,
+      "container": null,
+      "dac_locked": false,
+      "device": null,
+      "duration_ms": null,
+      "lossless": false,
+      "mode": "",
+      "note": null,
+      "omakase_session": null,
+      "pitch": 0.0,
+      "playing": false,
+      "position_ms": 0,
+      "preferred_device": null,
+      "sample_rate": null,
+      "track_id": null,
+      "volume": 0.0
+    },
+    "log": [
+      {
+        "at": "2026-12-11T10:00:00+00:00",
+        "message": "Ça ✓",
+        "source": "core"
+      }
+    ],
+    "taste_gaps": [
+      {
+        "genre": "Footwork",
+        "tracks": 3
+      }
+    ],
+    "telemetry": {
+      "journal_mode": "wal",
+      "path": "D:\\Music_Index\\telemetry.sqlite",
+      "writer": "music-deck (single writer)"
+    }
+  },
+  "min": {
+    "anomalies": [],
+    "catalog": {
+      "error": "unable to open ✗",
+      "path": "D:\\Music_Index\\catalog.sqlite"
+    },
+    "core": {
+      "last_error": null,
+      "last_sync": null,
+      "last_sync_at": null,
+      "reachable": false,
+      "ws_connected": false
+    },
+    "engine": {
+      "bit_depth": null,
+      "channels": null,
+      "codec": null,
+      "container": null,
+      "dac_locked": false,
+      "device": null,
+      "duration_ms": null,
+      "lossless": false,
+      "mode": "",
+      "note": null,
+      "omakase_session": null,
+      "pitch": 0.0,
+      "playing": false,
+      "position_ms": 0,
+      "preferred_device": null,
+      "sample_rate": null,
+      "track_id": null,
+      "volume": 0.0
+    },
+    "log": [],
+    "taste_gaps": [],
+    "telemetry": {
+      "error": "locked",
+      "path": "D:\\Music_Index\\telemetry.sqlite"
+    }
+  }
+}

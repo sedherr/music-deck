@@ -31,16 +31,3 @@ pub fn init_thread() {
         let _ = wasapi::initialize_mta();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// Wire golden, run on every CI OS: both backends now return this one struct.
-    #[test]
-    fn audio_device_info_wire_shape() {
-        let d = super::AudioDeviceInfo { name: "Speakers (Realtek®)".into(), is_default: true, is_virtual: false };
-        assert_eq!(
-            serde_json::to_value(&d).unwrap(),
-            serde_json::json!({ "name": "Speakers (Realtek®)", "is_default": true, "is_virtual": false })
-        );
-    }
-}

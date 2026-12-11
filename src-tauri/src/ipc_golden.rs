@@ -1194,3 +1194,323 @@ mod moves_tagger_scout_jar {
         );
     }
 }
+
+// ============================================================================ slice 4: settings,
+// diagnostics, shell, core
+
+mod settings_diagnostics_shell_core {
+    use super::*;
+    use crate::commands::{
+        catalog_diag, telemetry_diag, AiReadiness, Diagnostics, InspectTrackInput, InspectedTrackProperties, LogEntry,
+        ResolvedShellBatch, ResolvedShellOpen, RevealResult, TailscaleStatus, TrackPropertiesReport,
+        TrackPropertiesSummary, UpdateInfo, UpdateProgressEvent,
+    };
+    use crate::core_client::{CoreStatus, SearchHit};
+    use crate::db::indexer::ScanProgress;
+    use crate::shell_menu::ShellMenuStatus;
+
+    #[test]
+    fn settings_outputs() {
+        assert_output(
+            "ai_readiness",
+            vec![
+                (
+                    "min",
+                    AiReadiness {
+                        platform: "linux".into(),
+                        accelerator: "cpu".into(),
+                        gpu_name: None,
+                        uv_available: false,
+                        core_detected: false,
+                        core_reachable: false,
+                        ableton_detected: false,
+                        ableton_path: None,
+                        m4l_bridge_installed: false,
+                    },
+                ),
+                (
+                    "full",
+                    AiReadiness {
+                        platform: "windows".into(),
+                        accelerator: "cuda".into(),
+                        gpu_name: Some("NVIDIA GeForce RTX ✓".into()),
+                        uv_available: true,
+                        core_detected: true,
+                        core_reachable: true,
+                        ableton_detected: true,
+                        ableton_path: Some(r"C:\ProgramData\Ableton\Live 12 Suite\Program\Ableton Live 12 Suite.exe".into()),
+                        m4l_bridge_installed: true,
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "tailscale_status",
+            vec![
+                ("min", TailscaleStatus { installed: false, ipv4: None, mobile_url: None }),
+                (
+                    "full",
+                    TailscaleStatus { installed: true, ipv4: Some("100.64.0.1".into()), mobile_url: Some("http://100.64.0.1:8765/m".into()) },
+                ),
+            ],
+        );
+        assert_output(
+            "update_info",
+            vec![
+                (
+                    "min",
+                    UpdateInfo {
+                        current_version: "0.5.7".into(),
+                        latest_version: None,
+                        update_available: false,
+                        can_auto_install: false,
+                        release_url: None,
+                        release_notes: None,
+                        note: None,
+                    },
+                ),
+                (
+                    "full",
+                    UpdateInfo {
+                        current_version: "0.5.7".into(),
+                        latest_version: Some("0.6.0".into()),
+                        update_available: true,
+                        can_auto_install: true,
+                        release_url: Some("https://github.com/x/releases/tag/v0.6.0".into()),
+                        release_notes: Some("* Ça ✓\n* 漢字".into()),
+                        note: Some("portable build".into()),
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "update_progress_event",
+            vec![
+                ("min", UpdateProgressEvent { stage: "downloading".into(), downloaded: 0, total: None }),
+                ("full", UpdateProgressEvent { stage: "installing".into(), downloaded: 120_000_000, total: Some(120_000_000) }),
+            ],
+        );
+        assert_output(
+            "shell_menu_status",
+            vec![
+                ("min", ShellMenuStatus { enabled: false, supported: false, platform: "linux".into(), detail: String::new() }),
+                ("full", ShellMenuStatus { enabled: true, supported: true, platform: "windows".into(), detail: "HKCU ✓".into() }),
+            ],
+        );
+    }
+
+    #[test]
+    fn library_scan_events() {
+        // `indexer://progress` and `library://updated` share ScanProgress; `playlists://updated`
+        // carries a count and `shell://inbox-updated` a sequence number.
+        assert_output(
+            "scan_progress_event",
+            vec![
+                ("min", ScanProgress { phase: "scanning".into(), scanned: 0, total: 0, added: 0, updated: 0, message: String::new() }),
+                ("full", ScanProgress { phase: "done".into(), scanned: 18_087, total: 18_087, added: 12, updated: 3, message: "Ça ✓".into() }),
+            ],
+        );
+        assert_output("count_events", vec![("playlists_updated", 4usize), ("shell_inbox_updated_seq", 9_007usize)]);
+        use crate::scout::ScoutProgress;
+        assert_output(
+            "scout_progress_event",
+            vec![
+                ("min", ScoutProgress { phase: "seeding".into(), done: 0, total: 0, message: String::new(), found: 0 }),
+                ("full", ScoutProgress { phase: "done".into(), done: 12, total: 12, message: "Björk ✓".into(), found: 40 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn audio_device_info() {
+        // Shared by the WASAPI and cpal backends (step 0a); this golden runs on all three CI OSes.
+        use crate::audio::output::AudioDeviceInfo;
+        assert_output(
+            "audio_device_info",
+            vec![
+                ("min", AudioDeviceInfo { name: String::new(), is_default: false, is_virtual: false }),
+                ("full", AudioDeviceInfo { name: "Speakers (Realtek®)".into(), is_default: true, is_virtual: true }),
+            ],
+        );
+    }
+
+    #[test]
+    fn diagnostics() {
+        let core_full = CoreStatus {
+            reachable: true,
+            ws_connected: true,
+            last_sync: Some(json!({ "tracks": 18_087, "status": "ok" })),
+            last_sync_at: Some("2026-12-11T10:00:00Z".into()),
+            last_error: Some("timeout ✗".into()),
+        };
+        assert_output("core_status", vec![("min", CoreStatus::default()), ("full", core_full.clone())]);
+        // Both branches of each blob (opened vs failed), with today's concrete types.
+        let cat = r"D:\Music_Index\catalog.sqlite".to_string();
+        let tel = r"D:\Music_Index\telemetry.sqlite".to_string();
+        let cat_ok = catalog_diag(&cat, Ok::<_, String>((18_087i64, vec!["tracks".to_string(), "covers".to_string()])));
+        let cat_err = catalog_diag(&cat, Err::<(i64, Vec<String>), _>("unable to open ✗".to_string()));
+        let tel_ok = telemetry_diag(&tel, Ok::<_, String>("wal".to_string()));
+        let tel_err = telemetry_diag(&tel, Err::<String, _>("locked".to_string()));
+        assert_output("diagnostics_blobs", vec![("catalog_ok", cat_ok.clone()), ("catalog_err", cat_err.clone()), ("telemetry_ok", tel_ok.clone()), ("telemetry_err", tel_err.clone())]);
+        assert_output(
+            "diagnostics",
+            vec![
+                (
+                    "min",
+                    Diagnostics {
+                        anomalies: vec![],
+                        taste_gaps: vec![],
+                        engine: Default::default(),
+                        core: CoreStatus::default(),
+                        catalog: cat_err,
+                        telemetry: tel_err,
+                        log: vec![],
+                    },
+                ),
+                (
+                    "full",
+                    Diagnostics {
+                        // Catalog-query rows, passed through as JSON (they stay `JsonValue`, plan §4.10).
+                        anomalies: vec![json!({ "track_id": "t1", "kind": "zero_duration" })],
+                        taste_gaps: vec![json!({ "genre": "Footwork", "tracks": 3 })],
+                        engine: Default::default(),
+                        core: core_full,
+                        catalog: cat_ok,
+                        telemetry: tel_ok,
+                        log: vec![LogEntry { at: "2026-12-11T10:00:00+00:00".into(), source: "core".into(), message: "Ça ✓".into() }],
+                    },
+                ),
+            ],
+        );
+    }
+
+    fn inspected_min() -> InspectedTrackProperties {
+        InspectedTrackProperties {
+            track_id: None,
+            display_path: r"D:\Music\gone.flac".into(),
+            exists: false,
+            resolution: "missing".into(),
+            file_size_bytes: None,
+            modified_at: None,
+            codec: None,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            bitrate_kbps: None,
+            duration_ms: None,
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_no: None,
+            disc_no: None,
+            year: None,
+            genre: None,
+            comment: None,
+            cue_locator: None,
+            cue_start_sample: None,
+            cue_end_sample: None,
+            error: Some("not found ✗".into()),
+        }
+    }
+
+    fn inspected_full() -> InspectedTrackProperties {
+        InspectedTrackProperties {
+            track_id: Some("sha256:ab12".into()),
+            display_path: r"\\nas\share\Étoile\Ça 漢字 🎧.flac".into(),
+            exists: true,
+            resolution: "catalog".into(),
+            file_size_bytes: Some(4_000_000_000),
+            modified_at: Some("2026-12-11T10:00:00Z".into()),
+            codec: Some("FLAC".into()),
+            sample_rate: Some(384_000),
+            bit_depth: Some(32),
+            channels: Some(8),
+            bitrate_kbps: Some(9_216),
+            duration_ms: Some(36_000_000),
+            title: Some("Ça 🎧".into()),
+            artist: Some("Björk".into()),
+            album: Some("Début".into()),
+            album_artist: Some("Various".into()),
+            track_no: Some(12),
+            disc_no: Some(2),
+            year: Some(1993),
+            genre: Some("Electronic".into()),
+            comment: Some("line1\nline2".into()),
+            cue_locator: Some("cue://album.cue#3".into()),
+            cue_start_sample: Some(0),
+            cue_end_sample: Some(13_824_000_000),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn library_misc_outputs() {
+        assert_output(
+            "reveal_result",
+            vec![
+                ("min", RevealResult { revealed: 0, errors: vec![] }),
+                ("full", RevealResult { revealed: 3, errors: vec!["not found ✗".into()] }),
+            ],
+        );
+        assert_output(
+            "search_hit",
+            vec![
+                ("min", SearchHit { track_id: "t1".into(), score: None }),
+                ("full", SearchHit { track_id: "sha256:ab12".into(), score: Some(0.875) }),
+            ],
+        );
+        let summary = |full: bool| TrackPropertiesSummary {
+            total_entries: if full { 3 } else { 0 },
+            unique_files: if full { 2 } else { 0 },
+            existing_files: if full { 1 } else { 0 },
+            missing_files: if full { 1 } else { 0 },
+            total_size_bytes: if full { 4_000_000_000 } else { 0 },
+            total_duration_ms: if full { 36_000_000 } else { 0 },
+            unique_folders: if full { 2 } else { 0 },
+            // HashMap: random iteration order; the tree comparison makes that irrelevant.
+            codecs: if full { [("FLAC".to_string(), 2usize), ("MP3".to_string(), 1)].into_iter().collect() } else { Default::default() },
+        };
+        assert_output(
+            "track_properties_report",
+            vec![
+                ("min", TrackPropertiesReport { items: vec![], summary: summary(false) }),
+                ("full", TrackPropertiesReport { items: vec![inspected_min(), inspected_full()], summary: summary(true) }),
+            ],
+        );
+    }
+
+    #[test]
+    fn shell_open_batch() {
+        let open = |full: bool| ResolvedShellOpen {
+            action: if full { "enqueue".into() } else { "play".into() },
+            track_ids: if full { vec!["sha256:ab12".into(), "ext:9f86".into()] } else { vec![] },
+            external_tracks: if full { vec![track_full()] } else { vec![] },
+            unmatched_paths: if full { vec![r"D:\gone.flac".into()] } else { vec![] },
+        };
+        // `#[serde(flatten)]`: `seq` sits beside the flattened fields.
+        assert_output(
+            "resolved_shell_batch",
+            vec![("min", ResolvedShellBatch { seq: 0, resolved: open(false) }), ("full", ResolvedShellBatch { seq: 9_007, resolved: open(true) })],
+        );
+    }
+
+    #[test]
+    fn inspect_track_input() {
+        let debug = |v: Value| match serde_json::from_value::<InspectTrackInput>(v) {
+            Ok(a) => json!(format!("{a:?}")),
+            Err(_) => json!({ "rejected": true }),
+        };
+        assert_input(
+            "inspect_track_input",
+            debug,
+            vec![
+                ("empty", json!({})),
+                ("track_id_only", json!({ "track_id": "sha256:ab12" })),
+                ("locator_nulls", json!({ "track_id": null, "locator": r"D:\Music\a.flac", "cue_locator": null })),
+                ("full", json!({ "track_id": "t1", "locator": "a.cue", "cue_locator": "cue://a.cue#2" })),
+                ("wrong_type_rejected", json!({ "track_id": 7 })),
+            ],
+        );
+    }
+}

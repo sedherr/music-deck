@@ -1,0 +1,86 @@
+{
+  "full": {
+    "items": [
+      {
+        "album": null,
+        "album_artist": null,
+        "artist": null,
+        "bit_depth": null,
+        "bitrate_kbps": null,
+        "channels": null,
+        "codec": null,
+        "comment": null,
+        "cue_end_sample": null,
+        "cue_locator": null,
+        "cue_start_sample": null,
+        "disc_no": null,
+        "display_path": "D:\\Music\\gone.flac",
+        "duration_ms": null,
+        "error": "not found ✗",
+        "exists": false,
+        "file_size_bytes": null,
+        "genre": null,
+        "modified_at": null,
+        "resolution": "missing",
+        "sample_rate": null,
+        "title": null,
+        "track_id": null,
+        "track_no": null,
+        "year": null
+      },
+      {
+        "album": "Début",
+        "album_artist": "Various",
+        "artist": "Björk",
+        "bit_depth": 32,
+        "bitrate_kbps": 9216,
+        "channels": 8,
+        "codec": "FLAC",
+        "comment": "line1\nline2",
+        "cue_end_sample": 13824000000,
+        "cue_locator": "cue://album.cue#3",
+        "cue_start_sample": 0,
+        "disc_no": 2,
+        "display_path": "\\\\nas\\share\\Étoile\\Ça 漢字 🎧.flac",
+        "duration_ms": 36000000,
+        "error": null,
+        "exists": true,
+        "file_size_bytes": 4000000000,
+        "genre": "Electronic",
+        "modified_at": "2026-12-11T10:00:00Z",
+        "resolution": "catalog",
+        "sample_rate": 384000,
+        "title": "Ça 🎧",
+        "track_id": "sha256:ab12",
+        "track_no": 12,
+        "year": 1993
+      }
+    ],
+    "summary": {
+      "codecs": {
+        "FLAC": 2,
+        "MP3": 1
+      },
+      "existing_files": 1,
+      "missing_files": 1,
+      "total_duration_ms": 36000000,
+      "total_entries": 3,
+      "total_size_bytes": 4000000000,
+      "unique_files": 2,
+      "unique_folders": 2
+    }
+  },
+  "min": {
+    "items": [],
+    "summary": {
+      "codecs": {},
+      "existing_files": 0,
+      "missing_files": 0,
+      "total_duration_ms": 0,
+      "total_entries": 0,
+      "total_size_bytes": 0,
+      "unique_files": 0,
+      "unique_folders": 0
+    }
+  }
+}

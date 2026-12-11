@@ -1,0 +1,24 @@
+{
+  "full": {
+    "ableton_detected": true,
+    "ableton_path": "C:\\ProgramData\\Ableton\\Live 12 Suite\\Program\\Ableton Live 12 Suite.exe",
+    "accelerator": "cuda",
+    "core_detected": true,
+    "core_reachable": true,
+    "gpu_name": "NVIDIA GeForce RTX ✓",
+    "m4l_bridge_installed": true,
+    "platform": "windows",
+    "uv_available": true
+  },
+  "min": {
+    "ableton_detected": false,
+    "ableton_path": null,
+    "accelerator": "cpu",
+    "core_detected": false,
+    "core_reachable": false,
+    "gpu_name": null,
+    "m4l_bridge_installed": false,
+    "platform": "linux",
+    "uv_available": false
+  }
+}

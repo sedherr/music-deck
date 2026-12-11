@@ -1,0 +1,24 @@
+{
+  "catalog_err": {
+    "error": "unable to open ✗",
+    "path": "D:\\Music_Index\\catalog.sqlite"
+  },
+  "catalog_ok": {
+    "mode": "read-only",
+    "path": "D:\\Music_Index\\catalog.sqlite",
+    "tables": [
+      "tracks",
+      "covers"
+    ],
+    "tracks": 18087
+  },
+  "telemetry_err": {
+    "error": "locked",
+    "path": "D:\\Music_Index\\telemetry.sqlite"
+  },
+  "telemetry_ok": {
+    "journal_mode": "wal",
+    "path": "D:\\Music_Index\\telemetry.sqlite",
+    "writer": "music-deck (single writer)"
+  }
+}

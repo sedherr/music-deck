@@ -1,0 +1,12 @@
+{
+  "full": {
+    "installed": true,
+    "ipv4": "100.64.0.1",
+    "mobile_url": "http://100.64.0.1:8765/m"
+  },
+  "min": {
+    "installed": false,
+    "ipv4": null,
+    "mobile_url": null
+  }
+}

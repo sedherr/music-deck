@@ -1,0 +1,18 @@
+{
+  "full": {
+    "added": 12,
+    "message": "Ça ✓",
+    "phase": "done",
+    "scanned": 18087,
+    "total": 18087,
+    "updated": 3
+  },
+  "min": {
+    "added": 0,
+    "message": "",
+    "phase": "scanning",
+    "scanned": 0,
+    "total": 0,
+    "updated": 0
+  }
+}
