@@ -16,6 +16,13 @@ import {
   type UpdateProgressEvent,
 } from "./api";
 import { createLatestRunner, uiPrefs, type RowDensity } from "./dom";
+import {
+  captureSession,
+  parseSession,
+  type SessionRestorePlan,
+  type SessionSnapshot,
+  type SessionSource,
+} from "./session";
 
 export type DaemonState =
   | { status: "disconnected"; retryInMs: number; lastError: string | null }
@@ -64,6 +71,10 @@ class Store extends EventTarget {
   queue: string[] = [];
   queueIndex = -1;
   queueRevision = 0;
+  /** Where the current queue came from (Library view, a playlist, Incoming) for session restore. */
+  queueSource: SessionSource = { kind: "library" };
+  /** True after a session restore primed the queue but the engine has not loaded the track yet. */
+  restorePending = false;
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
   optionalCols = uiPrefs.load().optionalCols;
@@ -333,9 +344,16 @@ export async function reconnectDaemon(): Promise<boolean> {
   }
 }
 
-export async function playFrom(ids: string[], index: number, keys?: string[]): Promise<void> {
+export async function playFrom(
+  ids: string[],
+  index: number,
+  keys?: string[],
+  source: SessionSource = { kind: "library" },
+): Promise<void> {
   if (!ids.length) return;
   const run = playbackRunner.next();
+  store.queueSource = source;
+  store.restorePending = false;
   store.queueEntryKeys = keys?.slice() ?? ids.map(() => null);
   store.queue = ids.slice();
   store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
@@ -392,6 +410,7 @@ export function insertIntoQueueAt(ids: string[], beforeIndex: number | null) {
 export async function jumpToQueueIndex(index: number): Promise<void> {
   if (index < 0 || index >= store.queue.length) return;
   const run = playbackRunner.next();
+  store.restorePending = false;
   store.queueIndex = index;
   store.omakase = null;
   store.emit("queue");
@@ -491,6 +510,10 @@ export async function next(): Promise<void> {
 }
 
 export async function prev(): Promise<void> {
+  if (store.restorePending && store.queueIndex <= 0) {
+    await jumpToQueueIndex(Math.max(0, store.queueIndex));
+    return;
+  }
   const run = playbackRunner.next();
   if (store.queueIndex <= 0) {
     store.positionMs = 0;
@@ -510,6 +533,12 @@ export async function prev(): Promise<void> {
 }
 
 export async function togglePlay(): Promise<void> {
+  if (store.restorePending && store.queueIndex >= 0 && store.queueIndex < store.queue.length) {
+    // Restored-but-never-loaded track: go through the normal playTrack path (telemetry intact).
+    store.restorePending = false;
+    await jumpToQueueIndex(store.queueIndex);
+    return;
+  }
   if (store.nowPlayingId == null) {
     const ids = store.visibleIds.length ? store.visibleIds : store.tracks.map((t) => t.id);
     await playFrom(ids, 0);
@@ -707,6 +736,7 @@ export function initStoreEvents(): void {
       lastPlaybackSeq = e.playbackSeq;
     }
     store.nowPlayingId = e.trackId;
+    store.restorePending = false;
     const isScoutPreview = e.trackId.startsWith("scout_preview:");
     if (!store.byId.has(e.trackId) && e.title) {
       store.ephemeralTrack = {
@@ -821,6 +851,72 @@ export interface ActionToastOptions {
 
 let toastHost: HTMLElement | null = null;
 let activeUndo: { run: () => void; expiresAt: number } | null = null;
+
+// ---------------------------------------------------------------------------- session restore
+
+const SESSION_KEY = "music-deck:session:v1";
+
+export function loadSavedSession(): SessionSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    return raw ? parseSession(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionNow(): void {
+  if (store.restorePending) return; // nothing changed since boot; keep the stored snapshot
+  const snap = captureSession({
+    source: store.queueSource,
+    nowPlayingId: store.nowPlayingId,
+    queue: store.queue,
+    entryKeys: store.queueEntryKeys,
+    queueIndex: store.queueIndex,
+    specialSession: store.omakase != null || store.status?.mode === "32f DJ",
+    now: Date.now(),
+  });
+  if (!snap) return;
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(snap));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+let sessionSaveTimer = 0;
+let sessionPersistenceBound = false;
+
+/** Persists the playback context (debounced) on track/queue changes and on unload. */
+export function initSessionPersistence(): void {
+  if (sessionPersistenceBound) return;
+  sessionPersistenceBound = true;
+  const schedule = () => {
+    clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = window.setTimeout(saveSessionNow, 800);
+  };
+  store.sub("nowplaying", schedule);
+  store.sub("queue", schedule);
+  window.addEventListener("beforeunload", () => {
+    clearTimeout(sessionSaveTimer);
+    saveSessionNow();
+  });
+}
+
+/** Primes the queue from a restore plan without starting playback (stopped, position 0). */
+export function primeRestoredSession(plan: SessionRestorePlan): void {
+  store.queue = plan.queue.slice();
+  store.queueEntryKeys = plan.entryKeys.slice();
+  store.queueIndex = plan.queueIndex;
+  store.queueSource = plan.source;
+  store.nowPlayingId = plan.trackId;
+  store.restorePending = true;
+  store.positionMs = 0;
+  store.durationMs = store.byId.get(plan.trackId)?.duration_ms ?? null;
+  store.emit("queue");
+  store.emit("nowplaying");
+  store.emit("position");
+}
 
 export function triggerLastUndo(): boolean {
   if (!activeUndo || performance.now() > activeUndo.expiresAt) {

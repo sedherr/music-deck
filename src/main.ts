@@ -14,6 +14,8 @@ import {
   fmtRate,
   fmtTime,
   initStoreEvents,
+  initSessionPersistence,
+  loadSavedSession,
   installAvailableUpdate,
   loadAppConfig,
   loadLibrary,
@@ -1489,6 +1491,9 @@ async function boot() {
   } else {
     try {
       await loadLibrary();
+      if (uiPrefs.load().restoreSession) {
+        await library.restoreSession(loadSavedSession()).catch((e) => console.warn("session restore:", e));
+      }
     } catch (e) {
       if (cfgPayload?.config.mode === "standalone" && cfgPayload.config.library_folders.length > 0) {
         void api.startLibraryScan().catch(() => {});
@@ -1497,6 +1502,7 @@ async function boot() {
       }
     }
   }
+  initSessionPersistence();
   let shellBatchTimer = 0;
   let shellBatchAction: string | null = null;
   let shellBatchIds: string[] = [];

@@ -39,12 +39,14 @@ import {
   fmtTime,
   insertIntoQueueAt,
   playFrom,
+  primeRestoredSession,
   removeTracksByPath,
   startRadioFromTrack,
   store,
   toast,
   toastAction,
 } from "../store";
+import { planSessionRestore, type SessionSnapshot, type SessionSource } from "../session";
 import { LibraryDrawer, type DrawerTab, type FilterPillKind } from "./LibraryDrawer";
 import { PropertiesModal } from "./PropertiesModal";
 
@@ -408,6 +410,7 @@ export class LibraryView {
   private smartCrates: SmartCrate[] = smartCratesStore.load().items;
   private activeCrateId: string | null = null;
   private playlistSel: string | null = null;
+  private playlistsReady: Promise<void> = Promise.resolve();
   private facetMode: FacetMode = uiPrefs.load().facetMode;
   private artistMode: ArtistMode = uiPrefs.load().artistMode;
   private albumMode: AlbumMode = uiPrefs.load().albumMode;
@@ -706,7 +709,7 @@ export class LibraryView {
       }),
     );
 
-    void this.loadPlaylists();
+    this.playlistsReady = this.loadPlaylists();
     void this.loadRecentPlays();
     void this.loadIncoming(false);
   }
@@ -1510,7 +1513,71 @@ export class LibraryView {
       }
       targetPlayableIdx = 0;
     }
-    void playFrom(playableIds, targetPlayableIdx, this.rows.filter(r => r.trackId).map(r => r.key));
+    void playFrom(
+      playableIds,
+      targetPlayableIdx,
+      this.rows.filter(r => r.trackId).map(r => r.key),
+      this.currentSessionSource(),
+    );
+  }
+
+  /** Clears filters/selection and points the rail at `id` (Library = null). */
+  private resetForRailSource(id: string | null) {
+    this.activeCrateId = null;
+    this.playlistSel = id;
+    this.playlistSortKey = null;
+    this.playlistSortDir = 1;
+    this.facetSel = this.artistSel = this.albumSel = null;
+    this.bpmMin = this.bpmMax = null;
+    this.camelotKey = null;
+    this.unplayedOnly = false;
+    this.selectedKeys.clear();
+    this.anchorKey = null;
+    this.focusKey = null;
+  }
+
+  /** The playback context of the visible rows, recorded for session restore. */
+  private currentSessionSource(): SessionSource {
+    if (this.playlistSel === INCOMING_PLAYLIST_ID) return { kind: "incoming" };
+    if (this.isInPlaylist() && this.playlistSel && !this.activeCrateId) {
+      return { kind: "playlist", id: this.playlistSel };
+    }
+    return { kind: "library" };
+  }
+
+  /**
+   * Restores the last session: reopens its view, primes the queue with the last track (stopped,
+   * position 0) and highlights it. Falls back to the plain Library when the track is gone.
+   */
+  async restoreSession(snap: SessionSnapshot | null): Promise<boolean> {
+    if (!snap) return false;
+    await this.playlistsReady;
+    const needsIncoming =
+      snap.source.kind === "incoming" || snap.queue.some((id) => id.startsWith("ext:"));
+    if (needsIncoming) await this.loadIncoming(false);
+    const plan = planSessionRestore(snap, {
+      hasTrack: (id) => store.byId.has(id),
+      hasPlaylist: (id) => this.playlists.some((p) => p.id === id),
+    });
+    if (!plan || store.nowPlayingId != null) return false; // gone, or the user already started playing
+
+    const railId =
+      plan.source.kind === "playlist" ? plan.source.id
+      : plan.source.kind === "incoming" ? INCOMING_PLAYLIST_ID
+      : null;
+    this.resetForRailSource(railId);
+    this.renderHeader();
+    this.renderRail();
+    if (plan.source.kind === "playlist") {
+      await this.loadPlaylistDetail(plan.source.id);
+    } else {
+      this.recompute();
+    }
+    if (store.nowPlayingId != null) return false;
+    primeRestoredSession(plan);
+    this.refreshPlayingIndex();
+    this.snapToTrackInView(plan.trackId, true);
+    return true;
   }
 
   /** Scrolls `id` into view if present in the current filter (never wipes active filters). */
@@ -2235,17 +2302,7 @@ export class LibraryView {
             : `${name} (edited playlist)`;
       }
       li.addEventListener("click", () => {
-        this.activeCrateId = null;
-        this.playlistSel = id;
-        this.playlistSortKey = null;
-        this.playlistSortDir = 1;
-        this.facetSel = this.artistSel = this.albumSel = null;
-        this.bpmMin = this.bpmMax = null;
-        this.camelotKey = null;
-        this.unplayedOnly = false;
-        this.selectedKeys.clear();
-        this.anchorKey = null;
-        this.focusKey = null;
+        this.resetForRailSource(id);
         this.renderHeader();
         this.renderRail();
         if (plSummary) {
@@ -2290,17 +2347,7 @@ export class LibraryView {
       ? this.incomingTracks.length.toLocaleString()
       : "Set up";
     incomingLi.addEventListener("click", () => {
-      this.activeCrateId = null;
-      this.playlistSel = INCOMING_PLAYLIST_ID;
-      this.playlistSortKey = null;
-      this.playlistSortDir = 1;
-      this.facetSel = this.artistSel = this.albumSel = null;
-      this.bpmMin = this.bpmMax = null;
-      this.camelotKey = null;
-      this.unplayedOnly = false;
-      this.selectedKeys.clear();
-      this.anchorKey = null;
-      this.focusKey = null;
+      this.resetForRailSource(INCOMING_PLAYLIST_ID);
       this.renderHeader();
       this.renderRail();
       this.recompute();

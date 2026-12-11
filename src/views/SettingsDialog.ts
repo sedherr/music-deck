@@ -660,6 +660,13 @@ export class SettingsController {
           </div>
           <input type="checkbox" id="set-follow" ${store.followPlaying ? "checked" : ""} />
         </label>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Restore last session on startup</div>
+            <div class="settings-hint">Reopen the last playlist with the last-played track highlighted and stopped. Press Play to resume it.</div>
+          </div>
+          <input type="checkbox" id="set-restore-session" ${uiPrefs.load().restoreSession ? "checked" : ""} />
+        </label>
         <label class="settings-field">
           <span class="settings-label">Surprise Me Scope</span>
           <select id="set-surprise-scope" class="settings-select">
@@ -677,6 +684,9 @@ export class SettingsController {
 
     body.querySelector<HTMLInputElement>("#set-follow")?.addEventListener("change", (e) => {
       setFollowPlaying((e.target as HTMLInputElement).checked);
+    });
+    body.querySelector<HTMLInputElement>("#set-restore-session")?.addEventListener("change", (e) => {
+      uiPrefs.save({ restoreSession: (e.target as HTMLInputElement).checked });
     });
     body.querySelector<HTMLSelectElement>("#set-surprise-scope")?.addEventListener("change", (e) => {
       const val = (e.target as HTMLSelectElement).value === "filter" ? "filter" : "library";

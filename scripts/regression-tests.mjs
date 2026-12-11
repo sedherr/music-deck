@@ -10,6 +10,18 @@ import ts from "typescript";
 const root = process.cwd();
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
+const moduleCache = new Map();
+/** Transpiles a dependency-free TS module (type-only imports allowed) and imports it. */
+function loadPureModule(rel) {
+  if (!moduleCache.has(rel)) {
+    const { outputText } = ts.transpileModule(read(rel), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    });
+    moduleCache.set(rel, import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`));
+  }
+  return moduleCache.get(rel);
+}
+
 let playlistOpsPromise;
 function loadPlaylistOps() {
   if (!playlistOpsPromise) {
@@ -269,4 +281,62 @@ test("v0.5.7 Bug B: Undo Last Move rescans Incoming and forgets stale move mappi
   const undo = sd.slice(sd.indexOf("const runUndoLastMove"), sd.indexOf("const refreshMovePreview"));
   assert.match(undo, /store\.emit\("incoming"\)/, "undo success must trigger the same Incoming rescan as a move");
   assert.match(undo, /forgetMovedPaths\(res\.moved_pairs\)/, "undo must drop original->library path mappings");
+});
+
+test("v0.5.7 session restore: capture skips special sessions, caps the queue around the current track", async () => {
+  const { captureSession, SESSION_QUEUE_CAP } = await loadPureModule("src/session.ts");
+  const base = { source: { kind: "library" }, queue: ["a", "b"], entryKeys: [], queueIndex: 1, specialSession: false, now: 1 };
+  assert.equal(captureSession({ ...base, nowPlayingId: null }), null, "first run / nothing played");
+  assert.equal(captureSession({ ...base, nowPlayingId: "b", specialSession: true }), null, "Omakase/Auto DJ never saved");
+  assert.equal(captureSession({ ...base, nowPlayingId: "scout_preview:x" }), null);
+  const snap = captureSession({ ...base, nowPlayingId: "b" });
+  assert.equal(snap.trackId, "b");
+  assert.equal(snap.queueIndex, 1);
+  assert.deepEqual(snap.entryKeys, [null, null]);
+  // Out-of-sync index is repaired from the queue; unknown track becomes a one-item queue.
+  assert.equal(captureSession({ ...base, nowPlayingId: "a", queueIndex: 5 }).queueIndex, 0);
+  assert.deepEqual(captureSession({ ...base, nowPlayingId: "zzz" }).queue, ["zzz"]);
+  const big = Array.from({ length: SESSION_QUEUE_CAP + 500 }, (_, i) => `t${i}`);
+  const capped = captureSession({ ...base, queue: big, queueIndex: 4000, nowPlayingId: "t4000" });
+  assert.equal(capped.queue.length, SESSION_QUEUE_CAP);
+  assert.equal(capped.queue[capped.queueIndex], "t4000");
+});
+
+test("v0.5.7 session restore: parse rejects junk; plan falls back for missing tracks/playlists and honours entryKey", async () => {
+  const { captureSession, parseSession, planSessionRestore } = await loadPureModule("src/session.ts");
+  assert.equal(parseSession(null), null);
+  assert.equal(parseSession({ version: 99 }), null);
+  assert.equal(parseSession({ version: 1, source: { kind: "playlist" }, trackId: "a", queue: [] }), null);
+
+  const snap = parseSession(JSON.parse(JSON.stringify(captureSession({
+    source: { kind: "playlist", id: "pl1" },
+    nowPlayingId: "dup",
+    queue: ["x", "dup", "gone", "dup"],
+    entryKeys: ["k0", "k1", "k2", "k3"],
+    queueIndex: 3,
+    specialSession: false,
+    now: 1,
+  }))));
+  const all = { hasTrack: (id) => id !== "gone", hasPlaylist: (id) => id === "pl1" };
+  const plan = planSessionRestore(snap, all);
+  assert.deepEqual(plan.queue, ["x", "dup", "dup"], "missing tracks dropped");
+  assert.equal(plan.queueIndex, 2, "second duplicate kept via its position/entryKey");
+  assert.equal(plan.entryKey, "k3");
+  assert.deepEqual(plan.source, { kind: "playlist", id: "pl1" });
+
+  assert.equal(planSessionRestore(snap, { ...all, hasTrack: () => false }), null, "track gone -> Library, no selection");
+  assert.deepEqual(planSessionRestore(snap, { ...all, hasPlaylist: () => false }).source, { kind: "library" });
+  // Shifted queue: index no longer matches, entryKey disambiguates.
+  const shifted = { ...snap, queueIndex: 0 };
+  assert.equal(planSessionRestore(shifted, all).entryKey, "k3");
+});
+
+test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack and boot restores after the catalog", () => {
+  const store = read("src/store.ts");
+  const toggle = store.slice(store.indexOf("export async function togglePlay"), store.indexOf("export async function surpriseMe"));
+  assert.match(toggle, /store\.restorePending[\s\S]*jumpToQueueIndex\(store\.queueIndex\)/);
+  const prime = store.slice(store.indexOf("export function primeRestoredSession"), store.indexOf("export function triggerLastUndo"));
+  assert.doesNotMatch(prime, /playTrack/, "restore must not start playback");
+  const main = read("src/main.ts");
+  assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
 });

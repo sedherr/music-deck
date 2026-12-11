@@ -201,6 +201,8 @@ export interface UiPrefs {
   preferredDevice: string | null;
   galaxyPalette: "starlight" | "harmonic" | "biolum" | "thermal";
   galaxyAudition: boolean;
+  /** Reopen the last playlist/track (stopped) on startup, like foobar2000. */
+  restoreSession: boolean;
   [key: string]: unknown;
 }
 
@@ -222,4 +224,5 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   preferredDevice: null,
   galaxyPalette: "starlight",
   galaxyAudition: true,
+  restoreSession: true,
 });
