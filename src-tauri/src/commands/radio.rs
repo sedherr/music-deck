@@ -30,11 +30,11 @@ pub(super) async fn plan_arc_with_fallback(
         "disliked_track_id": disliked_track_id,
     });
     if let Ok(v) = state.core.plan_radio_arc(body).await {
-        if let Some(arr) = v.get("arc").and_then(|x| serde_json::from_value::<Vec<RadioArcItem>>(x.clone()).ok()) {
-            if !arr.is_empty() {
-                let planner = v.get("planner").and_then(|x| x.as_str()).unwrap_or("clap_beam").to_string();
-                return Ok((planner, arr));
-            }
+        match crate::audio::radio::parse_core_arc(&v) {
+            Ok(Some(planned)) => return Ok(planned),
+            Ok(None) => {}
+            // Falling back is still right, but no longer silent.
+            Err(e) => state.push_log("radio", &format!("{e}; using the built-in planner")),
         }
     }
     let (mut candidates, mut banned, mut anchors, crate_ids) = state.with_catalog(|c| {

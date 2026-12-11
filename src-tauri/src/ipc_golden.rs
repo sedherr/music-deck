@@ -738,10 +738,10 @@ mod audio_radio_events {
     }
 
     /// Dual producer (plan §6): `music-core` `POST /v1/radio/plan-arc` items, shaped like
-    /// `music_core/server/radio.py::_make_item`, must deserialize into `RadioArcItem`. When they
-    /// don't, `plan_arc_with_fallback` drops the **whole** core arc (`.ok()`) and silently uses the
-    /// Rust planner. The `nullable_*` cases pin that behaviour today: core sends `artist`, `album`
-    /// and `lufs_integrated` via `row.get(...)`, which can be `null` (ipc-types-plan step-4 drift).
+    /// `music_core/server/radio.py::_make_item`, must deserialize into `RadioArcItem`; one bad item
+    /// makes `plan_arc_with_fallback` use the Rust planner for the whole arc (now logged). Core
+    /// sends `artist`, `album` and `lufs_integrated` via `row.get(...)`, so they can be `null`: the
+    /// `nullable_*` cases pin that they read as `""` / `-14.0` (plan §14.4 W1, was drift D1).
     #[test]
     fn music_core_radio_arc_item_input() {
         let item = core_arc_item;
@@ -763,6 +763,27 @@ mod audio_radio_events {
                 ("nullable_lufs", with("lufs_integrated", Value::Null)),
             ],
         );
+    }
+
+    /// W1: a whole plan-arc response. A bad item is now an error the fallback logs, not a silent drop.
+    #[test]
+    fn music_core_plan_arc_response() {
+        use crate::audio::radio::parse_core_arc;
+        let mut nulls = core_arc_item();
+        nulls["artist"] = Value::Null;
+        nulls["lufs_integrated"] = Value::Null;
+        let (planner, arc) = parse_core_arc(&json!({ "planner": "clap_beam_v2", "arc": [core_arc_item(), nulls] }))
+            .unwrap()
+            .unwrap();
+        assert_eq!((planner.as_str(), arc.len()), ("clap_beam_v2", 2));
+        assert_eq!((arc[1].artist.as_str(), arc[1].lufs_integrated), ("", -14.0));
+        assert_eq!(parse_core_arc(&json!({ "arc": [core_arc_item()] })).unwrap().unwrap().0, "clap_beam");
+        assert!(parse_core_arc(&json!({ "arc": [] })).unwrap().is_none());
+        assert!(parse_core_arc(&json!({ "error": "no seed" })).unwrap().is_none());
+        let mut broken = core_arc_item();
+        broken.as_object_mut().unwrap().remove("track_id");
+        let err = parse_core_arc(&json!({ "arc": [core_arc_item(), broken] })).unwrap_err();
+        assert!(err.starts_with("music-core arc rejected:") && err.contains("track_id"), "{err}");
     }
 }
 

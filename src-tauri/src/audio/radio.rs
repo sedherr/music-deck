@@ -54,11 +54,37 @@ fn default_blend() -> String {
     "blend".into()
 }
 
+/// Loudness assumed for a track with no measurement (same fallback as the Rust planner).
+const UNMEASURED_LUFS: f32 = -14.0;
+
+/// `music-core` fills some arc-item fields with `row.get(...)`, so they can be `null`. A `null`
+/// reads as the field's fallback instead of failing the item, which used to drop the whole core arc.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn null_as_unmeasured_lufs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(UNMEASURED_LUFS))
+}
+
+/// Reads a `music-core` plan-arc response. `Ok(None)` when it has no usable arc (absent or empty);
+/// `Err` when items are there but don't match `RadioArcItem` (a contract break worth logging).
+pub fn parse_core_arc(v: &serde_json::Value) -> Result<Option<(String, Vec<RadioArcItem>)>, String> {
+    let Some(arc) = v.get("arc") else { return Ok(None) };
+    let items: Vec<RadioArcItem> = serde_json::from_value(arc.clone()).map_err(|e| format!("music-core arc rejected: {e}"))?;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let planner = v.get("planner").and_then(|x| x.as_str()).unwrap_or("clap_beam").to_string();
+    Ok(Some((planner, items)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct RadioArcItem {
     pub track_id: String,
     pub title: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub artist: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub album: String,
     pub bpm: f64,
     pub pitch_pct: f32,
@@ -70,6 +96,7 @@ pub struct RadioArcItem {
     pub fold_mode: String,
     pub cue_in_ms: u64,
     pub cue_out_ms: u64,
+    #[serde(deserialize_with = "null_as_unmeasured_lufs")]
     pub lufs_integrated: f32,
     pub is_5star: bool,
     pub is_unheard: bool,

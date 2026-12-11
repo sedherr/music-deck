@@ -92,7 +92,25 @@
   },
   "nullable_album": {
     "parsed": {
-      "rejected": true
+      "album": "",
+      "artist": "Björk",
+      "base_key": "8A",
+      "bpm": 140.0,
+      "cue_in_ms": 500,
+      "cue_out_ms": 300000,
+      "delta_camelot": 2,
+      "effective_bpm": 122.5,
+      "fold_mode": "start",
+      "half_time": false,
+      "is_5star": true,
+      "is_unheard": false,
+      "lufs_integrated": -9.5,
+      "needs_bumper": true,
+      "pitch_pct": -12.5,
+      "shifted_key": "6A",
+      "title": "Ça 🎧",
+      "track_id": "sha256:ab12",
+      "transition_style": "cut"
     },
     "send": {
       "album": null,
@@ -120,7 +138,25 @@
   },
   "nullable_artist": {
     "parsed": {
-      "rejected": true
+      "album": "Début",
+      "artist": "",
+      "base_key": "8A",
+      "bpm": 140.0,
+      "cue_in_ms": 500,
+      "cue_out_ms": 300000,
+      "delta_camelot": 2,
+      "effective_bpm": 122.5,
+      "fold_mode": "start",
+      "half_time": false,
+      "is_5star": true,
+      "is_unheard": false,
+      "lufs_integrated": -9.5,
+      "needs_bumper": true,
+      "pitch_pct": -12.5,
+      "shifted_key": "6A",
+      "title": "Ça 🎧",
+      "track_id": "sha256:ab12",
+      "transition_style": "cut"
     },
     "send": {
       "album": "Début",
@@ -148,7 +184,25 @@
   },
   "nullable_lufs": {
     "parsed": {
-      "rejected": true
+      "album": "Début",
+      "artist": "Björk",
+      "base_key": "8A",
+      "bpm": 140.0,
+      "cue_in_ms": 500,
+      "cue_out_ms": 300000,
+      "delta_camelot": 2,
+      "effective_bpm": 122.5,
+      "fold_mode": "start",
+      "half_time": false,
+      "is_5star": true,
+      "is_unheard": false,
+      "lufs_integrated": -14.0,
+      "needs_bumper": true,
+      "pitch_pct": -12.5,
+      "shifted_key": "6A",
+      "title": "Ça 🎧",
+      "track_id": "sha256:ab12",
+      "transition_style": "cut"
     },
     "send": {
       "album": "Début",
