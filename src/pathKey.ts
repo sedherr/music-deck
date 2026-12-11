@@ -6,7 +6,10 @@
 // against src-tauri/fixtures/path-keys.json, so add a row there whenever this changes.
 //
 // Windows-shaped paths (drive letter, `\\server`, `//server`, `\\?\`) fold case with full Unicode
-// folding like NTFS; POSIX paths stay case-sensitive.
+// folding like NTFS; POSIX paths stay case-sensitive. The shape decides here, while Rust decides by
+// the OS it was built for, so a path of the other OS's shape (a `/mnt/…` locator on Windows) keys
+// differently on the two sides. That is harmless because keys never cross IPC; compare TS keys
+// with TS keys only.
 
 /** `%XX` decoding over UTF-8 bytes, lossy like Rust `String::from_utf8_lossy`. */
 function percentDecode(s: string): string {
@@ -41,7 +44,10 @@ function normalizeSegments(rest: string, sep: "\\" | "/"): string {
 
 /** `to_unc_path` + `display_path` for a Windows-shaped path: `D:\x`, `\\server\share\x`. */
 function windowsDisplay(raw: string): string {
-  const s = raw.replace(/\//g, "\\");
+  let s = raw.replace(/\//g, "\\");
+  // Already extended-length: `\\?\UNC\…` and `\\?\D:\…` are re-normalized like their short forms.
+  if (s.startsWith("\\\\?\\UNC\\") || s.startsWith("\\\\?\\unc\\")) s = `\\\\${s.slice(8)}`;
+  else if (s.startsWith("\\\\?\\") && isDrive(s.slice(4))) s = s.slice(4);
   let unc: string;
   if (s.startsWith("\\\\?\\") || s.startsWith("\\\\.\\")) unc = s;
   else if (s.startsWith("\\\\")) unc = `\\\\?\\UNC\\${normalizeSegments(s.slice(2), "\\")}`;
@@ -61,7 +67,12 @@ export function pathKey(path: string): string {
     const dec = percentDecode(s.slice(8));
     s = isDrive(dec) ? dec : `/${dec}`;
   } else if (s.startsWith("file://")) {
-    s = percentDecode(s.slice(7));
+    // `file://localhost/x` is local; `file://server/share/x` (RFC 8089) is a UNC path.
+    const dec = percentDecode(s.slice(7));
+    if (dec.startsWith("localhost/")) {
+      const local = dec.slice(10);
+      s = isDrive(local) ? local : `/${local}`;
+    } else s = isDrive(dec) ? dec : `//${dec}`;
   }
   const windows = isDrive(s) || s.startsWith("\\\\") || s.startsWith("//");
   if (windows) {

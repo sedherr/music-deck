@@ -86,7 +86,7 @@ pub fn reveal_in_file_manager(paths: Vec<String>) -> R<RevealResult> {
             continue;
         }
         let display = crate::paths::display_path(stripped);
-        let key = norm_match_path(&display);
+        let key = crate::paths::compare_key(&display);
         if !seen.insert(key) {
             continue;
         }
@@ -219,7 +219,7 @@ pub async fn inspect_track_properties(
                 .unwrap_or_default();
             let stripped = raw_path.trim().strip_prefix("file://").unwrap_or(raw_path.trim());
             let display_path = crate::paths::display_path(stripped);
-            let norm = norm_match_path(&display_path);
+            let norm = crate::paths::compare_key(&display_path);
             let is_new_file = !norm.is_empty() && unique_files.insert(norm.clone());
 
             let probe = probe_cache.entry(norm.clone()).or_insert_with(|| {
@@ -344,7 +344,7 @@ pub async fn inspect_track_properties(
                     missing_files += 1;
                 }
                 if let Some(parent) = std::path::Path::new(&display_path).parent() {
-                    let pstr = norm_match_path(&parent.to_string_lossy());
+                    let pstr = crate::paths::compare_key(&parent.to_string_lossy());
                     if !pstr.is_empty() {
                         unique_folders.insert(pstr);
                     }

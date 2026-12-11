@@ -453,13 +453,14 @@ pub async fn move_to_recycle_bin(
         }
     }
 
-    // Only an exact standalone catalog file may bypass the normal archive write guard.
+    // Only a standalone catalog file (same compare_key as its catalog path) may bypass the
+    // normal archive write guard. Keys, not raw strings, so `D:/…` or `\\?\D:\…` spellings match.
     let mut catalog_paths = std::collections::HashSet::new();
     for path in &paths_to_trash {
         if let Some(id) = lookup_catalog_id_by_path(&state, path) {
             if let Some(track) = state.with_catalog(|c| c.track(&id))? {
-                if track.cue_start_sample.is_none() && track.path == *path {
-                    catalog_paths.insert(track.path);
+                if track.cue_start_sample.is_none() && crate::paths::compare_key(&track.path) == crate::paths::compare_key(path) {
+                    catalog_paths.insert(crate::paths::compare_key(&track.path));
                 }
             }
         }

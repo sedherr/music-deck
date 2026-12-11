@@ -249,7 +249,16 @@ pub fn to_unc_path(input: &str) -> PathBuf {
             s = format!("/{dec}");
         }
     } else if let Some(rest) = s.strip_prefix("file://") {
-        s = percent_decode(rest);
+        // `file://localhost/x` is local; `file://server/share/x` (RFC 8089) is a UNC path.
+        let dec = percent_decode(rest);
+        let is_drive = |d: &str| d.len() >= 2 && d.as_bytes()[1] == b':' && d.as_bytes()[0].is_ascii_alphabetic();
+        s = if let Some(local) = dec.strip_prefix("localhost/") {
+            if is_drive(local) { local.to_string() } else { format!("/{local}") }
+        } else if is_drive(&dec) {
+            dec
+        } else {
+            format!("//{dec}")
+        };
     }
 
     #[cfg(not(windows))]
@@ -264,6 +273,18 @@ pub fn to_unc_path(input: &str) -> PathBuf {
 
     let s = s.replace('/', "\\");
 
+    // Already extended-length: still drop `.`/`..` and doubled separators, so the long and
+    // short spellings of one path normalize alike. Other `\\?\` forms (volume GUIDs,
+    // GLOBALROOT) and `\\.\` device paths are kept as given.
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        return PathBuf::from(format!(r"\\?\UNC\{}", normalize_segments(rest)));
+    }
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 2 && rest.as_bytes()[1] == b':' && rest.as_bytes()[0].is_ascii_alphabetic() => {
+            rest.to_string()
+        }
+        _ => s,
+    };
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
         return PathBuf::from(s);
     }

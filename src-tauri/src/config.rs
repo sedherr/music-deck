@@ -190,8 +190,7 @@ pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let key = trimmed.to_ascii_lowercase();
-        if seen.insert(key) {
+        if seen.insert(paths::compare_key(&trimmed)) {
             clean_folders.push(trimmed);
         }
     }

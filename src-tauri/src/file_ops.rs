@@ -716,7 +716,10 @@ fn collect_input_files_promoting(
             continue;
         }
         if unc.is_file() {
-            let key = paths::display_path(&unc.to_string_lossy()).to_lowercase();
+            // Inputs dedup by compare_key: case-distinct files on a case-sensitive POSIX volume
+            // are both kept. Destination sets below stay case-folded (fail safe on case-insensitive
+            // volumes: a false "duplicate target" refuses, a missed one could overwrite).
+            let key = paths::compare_key(&unc.to_string_lossy());
             if seen.insert(key) {
                 if is_ext_in(&unc, AUDIO_EXTS) {
                     if let (Some(parent), Some(name)) =
@@ -740,7 +743,7 @@ fn collect_input_files_promoting(
                     continue;
                 }
                 let p = entry.into_path();
-                let key = paths::display_path(&p.to_string_lossy()).to_lowercase();
+                let key = paths::compare_key(&p.to_string_lossy());
                 if !seen.insert(key) {
                     continue;
                 }
@@ -787,7 +790,7 @@ fn collect_input_files_promoting(
             continue;
         }
         for p in folder_companions {
-            let key = paths::display_path(&p.to_string_lossy()).to_lowercase();
+            let key = paths::compare_key(&p.to_string_lossy());
             if seen.insert(key) {
                 companions.push(p);
             }
@@ -1555,8 +1558,8 @@ where
     for pair in approved_pairs {
         let from_disp = paths::display_path(&pair.source);
         let to_disp = paths::display_path(&pair.destination);
-        let src_key = from_disp.to_lowercase();
-        let dst_key = to_disp.to_lowercase();
+        let src_key = paths::compare_key(&from_disp);
+        let dst_key = to_disp.to_lowercase(); // case-folded on every OS: see collect_input_files_promoting
         let src_unc = paths::to_unc_path(&from_disp);
         let dst_unc = paths::to_unc_path(&to_disp);
 
