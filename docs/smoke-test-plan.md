@@ -1,6 +1,6 @@
 # Smoke-test and edge-case plan
 
-Written 2026-12-11. Built for the IPC-types migration ([`ipc-types-plan.md`](ipc-types-plan.md)),
+Written 2026-12-11; revision 2 after Gemini's red-team review (see `ipc-types-plan.md` §10). Built for the IPC-types migration ([`ipc-types-plan.md`](ipc-types-plan.md)),
 but reusable for any release: layers A–C apply to every change, D is the IPC-specific catalogue.
 
 **Rule zero (unchanged):** never touch `D:\Music`, `D:\Music_Canonical`, `D:\Music_Index`.
@@ -13,14 +13,18 @@ Already in place: check-invariants, the regression tests, `tsc`, the zero-warnin
 
 | Check | Catches |
 |---|---|
-| Golden wire snapshots (`fixtures/ipc-golden/`) | Any byte change in what Rust sends: renamed or reordered field, `null` ↔ missing, enum spelling |
-| Argument round-trip tests: TS-shaped JSON → `serde_json::from_str::<Args>()` | Arg renames, camelCase ↔ snake_case, `null` vs missing optional args |
-| `check-bindings.mjs` | Generated TS out of date with Rust |
-| `check-ipc-contract.mjs` (+ its mutation tests) | Command registered but not typed, or typed but gone; arg names; return type names |
-| `tsc` against generated types | UI code using a field that doesn't exist or has the wrong type |
+| Golden wire snapshots (`fixtures/ipc-golden/`), compared as **JSON trees**, not text, so `HashMap` order can't flake them | Any change in what Rust sends: renamed field, `null` ↔ missing, enum spelling. Each type has a minimal (`None`/empty) and a full (`Some`/unicode/max) fixture, plus one per enum variant and per `Ok`/`Err` branch |
+| Input goldens: TS-shaped JSON → `serde_json::from_str::<T>()` for every `Deserialize`-only type and partial (`RadioParams`) | Missing vs `null` optionals, every action variant, partial objects |
+| Captured `music-core` response fixtures → Rust types (`RadioArcItem`, radio crates) | Python core and the Rust fallback drifting apart |
+| `check-bindings.mjs` (from step 1 on) | Generated TS out of date with Rust; `TS_RS_LARGE_INT` missing (a pinned test fails on `bigint`) |
+| `check-ipc-contract.mjs` (+ its mutation tests) | Command registered but not typed, or typed but gone; arg names; return types; unknown event channel or payload; any raw `.emit("` outside `emit_event` |
+| `tsc` against generated types, incl. the typed preview handler table | UI or preview code using a field that doesn't exist or has the wrong type; missing preview handlers |
+| Finite-float tests at each sanitised source (`SetPitch`, crossfader, taste, atlas UV, RG peak) | `NaN`/`inf` reaching the wire as `null` |
 
 CI already runs `npm run check` on Windows, macOS and Ubuntu, so the POSIX paths
-(case-sensitive keys, `/` roots) are covered there.
+(case-sensitive keys, `/` roots) are covered there. CI is also the only place
+`#[cfg(not(windows))]` code (`cpal_out.rs`) is compiled and exported, so **a binding change is not
+done until all three OSes are green.**
 
 ## Layer B: browser preview, scripted (no Rust, ~1 min)
 
@@ -28,7 +32,9 @@ CI already runs `npm run check` on Windows, macOS and Ubuntu, so the POSIX paths
 can no longer return impossible shapes.
 - [ ] App loads, library count matches the preview fixture, first rows render, **zero console errors**.
 - [ ] Call every `api.*` method once from a script (`window.__smoke()`, dev-only) and assert that
-  each resolves or rejects with a string. Nothing throws a `TypeError`.
+  each resolves or rejects with a **string**. Nothing throws a `TypeError`. This assertion only
+  holds after step 8 (the preview backend throws `Error` objects today); before that, record
+  failures instead of gating on them.
 - [ ] Each view opens once (Library, Galaxy, Auto DJ, Sample Jar, Scout, Settings, Tagger,
   Properties, Onboarding) with no console errors.
 
@@ -62,9 +68,12 @@ Checklist, one line per command group. Every IPC command gets exercised at least
 | Covers/Galaxy | Open Galaxy; hover; zoom | Atlas mips load; points render |
 | Playlists | Create, add, reorder, remove, rename; edit the same playlist from two windows/tabs | Revision conflict handled; `playlists://updated` refreshes the sidebar |
 | Session restore | Play a track, quit, relaunch | Last track restored, stopped and highlighted; Play resumes it |
-| Incoming + move | Preview the move; exclude one; execute; watch progress; **Undo**; Cancel a large batch | Companions grouped with their album; progress events; undo restores and relinks playlists; nothing deleted |
+| Incoming + move | Preview the move; exclude one; execute; watch progress; **Undo**; Cancel a large batch; preview once with the destination on a network or virtual drive if available | Companions grouped with their album; progress events; undo restores and relinks playlists (undo returns the result without `moved_tracks`); nothing deleted; free space shows sensibly, never `NaN` or a huge number |
 | Tagger | Find Tags on the playing file (incl. a `\\?\`-shaped path); preview; apply on a **sandbox copy** only; undo | Diff correct; hardlink count unchanged after the write; undo restores |
-| Radio | Start, skip, chop, stop | `radio://state` updates; replenish failure shows a toast |
+| Radio | Start, skip, chop, stop, **once with `music-core` online and once offline** (Rust SQLite fallback) | `radio://state` updates; crates and arc look the same from both producers; replenish failure shows a toast |
+| Media keys | Play/pause/next from the keyboard media keys, a global hotkey, and the Windows media flyout (SMTC) | All three producers of `audio://media-key` work |
+| Audio devices | Open the device list; switch device | List populated (the now-shared `AudioDeviceInfo`) |
+| Diagnostics | Open Settings → Diagnostics | Log entries render (now typed `LogEntry`); no `[object Object]` |
 | Scout / Sample Jar / Auto DJ | Open each; run one action | Progress events; no console errors |
 | Settings | Change, save, relaunch; add an accented library folder twice with different case | Persisted; duplicate folder rejected (`samePath`) |
 | Core offline | Run with `music-core` unreachable | "Core offline" state; `core://error` handled; the `Value`-returning core commands fail gracefully |
@@ -78,12 +87,15 @@ Each item is either covered by an automated test (✓A) or by a layer-C row (✓
 neither blocks the merge.
 
 ### Numbers
-1. **Integers above 2^53**: JSON numbers silently lose precision in JS. Audit every `i64`/`u64`
-   for hashes, nanosecond times and sample positions on long files. Fix by sending a string or
-   proving the range. ✓A (golden test with a max-realistic value)
-2. **Non-finite floats** (`NaN`, `inf`) serialise as `null`. Find the float fields that can be
-   non-finite (BPM, loudness, spectrum, similarity, ratings). Each one is either clamped in Rust
-   or typed `number | null`. ✓A
+1. **Integers above 2^53**: JSON numbers silently lose precision in JS.
+   - `sync_state.mtime_ns` already exceeds 2^53, so it must stay internal (never exported).
+   - `MovePreviewResult.free_bytes` can be `u64::MAX` on quota-less network mounts, so it is
+     clamped to 2^53−1.
+   - Everything else gets a golden test at its max-realistic value. ✓A
+2. **Non-finite floats** (`NaN`, `inf`) serialise as `null`, and `NaN.clamp()` stays `NaN`. These
+   are fixed at the source (see `ipc-types-plan.md` §4.7), with one test per source. ✓A
+2b. **`TS_RS_LARGE_INT` not applied** (config resolved from cwd): a pinned test asserts the
+   exported text says `number`. ✓A
 3. **Negative values in `u64`-typed TS numbers**: N/A on the wire, but check the
    `i64` → `u64` casts in Rust don't wrap (e.g. `duration_ms` from a corrupt file). ✓C (corrupt file)
 4. **`usize` export**: undocumented in `ts-rs`. Pin the output with a test. ✓A
@@ -93,24 +105,39 @@ neither blocks the merge.
    doing `=== null` / `!== undefined` must be checked at each such field. ✓A golden + `tsc`
 6. **Optional command args**: send `null` vs omit (`mip: mip ?? null`). Test both against
    `Option<T>` params. ✓A round-trip
+6b. **Partial structs as input** (`radio_start` with `{}` or one field of `RadioParams`; old
+   `config.json` missing new fields): distinct from a missing top-level arg. ✓A input goldens
+6c. **Input-only optionals** (`{ action: "trigger_chop" }` without `beats`) must stay valid TS
+   after the swap (`#[ts(optional = nullable)]`). ✓A `tsc`
 7. **Empty collections**: `[]` vs `null` for `Vec`, and `{}` for maps. ✓A golden
 
 ### Shape
 8. **Tagged enums** (`op`, `action`): every variant has a golden test, and the TS union is
    exhaustive (`switch` + `never`). ✓A
-9. **Untagged enum** (`ValuesRepr`): both representations round-trip. ✓A
+9. **No untagged or on-disk types leak into bindings** (`ValuesRepr`, `TagJournal*`,
+   `MoveJournal*` are journal formats, not IPC). ✓A (a bindings-dir listing check)
 10. **`flatten`**: no field-name collisions between the flattened and outer structs. ✓A golden
 11. **Enum-keyed maps** (`BTreeMap<TagField, String>`): the key spelling matches the TS union. ✓A
 12. **Field renames**: `rename_all` on some structs but not others. Snake_case fields must stay
     snake_case (the UI reads `duration_ms`, not `durationMs`). ✓A golden
-13. **Ad-hoc `json!` events** (4) become structs. Keys must stay camelCase exactly as today
-    (`trackId`, `positionMs`). ✓A golden
+13. **Ad-hoc `json!` events** (3, in `events.rs`) become structs. Keys must stay camelCase
+    exactly as today (`trackId`, `positionMs`). ✓A golden
+13b. **All 18 `EventMap` channels**, including multi-producer ones (`audio://media-key` from
+    hotkeys/SMTC/media controls; `audio://error` from events and hotkeys): every emit site goes
+    through `emit_event` and is contract-checked. ✓A + ✓C (media keys row)
+13c. **Narrowed string unions** (`mode` → `OutputMode`, `"A" | "B"`, `status`, `phase`): each
+    Rust producer is tested to stay inside the union (e.g. `"32f Radio"` vs `OutputMode`). ✓A
+13d. **HashMap key order** (`global_hotkeys`, `codecs`) never makes a golden flaky: compare JSON
+    trees. ✓A
 
 ### Transport
 14. **Raw-bytes commands** (3, `ipc::Response`): excluded from generation, typed `ArrayBuffer`
     by hand; check they still arrive as bytes, not JSON. ✓C (waveform, covers)
-15. **`Value` returns** (7): each becomes a struct with a golden test, or `unknown` with
-    validation at the call site. ✓A/✓C (core offline)
+15. **`Value` returns** (8, incl. `search_loops`), plus the 9 phantom TS types: each becomes a
+    struct with a golden test **before** the swap, or `JsonValue` with narrowing at the call site.
+    ✓A/✓C (core offline)
+15b. **Dual producers** (`music-core` HTTP vs Rust fallback for radio crates/arc): a captured
+    core fixture deserializes, and the radio is smoke-tested online and offline. ✓A + ✓C
 16. **Errors** stay `String`. A command that panics vs one that returns `Err`: the UI shows a toast
     in both cases. ✓C
 17. **Event before listener**: early `core://status`/`audio://status` emits before the UI
@@ -126,13 +153,16 @@ neither blocks the merge.
 ### Compatibility
 21. **Persisted data**: saved sessions (`ext:` ids, frozen), `localStorage`/WebView state and
     `config.json` must still load after the swap. Relaunch with pre-migration state. ✓C
-22. **Preview backend**: after the `Commands` typing, it either matches real shapes or fails
-    `tsc`. ✓A
+22. **Preview backend**: only once its handler table is typed (step 8, not just
+    `Backend.call`) does it either match real shapes or fail `tsc`. That includes the 5 missing
+    tagger/discogs handlers, the numeric `semantic_search` `track_id` and string rejections. ✓A
+22b. **Per-OS type twins** (`AudioDeviceInfo` in `wasapi_out` vs `cpal_out`): unified before
+    deriving; bindings checked on all three CI OSes. ✓A (CI)
 23. **Mixed versions**: none. The UI and core ship together in one binary. Note it and move on.
 
 ## Exit criteria
 
-- Layer A is green on all three CI OSes.
+- Layer A is green on all three CI OSes (required: some types only compile off Windows).
 - Layer B: no console errors.
 - Layer C: every row passes on Windows, with results in the PR.
 - Every layer-D item is ticked.
