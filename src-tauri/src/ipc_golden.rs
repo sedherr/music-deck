@@ -839,8 +839,8 @@ mod moves_tagger_scout_jar {
                                 "space_warning": "Only 500 GB free" }),
                     ),
                 ),
-                // Quota-less network/FUSE mounts can report u64::MAX: above 2^53, so the UI reads a
-                // rounded number (ipc-types-plan §4.1, clamped in step 4).
+                // Quota-less network/FUSE mounts can report u64::MAX: above 2^53, which JS would
+                // round. Clamped to Number.MAX_SAFE_INTEGER on the wire (ipc-types-plan W3).
                 ("free_bytes_u64_max", result(vec![], json!({ "free_bytes": u64::MAX }))),
             ],
         );

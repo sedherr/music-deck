@@ -59,6 +59,15 @@ pub struct MovePreviewItem {
     pub same_volume: bool,
 }
 
+/// Largest integer a JS `number` holds exactly (`Number.MAX_SAFE_INTEGER`).
+pub const JS_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Some mounts (no quota) report `u64::MAX` free bytes, which JS rounds to a different number.
+/// Clamp on the wire only; Rust keeps the real value for its own checks (ipc-types-plan W3).
+fn js_safe_bytes<S: serde::Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&v.map(|b| b.min(JS_MAX_SAFE_INTEGER)), s)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovePreviewResult {
     pub destination_root: String,
@@ -73,7 +82,7 @@ pub struct MovePreviewResult {
     pub upgrade_count: usize,
     pub total_bytes: u64,
     /// Free bytes available to this user on the destination volume (`None` if unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "js_safe_bytes")]
     pub free_bytes: Option<u64>,
     /// True when every ready source sits on the destination volume. Moves stage-copy one file
     /// at a time and delete the source after verifying, so only the largest file needs headroom.
