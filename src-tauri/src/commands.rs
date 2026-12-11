@@ -2603,9 +2603,16 @@ pub async fn preview_move_to_library(
                 .collect())
         })
         .ok();
+    let incoming_roots = crate::config::get().incoming_folders;
     tokio::task::spawn_blocking(move || {
         let index = catalog_entries.map(file_ops::CatalogDuplicateIndex::from_entries);
-        file_ops::preview_move_with_catalog(&sources, &approved_root, &template, index.as_ref())
+        file_ops::preview_move_with_catalog(
+            &sources,
+            &approved_root,
+            &template,
+            index.as_ref(),
+            &incoming_roots,
+        )
     })
     .await
     .map_err(|e| format!("preview join failed: {e}"))?
@@ -2686,11 +2693,18 @@ pub async fn execute_move_to_library(
     let app_emit = app.clone();
     let op_id_for_worker = op_id.clone();
     let cancel_for_worker = cancel_flag.clone();
+    let incoming_roots = crate::config::get().incoming_folders;
     let move_res = tokio::task::spawn_blocking(move || {
         let pairs = match approved_pairs {
             Some(p) => p,
             None => {
-                let preview = file_ops::preview_move(&sources, &approved_root, &template)?;
+                let preview = file_ops::preview_move_with_catalog(
+                    &sources,
+                    &approved_root,
+                    &template,
+                    None,
+                    &incoming_roots,
+                )?;
                 preview
                     .items
                     .into_iter()

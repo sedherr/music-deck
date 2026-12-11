@@ -555,10 +555,23 @@ fn render_template(template: &str, m: &TrackMeta) -> Vec<String> {
     out
 }
 
-fn collect_input_files(sources: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// Collects audio + companion files from `sources` (files and/or folders).
+///
+/// Individually listed audio files are "promoted" to their folder's companions (`.cue`, cover art,
+/// `.log`, …) when **every** audio file directly inside that folder is part of the request, so a
+/// whole-album selection behaves like moving the folder. Partial-folder selections stay file-only.
+/// Folders listed in `no_promote_roots` (e.g. the configured Incoming roots, where unrelated loose
+/// downloads may sit side by side) never donate companions this way.
+fn collect_input_files_promoting(
+    sources: &[String],
+    no_promote_roots: &[String],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut audio = Vec::new();
     let mut companions = Vec::new();
     let mut seen = HashSet::new();
+    // Parent folder key -> (folder path, explicitly requested audio basenames, lowercased).
+    let mut loose_audio_by_folder: std::collections::BTreeMap<String, (PathBuf, HashSet<String>)> =
+        std::collections::BTreeMap::new();
 
     for raw in sources {
         let unc = paths::to_unc_path(raw);
@@ -569,6 +582,16 @@ fn collect_input_files(sources: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
             let key = paths::display_path(&unc.to_string_lossy()).to_lowercase();
             if seen.insert(key) {
                 if is_ext_in(&unc, AUDIO_EXTS) {
+                    if let (Some(parent), Some(name)) =
+                        (unc.parent(), unc.file_name().and_then(|n| n.to_str()))
+                    {
+                        let pkey = paths::display_path(&parent.to_string_lossy()).to_lowercase();
+                        loose_audio_by_folder
+                            .entry(pkey)
+                            .or_insert_with(|| (parent.to_path_buf(), HashSet::new()))
+                            .1
+                            .insert(name.to_lowercase());
+                    }
                     audio.push(unc);
                 } else if is_ext_in(&unc, COMPANION_EXTS) {
                     companions.push(unc);
@@ -592,6 +615,45 @@ fn collect_input_files(sources: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
             }
         }
     }
+
+    let excluded: HashSet<String> = no_promote_roots
+        .iter()
+        .map(|r| paths::display_path(r).trim_end_matches(['\\', '/']).to_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    for (pkey, (folder, requested)) in &loose_audio_by_folder {
+        if excluded.contains(pkey.trim_end_matches(['\\', '/'])) {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(folder) else { continue };
+        let mut folder_companions = Vec::new();
+        let mut fully_selected = true;
+        for entry in read.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let p = entry.path();
+            if is_ext_in(&p, AUDIO_EXTS) {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if !requested.contains(&name) {
+                    fully_selected = false;
+                    break;
+                }
+            } else if is_ext_in(&p, COMPANION_EXTS) {
+                folder_companions.push(p);
+            }
+        }
+        if !fully_selected {
+            continue;
+        }
+        for p in folder_companions {
+            let key = paths::display_path(&p.to_string_lossy()).to_lowercase();
+            if seen.insert(key) {
+                companions.push(p);
+            }
+        }
+    }
+
     audio.sort();
     companions.sort();
     (audio, companions)
@@ -663,7 +725,7 @@ pub fn preview_move(
     ingest_root: &str,
     template: &str,
 ) -> Result<MovePreviewResult, String> {
-    preview_move_with_catalog(sources, ingest_root, template, None)
+    preview_move_with_catalog(sources, ingest_root, template, None, &[])
 }
 
 /// Computes a dry-run preview with optional read-only catalog advisory duplicate/upgrade badges,
@@ -673,6 +735,7 @@ pub fn preview_move_with_catalog(
     ingest_root: &str,
     template: &str,
     catalog_index: Option<&CatalogDuplicateIndex>,
+    no_promote_roots: &[String],
 ) -> Result<MovePreviewResult, String> {
     let dest_root_unc = paths::validate_ingest_root(ingest_root)?;
     let dest_root_clean = paths::display_path(&dest_root_unc.to_string_lossy());
@@ -683,7 +746,7 @@ pub fn preview_move_with_catalog(
     };
     let tpl_has_disc = tpl.contains("{disc}");
 
-    let (audio_files, companion_files) = collect_input_files(sources);
+    let (audio_files, companion_files) = collect_input_files_promoting(sources, no_promote_roots);
 
     // Pre-read metadata and index audio basenames per source folder for conservative CUE
     // validation and consistent whole-album multi-disc detection.
@@ -2089,6 +2152,102 @@ mod tests {
         // Second undo on the same operation_id is a safe no-op.
         let undone_again = undo_move_by_id_with_journal_dir(&res.operation_id, &journal_dir).unwrap();
         assert_eq!(undone_again.moved, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whole_folder_file_selection_carries_companions_and_preserves_cue_names() {
+        let root = test_root("companion_promotion");
+        let incoming = root.join("Incoming");
+        let album = incoming.join("Cue Album");
+        let ingest_dir = root.join("Ingest");
+        let journal_dir = root.join("Journals");
+        fs::create_dir_all(&album).unwrap();
+        fs::create_dir_all(&ingest_dir).unwrap();
+
+        let a1 = album.join("01 - Cue Song 1.wav");
+        let a2 = album.join("02 - Cue Song 2.wav");
+        fs::write(&a1, b"fake-wav-one").unwrap();
+        fs::write(&a2, b"fake-wav-two").unwrap();
+        fs::write(
+            album.join("album.cue"),
+            "FILE \"01 - Cue Song 1.wav\" WAVE\n  TRACK 01 AUDIO\nFILE \"02 - Cue Song 2.wav\" WAVE\n  TRACK 02 AUDIO\n",
+        )
+        .unwrap();
+        fs::write(album.join("cover.jpg"), b"fake-jpg").unwrap();
+        fs::write(album.join("rip.log"), b"fake-log").unwrap();
+        // A loose download sitting in the Incoming root must never be swept along.
+        fs::write(incoming.join("loose.mp3"), b"fake-mp3").unwrap();
+        fs::write(incoming.join("readme.txt"), b"unrelated").unwrap();
+
+        let ingest = ingest_dir.to_string_lossy().to_string();
+        let roots = vec![incoming.to_string_lossy().to_string()];
+
+        // Partial selection stays file-only.
+        let partial = preview_move_with_catalog(
+            &[a1.to_string_lossy().to_string()],
+            &ingest,
+            DEFAULT_MOVE_TEMPLATE,
+            None,
+            &roots,
+        )
+        .unwrap();
+        assert!(partial.items.iter().all(|i| !i.is_companion));
+
+        // Loose files in an excluded Incoming root do not donate companions.
+        let loose = preview_move_with_catalog(
+            &[incoming.join("loose.mp3").to_string_lossy().to_string()],
+            &ingest,
+            DEFAULT_MOVE_TEMPLATE,
+            None,
+            &roots,
+        )
+        .unwrap();
+        assert!(loose.items.iter().all(|i| !i.is_companion));
+
+        // Every audio file selected individually -> companions follow, CUE names preserved.
+        let sources = vec![a1.to_string_lossy().to_string(), a2.to_string_lossy().to_string()];
+        let preview =
+            preview_move_with_catalog(&sources, &ingest, DEFAULT_MOVE_TEMPLATE, None, &roots)
+                .unwrap();
+        let companions: Vec<_> = preview.items.iter().filter(|i| i.is_companion).collect();
+        assert_eq!(companions.len(), 3, "cue + cover + log expected: {:?}", preview.items);
+        for audio in preview.items.iter().filter(|i| !i.is_companion) {
+            assert_eq!(audio.reason.as_deref(), Some("CUE-linked filename preserved"));
+            assert!(audio.destination.ends_with(".wav"));
+            assert!(audio.destination.contains("Cue Song"), "got {}", audio.destination);
+        }
+        assert_eq!(preview.ready_count, 5);
+
+        let pairs: Vec<ApprovedMovePair> = preview
+            .items
+            .iter()
+            .filter(|i| i.status == "ready")
+            .map(|i| ApprovedMovePair {
+                source: i.source.clone(),
+                destination: i.destination.clone(),
+                is_companion: i.is_companion,
+                expected_size_bytes: Some(i.size_bytes),
+            })
+            .collect();
+        let res = execute_approved_move_with_journal_dir_progress(
+            &pairs,
+            &ingest,
+            &journal_dir,
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res.moved, 5);
+        assert!(!album.exists(), "emptied download folder must be pruned");
+        assert!(incoming.join("readme.txt").exists());
+
+        let undone = undo_move_by_id_with_journal_dir(&res.operation_id, &journal_dir).unwrap();
+        assert_eq!(undone.moved, 5);
+        assert!(album.join("album.cue").exists());
+        assert!(a1.exists() && a2.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
