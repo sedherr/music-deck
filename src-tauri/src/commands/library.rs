@@ -481,7 +481,7 @@ pub struct Diagnostics {
     core: CoreStatus,
     catalog: Value,
     telemetry: Value,
-    log: Vec<Value>,
+    log: Vec<super::LogEntry>,
 }
 
 #[tauri::command]

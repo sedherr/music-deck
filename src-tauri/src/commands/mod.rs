@@ -33,7 +33,7 @@ pub struct AppState {
     pub telemetry: Mutex<Option<Telemetry>>,
     pub engine: EngineHandle,
     pub core: CoreClient,
-    pub log: Mutex<Vec<Value>>,
+    pub log: Mutex<Vec<LogEntry>>,
     pub scout_busy: AtomicBool,
     pub last_scout_seeds: Mutex<std::collections::HashSet<String>>,
     pub shell_ingress: Arc<ShellIngress>,
@@ -160,10 +160,25 @@ impl AppState {
 
     pub fn push_log(&self, source: &str, message: &str) {
         if let Ok(mut l) = self.log.lock() {
-            l.push(json!({ "at": chrono::Utc::now().to_rfc3339(), "source": source, "message": message }));
+            l.push(LogEntry::now(source, message));
             let excess = l.len().saturating_sub(200);
             l.drain(..excess);
         }
+    }
+}
+
+/// One in-memory diagnostics log line (`get_diagnostics().log`, newest last, capped at 200).
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEntry {
+    /// RFC 3339 UTC timestamp.
+    pub at: String,
+    pub source: String,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn now(source: &str, message: &str) -> Self {
+        Self { at: chrono::Utc::now().to_rfc3339(), source: source.to_string(), message: message.to_string() }
     }
 }
 
@@ -215,3 +230,20 @@ pub use settings::*;
 pub use release_scout::*;
 pub use moves::*;
 pub use shell::*;
+
+#[cfg(test)]
+mod log_entry_tests {
+    use super::LogEntry;
+    use serde_json::json;
+
+    /// Wire golden: `LogEntry` serialises exactly like the `json!` object it replaced (compared as
+    /// JSON trees, so key order is irrelevant).
+    #[test]
+    fn log_entry_wire_shape_matches_previous_json() {
+        let e = LogEntry { at: "2026-12-11T10:00:00+00:00".into(), source: "core".into(), message: "Ünïcode ✓".into() };
+        let old = json!({ "at": "2026-12-11T10:00:00+00:00", "source": "core", "message": "Ünïcode ✓" });
+        assert_eq!(serde_json::to_value(&e).unwrap(), old);
+        let fresh = serde_json::to_value(LogEntry::now("s", "m")).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(fresh["at"].as_str().unwrap()).is_ok(), "at stays RFC 3339");
+    }
+}
