@@ -263,3 +263,10 @@ test("Explorer lookup uses full catalog path_index (raw + canonical) and omits n
   const drawerTs = read("src/views/LibraryDrawer.ts");
   assert.match(drawerTs, /store\.sub\("tracks-meta"[\s\S]*neighborCache\.clear\(\)/, "LibraryDrawer must clear neighborCache on tracks-meta updates");
 });
+
+test("v0.5.7 Bug B: Undo Last Move rescans Incoming and forgets stale move mappings", () => {
+  const sd = read("src/views/SettingsDialog.ts");
+  const undo = sd.slice(sd.indexOf("const runUndoLastMove"), sd.indexOf("const refreshMovePreview"));
+  assert.match(undo, /store\.emit\("incoming"\)/, "undo success must trigger the same Incoming rescan as a move");
+  assert.match(undo, /forgetMovedPaths\(res\.moved_pairs\)/, "undo must drop original->library path mappings");
+});

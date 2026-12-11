@@ -34,6 +34,7 @@ import {
   loadLibrary,
   playFrom,
   recordMovedPaths,
+  forgetMovedPaths,
   refreshCoreHealth,
   reconnectDaemon,
   setFollowPlaying,
@@ -1053,6 +1054,9 @@ export class SettingsController {
         this.lastMovedCount = 0;
         this.lastPublishedCount = 0;
         this.lastMovedTracks = [];
+        if (res.moved_pairs?.length) forgetMovedPaths(res.moved_pairs);
+        // Restored files are back in their download folders: rescan Incoming like a move does.
+        store.emit("incoming");
         if (res.failed > 0 || res.skipped > 0 || res.errors.length > 0) {
           toast(`Undo restored ${res.moved}, skipped ${res.skipped}, failed ${res.failed}: ${res.errors[0] ?? ""}`, "error");
         } else {

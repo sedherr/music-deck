@@ -144,6 +144,14 @@ export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
   }
 }
 
+/** Forgets `original -> library` mappings for files an Undo restored (pairs in restore direction). */
+export function forgetMovedPaths(restored: { from: string; to: string }[]): void {
+  for (const p of restored) {
+    const originalKey = normalizePathKey(p.to);
+    if (originalKey) movedPathMap.delete(originalKey);
+  }
+}
+
 /** Removes trashed external paths from `store.byId` and `store.queue` cleanly. */
 export function removeTracksByPath(paths: string[]): void {
   if (!paths.length) return;
