@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slices 1–2 (library, playlists, config; audio, radio, events). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slices 1–3 (library, playlists, config; audio, radio, events; moves, tagger, scout, sample jar). Next: slice 4. Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -204,8 +204,15 @@ Typing `Backend.call` does **not** type-check `previewBackend.ts`, whose handler
     into the Rust type
   - smoke layer C runs the radio both online and offline
 - **Raw-bytes commands** are outside JSON: they get no golden, and they're smoke-tested.
-- **Sliced** into three commits (Catalog/Playlists/Config · Audio/Radio/Events ·
-  Moves/Tagger/Scout/Jar), so each one is reviewable.
+- **Sliced** into four commits (Catalog/Playlists/Config · Audio/Radio/Events ·
+  Moves/Tagger/Scout/Jar · Settings/Diagnostics/Shell/Core), so each one is reviewable. Slice 4
+  was added after slice 3: a scan of every command return type found 10 types outside the
+  first three groups (`AiReadiness`, `CoreStatus`, `Diagnostics`, `ResolvedShellBatch`,
+  `RevealResult`, `SearchHit`, `ShellMenuStatus`, `TailscaleStatus`, `TrackPropertiesReport`,
+  `UpdateInfo`), plus the `core://*`, `indexer://progress`, `library://updated` and
+  `shell://inbox-updated` event payloads.
+- **Coverage is enforced, not remembered:** from step 2 on, a test fails when a type with
+  `#[derive(TS)]` has no golden case.
 
 ## 7. Rollout: one commit (or slice) each, `npm run check` green at every step
 
@@ -272,3 +279,4 @@ v0.5.7 merges.
 | D1 | slice 2, `music_core_radio_arc_item` golden | `music-core` `_make_item` sends `artist`, `album`, `lufs_integrated` via `row.get(...)`, so they can be `null`. Rust `RadioArcItem` has them as `String`/`f32`. | One such item makes `plan_arc_with_fallback` drop the **whole** core arc (`.ok()`), and the radio silently uses the Rust planner. Fix: make them `Option`/defaulted in Rust (or non-null in core), and log when a core arc is rejected. |
 | D2 | slice 2, `radio_deck_action` golden | `deck` is a `String`; `"C"` is accepted. | Depends on the engine's handling; to check in step 3 (§4.8). |
 | D3 | slice 2, `radio_params` golden | `f32` fields widen on the wire (`0.7` → `0.699999988079071`). | Cosmetic; the UI must not compare these for equality with literals. |
+| D4 | slice 3, `move_preview_result` golden | `free_bytes: Option<u64>` can be `u64::MAX` on quota-less mounts and goes out as `18446744073709551615`. | JS rounds it to `18446744073709552000`; free-space display/warnings on such mounts are meaningless. Clamp to 2^53−1 (§4.1). |

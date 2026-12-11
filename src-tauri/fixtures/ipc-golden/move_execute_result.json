@@ -1,0 +1,40 @@
+{
+  "full": {
+    "cancelled": true,
+    "errors": [
+      "Access denied ✗"
+    ],
+    "failed": 1,
+    "locked_sources": [
+      {
+        "from": "D:\\Incoming\\b.flac",
+        "to": "D:\\Music\\b.flac"
+      }
+    ],
+    "moved": 2,
+    "moved_pairs": [
+      {
+        "from": "D:\\Incoming\\a.flac",
+        "to": "D:\\Music\\Ça\\a.flac"
+      }
+    ],
+    "operation_id": "op-1",
+    "pruned_dirs": 3,
+    "recovery_needed": true,
+    "skipped": 1,
+    "undo_available": true
+  },
+  "min": {
+    "cancelled": false,
+    "errors": [],
+    "failed": 0,
+    "locked_sources": [],
+    "moved": 0,
+    "moved_pairs": [],
+    "operation_id": "",
+    "pruned_dirs": 0,
+    "recovery_needed": false,
+    "skipped": 0,
+    "undo_available": false
+  }
+}

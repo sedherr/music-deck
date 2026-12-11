@@ -1,0 +1,20 @@
+{
+  "full": {
+    "created_at": "2026-12-11T10:00:00+01:00",
+    "operation_id": "op-2",
+    "paths": [
+      "D:\\Incoming\\Ça.flac"
+    ],
+    "release_label": "Björk – Début",
+    "source": "musicbrainz",
+    "total_pending": 1
+  },
+  "min": {
+    "created_at": "2026-12-11T10:00:00Z",
+    "operation_id": "op-1",
+    "paths": [],
+    "release_label": null,
+    "source": null,
+    "total_pending": 0
+  }
+}

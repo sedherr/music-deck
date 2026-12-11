@@ -1,0 +1,29 @@
+{
+  "full": {
+    "adg_path": "D:\\Packs\\Ça Pack\\rack.adg",
+    "als_path": "D:\\Packs\\Ça Pack\\set.als",
+    "modified_ms": 1796000000000,
+    "pack_dir": "D:\\Packs\\Ça Pack",
+    "pack_name": "Ça Pack 🎧",
+    "preview_path": "D:\\Packs\\Ça Pack\\preview.wav",
+    "provenance": {
+      "lanes": [
+        {
+          "lane": "drums",
+          "start_ms": 30000,
+          "track_id": "sha256:ab12"
+        }
+      ],
+      "seed": 7
+    }
+  },
+  "min": {
+    "adg_path": null,
+    "als_path": null,
+    "modified_ms": 0,
+    "pack_dir": "D:\\Packs\\Ça Pack",
+    "pack_name": "",
+    "preview_path": null,
+    "provenance": null
+  }
+}

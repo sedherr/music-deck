@@ -1,0 +1,12 @@
+{
+  "full": {
+    "prior_score": -0.75,
+    "session_id": "om-2",
+    "track_id": "sha256:ab12"
+  },
+  "min": {
+    "prior_score": 0.0,
+    "session_id": "om-1",
+    "track_id": "t1"
+  }
+}

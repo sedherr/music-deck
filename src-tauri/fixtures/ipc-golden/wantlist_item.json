@@ -1,0 +1,30 @@
+{
+  "full": {
+    "acquired_at": "2026-12-11T00:00:00Z",
+    "added_at": "2026-12-01T00:00:00Z",
+    "artist": "Björk",
+    "cover_url": "https://x/c.jpg",
+    "external_url": "https://x",
+    "label": "OLI",
+    "matched_release_id": "mbid-1",
+    "release_date": "1993",
+    "source": "scout",
+    "status": "acquired",
+    "title": "Début",
+    "want_id": "w-1"
+  },
+  "min": {
+    "acquired_at": null,
+    "added_at": "",
+    "artist": "",
+    "cover_url": null,
+    "external_url": null,
+    "label": null,
+    "matched_release_id": null,
+    "release_date": null,
+    "source": "",
+    "status": "wanted",
+    "title": "",
+    "want_id": "w-0"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "full": {
+    "cover_url": "https://x/c.jpg",
+    "local_path": "C:\\Temp\\scout\\Ça.mp3",
+    "preview_url": "https://x/p.mp3",
+    "track_id": "pack:scout:1"
+  },
+  "min": {
+    "cover_url": null,
+    "local_path": "",
+    "preview_url": "",
+    "track_id": ""
+  }
+}

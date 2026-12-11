@@ -1,0 +1,47 @@
+{
+  "full": {
+    "album": "Début",
+    "artist": "Björk",
+    "candidates": [
+      {
+        "artist": "Björk",
+        "catalog_no": "TPLP 31",
+        "country": "GB",
+        "format": "CD",
+        "id": "mbid-1",
+        "label": "One Little Indian",
+        "score": 0.875,
+        "source": "musicbrainz",
+        "title": "Début",
+        "track_count": 12,
+        "year": "1993"
+      },
+      {
+        "artist": "",
+        "catalog_no": null,
+        "country": null,
+        "format": null,
+        "id": "1",
+        "label": null,
+        "score": 0.0,
+        "source": "discogs",
+        "title": "",
+        "track_count": null,
+        "year": null
+      }
+    ],
+    "discogs_enabled": true,
+    "errors": [
+      "Discogs: 429 ✗"
+    ],
+    "file_count": 12
+  },
+  "min": {
+    "album": "",
+    "artist": "",
+    "candidates": [],
+    "discogs_enabled": false,
+    "errors": [],
+    "file_count": 0
+  }
+}

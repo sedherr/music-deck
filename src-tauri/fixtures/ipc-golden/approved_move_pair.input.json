@@ -1,0 +1,51 @@
+{
+  "full": {
+    "parsed": {
+      "destination": "b.flac",
+      "expected_size_bytes": 1024,
+      "is_companion": true,
+      "source": "a.flac"
+    },
+    "send": {
+      "destination": "b.flac",
+      "expected_size_bytes": 1024,
+      "is_companion": true,
+      "source": "a.flac"
+    }
+  },
+  "minimal": {
+    "parsed": {
+      "destination": "b.flac",
+      "expected_size_bytes": null,
+      "is_companion": false,
+      "source": "a.flac"
+    },
+    "send": {
+      "destination": "b.flac",
+      "source": "a.flac"
+    }
+  },
+  "negative_size_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "destination": "b",
+      "expected_size_bytes": -1,
+      "source": "a"
+    }
+  },
+  "null_size": {
+    "parsed": {
+      "destination": "b",
+      "expected_size_bytes": null,
+      "is_companion": false,
+      "source": "a"
+    },
+    "send": {
+      "destination": "b",
+      "expected_size_bytes": null,
+      "source": "a"
+    }
+  }
+}

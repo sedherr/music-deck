@@ -746,3 +746,451 @@ mod audio_radio_events {
         );
     }
 }
+
+// ============================================================================ slice 3: moves,
+// tagger, scout, sample jar / discovery
+
+mod moves_tagger_scout_jar {
+    use super::*;
+
+    /// Builds a `Deserialize + Serialize` fixture from UI-shaped JSON.
+    fn from<T: DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).expect("fixture parses")
+    }
+
+    // ------------------------------------------------------------------------- moves
+
+    fn preview_item_min() -> Value {
+        json!({ "source": r"D:\Incoming\a.flac", "destination": r"D:\Music\A\a.flac", "is_companion": false,
+                "size_bytes": 0, "status": "ready", "reason": null })
+    }
+
+    fn preview_item_full() -> Value {
+        json!({ "source": r"\\?\D:\Incoming\Étoile\cover.jpg", "destination": r"D:\Music\Björk\Début\cover.jpg",
+                "is_companion": true, "size_bytes": 4_000_000_000u64, "status": "duplicate", "reason": "Ça ✓",
+                "catalog_match": "sha256:ab12", "catalog_match_detail": "same audio",
+                "existing_path": r"D:\Music\Björk\Début\cover.jpg", "existing_codec": "flac", "same_volume": true })
+    }
+
+    #[test]
+    fn move_preview() {
+        use crate::file_ops::{MovePreviewItem, MovePreviewResult};
+        // `skip_serializing_if`: the `min` case must *omit* the four optional keys (not send null).
+        assert_output(
+            "move_preview_item",
+            vec![("min", from::<MovePreviewItem>(preview_item_min())), ("full", from::<MovePreviewItem>(preview_item_full()))],
+        );
+        let result = |items: Vec<Value>, extra: Value| {
+            let mut v = json!({ "destination_root": r"D:\Music", "template": "{artist}/{album}/{track_num} - {title}",
+                                "items": items, "ready_count": 1, "conflict_count": 0, "blocked_count": 0, "total_bytes": 0 });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            from::<MovePreviewResult>(v)
+        };
+        assert_output(
+            "move_preview_result",
+            vec![
+                ("min", result(vec![], json!({}))),
+                (
+                    "full",
+                    result(
+                        vec![preview_item_min(), preview_item_full()],
+                        json!({ "duplicate_count": 1, "upgrade_count": 2, "total_bytes": 8_000_000_000u64,
+                                "free_bytes": 500_000_000_000u64, "same_volume": true, "required_bytes": 8_000_000_000u64,
+                                "space_warning": "Only 500 GB free" }),
+                    ),
+                ),
+                // Quota-less network/FUSE mounts can report u64::MAX: above 2^53, so the UI reads a
+                // rounded number (ipc-types-plan §4.1, clamped in step 4).
+                ("free_bytes_u64_max", result(vec![], json!({ "free_bytes": u64::MAX }))),
+            ],
+        );
+    }
+
+    fn execute_full() -> Value {
+        json!({ "undo_available": true, "operation_id": "op-1", "moved": 2, "skipped": 1, "failed": 1, "pruned_dirs": 3,
+                "moved_pairs": [{ "from": r"D:\Incoming\a.flac", "to": r"D:\Music\Ça\a.flac" }],
+                "locked_sources": [{ "from": r"D:\Incoming\b.flac", "to": r"D:\Music\b.flac" }],
+                "errors": ["Access denied ✗"], "cancelled": true, "recovery_needed": true })
+    }
+
+    fn execute_min() -> Value {
+        json!({ "undo_available": false, "operation_id": "", "moved": 0, "skipped": 0, "failed": 0, "pruned_dirs": 0,
+                "moved_pairs": [], "locked_sources": [], "errors": [], "cancelled": false, "recovery_needed": false })
+    }
+
+    #[test]
+    fn move_execute() {
+        use crate::commands::MoveExecuteResponse;
+        use crate::file_ops::MoveExecuteResult;
+        // `undo_move_to_library` returns the bare result.
+        assert_output(
+            "move_execute_result",
+            vec![("min", from::<MoveExecuteResult>(execute_min())), ("full", from::<MoveExecuteResult>(execute_full()))],
+        );
+        // `execute_move_to_library` flattens it and adds two fields.
+        assert_output(
+            "move_execute_response",
+            vec![
+                (
+                    "min",
+                    MoveExecuteResponse { result: from(execute_min()), moved_tracks: vec![], relinked_playlist_entries: 0 },
+                ),
+                (
+                    "full",
+                    MoveExecuteResponse {
+                        result: from(execute_full()),
+                        moved_tracks: vec![track_full()],
+                        relinked_playlist_entries: 4,
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn move_progress_event() {
+        use crate::file_ops::MoveProgress;
+        assert_output(
+            "move_progress_event",
+            vec![
+                (
+                    "min",
+                    from::<MoveProgress>(json!({ "phase": "scanning", "operation_id": null, "current": 0, "total": 0, "moved": 0,
+                        "skipped": 0, "failed": 0, "bytes_done": 0, "bytes_total": 0, "current_file": null, "message": "" })),
+                ),
+                (
+                    "full",
+                    from::<MoveProgress>(json!({ "phase": "copying", "operation_id": "op-1", "current": 3, "total": 10, "moved": 2,
+                        "skipped": 1, "failed": 0, "bytes_done": 4_000_000_000u64, "bytes_total": 8_000_000_000u64,
+                        "current_file": r"D:\Incoming\Ça.flac", "message": "Copying ✓" })),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn incoming_and_recycle_bin() {
+        use crate::commands::IncomingScanResult;
+        use crate::os_shell::RecycleBinResult;
+        assert_output(
+            "incoming_scan_result",
+            vec![
+                ("min", IncomingScanResult { folders: vec![], tracks: vec![], album_count: 0 }),
+                (
+                    "full",
+                    IncomingScanResult { folders: vec![r"D:\Incoming".into()], tracks: vec![track_min(), track_full()], album_count: 2 },
+                ),
+            ],
+        );
+        assert_output(
+            "recycle_bin_result",
+            vec![
+                ("min", RecycleBinResult { trashed: vec![], skipped: vec![], errors: vec![] }),
+                (
+                    "full",
+                    RecycleBinResult {
+                        trashed: vec![r"D:\Incoming\a.flac".into()],
+                        skipped: vec![r"D:\Music\b.flac".into()],
+                        errors: vec!["in use ✗".into()],
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn approved_move_pair_input() {
+        assert_input(
+            "approved_move_pair",
+            via_serde::<crate::file_ops::ApprovedMovePair>,
+            vec![
+                ("minimal", json!({ "source": "a.flac", "destination": "b.flac" })),
+                ("full", json!({ "source": "a.flac", "destination": "b.flac", "is_companion": true, "expected_size_bytes": 1024 })),
+                ("null_size", json!({ "source": "a", "destination": "b", "expected_size_bytes": null })),
+                ("negative_size_rejected", json!({ "source": "a", "destination": "b", "expected_size_bytes": -1 })),
+            ],
+        );
+    }
+
+    // ------------------------------------------------------------------------- tagger
+
+    fn release_full() -> Value {
+        json!({ "source": "musicbrainz", "id": "mbid-1", "title": "Début", "artist": "Björk", "date": "1993-07-05",
+                "label": "One Little Indian", "catalog_no": "TPLP 31", "genre": "Electronic", "style": "Trip Hop",
+                "release_group_id": "rg-1", "disc_total": 2,
+                "tracks": [
+                    { "disc": 1, "position": 1, "title": "Human Behaviour", "artist": null, "length_ms": null, "recording_id": null },
+                    { "disc": 2, "position": 12, "title": "Ça 🎧", "artist": "Björk", "length_ms": 36_000_000, "recording_id": "rec-1" }
+                ] })
+    }
+
+    fn release_min() -> Value {
+        json!({ "source": "discogs", "id": "1", "title": "", "artist": "", "date": null, "label": null, "catalog_no": null,
+                "genre": null, "style": null, "release_group_id": null, "disc_total": 0, "tracks": [] })
+    }
+
+    #[test]
+    fn tagger_outputs() {
+        use crate::tagger::commands::TagSearchResponse;
+        use crate::tagger::matcher::{ReleaseCandidate, ReleaseDetail};
+        use crate::tagger::{TagApplyResult, TagField, TagPreview, TagUndoCandidate};
+        let cand_full = from::<ReleaseCandidate>(json!({ "source": "musicbrainz", "id": "mbid-1", "title": "Début", "artist": "Björk",
+            "year": "1993", "country": "GB", "label": "One Little Indian", "catalog_no": "TPLP 31", "format": "CD",
+            "track_count": 12, "score": 0.875 }));
+        let cand_min = from::<ReleaseCandidate>(json!({ "source": "discogs", "id": "1", "title": "", "artist": "", "year": null,
+            "country": null, "label": null, "catalog_no": null, "format": null, "track_count": null, "score": 0.0 }));
+        assert_output(
+            "tag_search_response",
+            vec![
+                (
+                    "min",
+                    TagSearchResponse { artist: String::new(), album: String::new(), file_count: 0, candidates: vec![], discogs_enabled: false, errors: vec![] },
+                ),
+                (
+                    "full",
+                    TagSearchResponse {
+                        artist: "Björk".into(),
+                        album: "Début".into(),
+                        file_count: 12,
+                        candidates: vec![cand_full, cand_min],
+                        discogs_enabled: true,
+                        errors: vec!["Discogs: 429 ✗".into()],
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "release_detail",
+            vec![("min", from::<ReleaseDetail>(release_min())), ("full", from::<ReleaseDetail>(release_full()))],
+        );
+        let preview_full = json!({
+            "release": release_full(), "unmatched_tracks": 1,
+            "files": [
+                { "path": r"D:\Music\a.flac", "taggable": false, "reason": "read-only archive", "matched": null,
+                  "duration_warning": false, "changes": [] },
+                { "path": r"\\?\D:\Incoming\Ça.flac", "taggable": true, "reason": null,
+                  "matched": { "disc": 2, "position": 12, "title": "Ça 🎧", "length_ms": 36_000_000 },
+                  "duration_warning": true,
+                  "changes": [ { "field": "album_artist", "current": null, "proposed": "Björk" },
+                               { "field": "musicbrainz_release_group_id", "current": "old", "proposed": "rg-1" } ] }
+            ] });
+        assert_output(
+            "tag_preview",
+            vec![
+                ("min", from::<TagPreview>(json!({ "release": release_min(), "files": [], "unmatched_tracks": 0 }))),
+                ("full", from::<TagPreview>(preview_full)),
+            ],
+        );
+        assert_output(
+            "tag_apply_result",
+            vec![
+                ("min", TagApplyResult::default()),
+                (
+                    "full",
+                    TagApplyResult {
+                        operation_id: "op-1".into(),
+                        applied: 10,
+                        skipped: 1,
+                        failed: 1,
+                        undo_available: true,
+                        changed_paths: vec![r"D:\Incoming\Ça.flac".into()],
+                        errors: vec!["verify failed ✗".into()],
+                        halted: true,
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "tag_undo_candidate",
+            vec![
+                (
+                    "min",
+                    TagUndoCandidate { operation_id: "op-1".into(), created_at: "2026-12-11T10:00:00Z".into(), source: None, release_label: None, paths: vec![], total_pending: 0 },
+                ),
+                (
+                    "full",
+                    TagUndoCandidate {
+                        operation_id: "op-2".into(),
+                        created_at: "2026-12-11T10:00:00+01:00".into(),
+                        source: Some("musicbrainz".into()),
+                        release_label: Some("Björk – Début".into()),
+                        paths: vec![r"D:\Incoming\Ça.flac".into()],
+                        total_pending: 1,
+                    },
+                ),
+            ],
+        );
+        // Every TagField spelling the UI may send or receive.
+        let all: Vec<(&str, TagField)> = [
+            TagField::Artist, TagField::AlbumArtist, TagField::Album, TagField::Title, TagField::TrackNumber,
+            TagField::TrackTotal, TagField::DiscNumber, TagField::DiscTotal, TagField::Date, TagField::Label,
+            TagField::CatalogNumber, TagField::Genre, TagField::Style, TagField::MusicbrainzReleaseId,
+            TagField::MusicbrainzRecordingId, TagField::MusicbrainzReleaseGroupId, TagField::DiscogsReleaseId,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16"][i], f))
+        .collect();
+        assert_output("tag_field", all);
+    }
+
+    #[test]
+    fn tagger_inputs() {
+        use crate::tagger::matcher::ReleaseDetail;
+        use crate::tagger::TagApplyFile;
+        assert_input(
+            "tag_apply_file",
+            via_serde::<TagApplyFile>,
+            vec![
+                ("empty_set", json!({ "path": "a.flac", "set": {} })),
+                ("fields", json!({ "path": r"D:\Incoming\Ça.flac",
+                    "set": { "album_artist": "Björk", "track_number": "12", "musicbrainz_release_id": "mbid-1" } })),
+                ("unknown_field_rejected", json!({ "path": "a.flac", "set": { "albumArtist": "x" } })),
+            ],
+        );
+        // `tagger_preview(release)` gets back the ReleaseDetail the UI received from `tagger_release`.
+        assert_input(
+            "release_detail",
+            via_serde::<ReleaseDetail>,
+            vec![("roundtrip_full", release_full()), ("roundtrip_min", release_min())],
+        );
+    }
+
+    // ------------------------------------------------------------------------- scout
+
+    fn scout_item_full() -> Value {
+        json!({ "item_id": "si-1", "source": "bandcamp", "kind": "release", "artist": "Björk", "title": "Ça 🎧",
+                "label": "OLI", "release_date": "2026-12-01", "cover_url": "https://x/c.jpg", "external_url": "https://x",
+                "preview_url": "https://x/p.mp3", "seed_reason": "Because you play Björk", "score": 0.875,
+                "fetched_at": "2026-12-11T10:00:00Z", "dismissed_at": "2026-12-11T11:00:00Z" })
+    }
+
+    fn want_full() -> Value {
+        json!({ "want_id": "w-1", "artist": "Björk", "title": "Début", "label": "OLI", "release_date": "1993",
+                "cover_url": "https://x/c.jpg", "external_url": "https://x", "source": "scout", "status": "acquired",
+                "matched_release_id": "mbid-1", "added_at": "2026-12-01T00:00:00Z", "acquired_at": "2026-12-11T00:00:00Z" })
+    }
+
+    #[test]
+    fn scout_outputs() {
+        use crate::db::telemetry::{ScoutItem, ScoutMute, WantlistItem};
+        use crate::scout::{PreviewResolved, ScoutSnapshot};
+        let item_min = from::<ScoutItem>(json!({ "item_id": "si-0", "source": "", "kind": "", "artist": "", "title": "",
+            "label": null, "release_date": null, "cover_url": null, "external_url": null, "preview_url": null,
+            "seed_reason": "", "score": 0.0, "fetched_at": "", "dismissed_at": null }));
+        let want_min = from::<WantlistItem>(json!({ "want_id": "w-0", "artist": "", "title": "", "label": null,
+            "release_date": null, "cover_url": null, "external_url": null, "source": "", "status": "wanted",
+            "matched_release_id": null, "added_at": "", "acquired_at": null }));
+        let mute = from::<ScoutMute>(json!({ "kind": "artist", "name_norm": "bjork", "display_name": "Björk", "created_at": "2026-12-11T10:00:00Z" }));
+        assert_output("scout_item", vec![("min", item_min.clone()), ("full", from::<ScoutItem>(scout_item_full()))]);
+        assert_output("wantlist_item", vec![("min", want_min.clone()), ("full", from::<WantlistItem>(want_full()))]);
+        assert_output("scout_mute", vec![("full", mute.clone())]);
+        assert_output(
+            "scout_snapshot",
+            vec![
+                ("min", ScoutSnapshot { items: vec![], wantlist: vec![], mutes: vec![], last_fetched_at: None, refreshing: false }),
+                (
+                    "full",
+                    ScoutSnapshot {
+                        items: vec![item_min, from(scout_item_full())],
+                        wantlist: vec![want_min, from(want_full())],
+                        mutes: vec![mute],
+                        last_fetched_at: Some("2026-12-11T10:00:00Z".into()),
+                        refreshing: true,
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "preview_resolved",
+            vec![
+                ("min", PreviewResolved { local_path: String::new(), track_id: String::new(), preview_url: String::new(), cover_url: None }),
+                (
+                    "full",
+                    PreviewResolved {
+                        local_path: r"C:\Temp\scout\Ça.mp3".into(),
+                        track_id: "pack:scout:1".into(),
+                        preview_url: "https://x/p.mp3".into(),
+                        cover_url: Some("https://x/c.jpg".into()),
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn taste_profile() {
+        use crate::db::taste::{TasteProfile, TasteSeed};
+        let seed = |name: &str, score: f64| TasteSeed { name: name.into(), score, plays: 42, avg_completion: 0.875, likes: 3, track_count: 12 };
+        assert_output(
+            "taste_profile",
+            vec![
+                (
+                    "min",
+                    TasteProfile { top_artists: vec![], top_labels: vec![], top_genres: vec![], avoided_artists: vec![], signal_source: String::new(), total_play_events: 0 },
+                ),
+                (
+                    "full",
+                    TasteProfile {
+                        top_artists: vec![seed("Björk", 12.5)],
+                        top_labels: vec![seed("OLI", 3.0)],
+                        top_genres: vec![seed("Trip Hop", 1.0)],
+                        avoided_artists: vec!["Nobody ✗".into()],
+                        signal_source: "telemetry".into(),
+                        total_play_events: 18_087,
+                    },
+                ),
+                // plan §4.7: a NaN taste_prior row propagates to `score` today and arrives as null.
+                (
+                    "nonfinite",
+                    TasteProfile { top_artists: vec![seed("X", f64::NAN)], top_labels: vec![], top_genres: vec![], avoided_artists: vec![], signal_source: String::new(), total_play_events: 0 },
+                ),
+            ],
+        );
+    }
+
+    // ------------------------------------------------------------------------- sample jar / discovery
+
+    #[test]
+    fn discovery_outputs() {
+        use crate::commands::RoulettePackSummary;
+        use crate::db::telemetry::{OmakasePick, StagedRouletteItem};
+        assert_output(
+            "omakase_pick",
+            vec![
+                ("min", OmakasePick { session_id: "om-1".into(), track_id: "t1".into(), prior_score: 0.0 }),
+                ("full", OmakasePick { session_id: "om-2".into(), track_id: "sha256:ab12".into(), prior_score: -0.75 }),
+            ],
+        );
+        let staged = |start: Option<i64>, end: Option<i64>| StagedRouletteItem {
+            item_id: "sr-1".into(),
+            track_id: "sha256:ab12".into(),
+            start_bar: 16,
+            end_bar: 24,
+            start_ms: start,
+            end_ms: end,
+            lane_hint: "drums".into(),
+            created_at: "2026-12-11T10:00:00Z".into(),
+        };
+        assert_output("staged_roulette_item", vec![("min", staged(None, None)), ("full", staged(Some(30_000), Some(45_000)))]);
+        let pack = |provenance: Value, full: bool| RoulettePackSummary {
+            pack_name: if full { "Ça Pack 🎧".into() } else { String::new() },
+            pack_dir: r"D:\Packs\Ça Pack".into(),
+            als_path: full.then(|| r"D:\Packs\Ça Pack\set.als".into()),
+            adg_path: full.then(|| r"D:\Packs\Ça Pack\rack.adg".into()),
+            preview_path: full.then(|| r"D:\Packs\Ça Pack\preview.wav".into()),
+            modified_ms: if full { 1_796_000_000_000 } else { 0 },
+            provenance,
+        };
+        assert_output(
+            "roulette_pack_summary",
+            vec![
+                ("min", pack(Value::Null, false)),
+                (
+                    "full",
+                    pack(json!({ "lanes": [{ "lane": "drums", "track_id": "sha256:ab12", "start_ms": 30_000 }], "seed": 7 }), true),
+                ),
+            ],
+        );
+    }
+}

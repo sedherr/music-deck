@@ -1,0 +1,19 @@
+{
+  "0": "artist",
+  "1": "album_artist",
+  "10": "catalog_number",
+  "11": "genre",
+  "12": "style",
+  "13": "musicbrainz_release_id",
+  "14": "musicbrainz_recording_id",
+  "15": "musicbrainz_release_group_id",
+  "16": "discogs_release_id",
+  "2": "album",
+  "3": "title",
+  "4": "track_number",
+  "5": "track_total",
+  "6": "disc_number",
+  "7": "disc_total",
+  "8": "date",
+  "9": "label"
+}

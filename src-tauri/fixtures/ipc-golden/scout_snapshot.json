@@ -1,0 +1,85 @@
+{
+  "full": {
+    "items": [
+      {
+        "artist": "",
+        "cover_url": null,
+        "dismissed_at": null,
+        "external_url": null,
+        "fetched_at": "",
+        "item_id": "si-0",
+        "kind": "",
+        "label": null,
+        "preview_url": null,
+        "release_date": null,
+        "score": 0.0,
+        "seed_reason": "",
+        "source": "",
+        "title": ""
+      },
+      {
+        "artist": "Björk",
+        "cover_url": "https://x/c.jpg",
+        "dismissed_at": "2026-12-11T11:00:00Z",
+        "external_url": "https://x",
+        "fetched_at": "2026-12-11T10:00:00Z",
+        "item_id": "si-1",
+        "kind": "release",
+        "label": "OLI",
+        "preview_url": "https://x/p.mp3",
+        "release_date": "2026-12-01",
+        "score": 0.875,
+        "seed_reason": "Because you play Björk",
+        "source": "bandcamp",
+        "title": "Ça 🎧"
+      }
+    ],
+    "last_fetched_at": "2026-12-11T10:00:00Z",
+    "mutes": [
+      {
+        "created_at": "2026-12-11T10:00:00Z",
+        "display_name": "Björk",
+        "kind": "artist",
+        "name_norm": "bjork"
+      }
+    ],
+    "refreshing": true,
+    "wantlist": [
+      {
+        "acquired_at": null,
+        "added_at": "",
+        "artist": "",
+        "cover_url": null,
+        "external_url": null,
+        "label": null,
+        "matched_release_id": null,
+        "release_date": null,
+        "source": "",
+        "status": "wanted",
+        "title": "",
+        "want_id": "w-0"
+      },
+      {
+        "acquired_at": "2026-12-11T00:00:00Z",
+        "added_at": "2026-12-01T00:00:00Z",
+        "artist": "Björk",
+        "cover_url": "https://x/c.jpg",
+        "external_url": "https://x",
+        "label": "OLI",
+        "matched_release_id": "mbid-1",
+        "release_date": "1993",
+        "source": "scout",
+        "status": "acquired",
+        "title": "Début",
+        "want_id": "w-1"
+      }
+    ]
+  },
+  "min": {
+    "items": [],
+    "last_fetched_at": null,
+    "mutes": [],
+    "refreshing": false,
+    "wantlist": []
+  }
+}
