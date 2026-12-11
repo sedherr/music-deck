@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1, 2, 3 (§12–§14). Next: step 4, **waiting for approval** of the items in §14.4. Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1, 2, 3, 4 (§12–§15). Next: step 5 (type the untyped `Value` commands). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -384,3 +384,34 @@ hand-written twin, because TS inlines them or (for `MoveExecuteResponse`) uses t
 | W4 (§4.7) | Finite checks at the `NaN` sources (pitch/crossfader commands, taste accumulation, `atlas_uv`, `rg_track_peak`, `RadioArcItem` floats). | Only for abnormal values (`null` → a clamped or default number). |
 
 D3 (`f32` widening) stays as a documented caveat, with no fix.
+
+## 15. Step 4 results (all approved items done)
+
+One commit each, all with `npm run check` green (145 Rust tests). Drift report: 67 → **55** findings.
+What remains is class B (harmless over-defensive TS optionals), C (lenient inputs), D (fixed by
+the step-6 swap) and E (step 5).
+
+| Item | Commit | Wire change (pinned by goldens) |
+|---|---|---|
+| S1: 7 string fields narrowed with `#[ts(type)]` + `narrowed_strings_match_their_producers` | `5b96d2d` | None. The test scans the non-test Rust producers. Five planted out-of-set values were all caught. |
+| S2: dead `"32f Radio"` branch removed | `1fbbd32` | None |
+| W1 (D1): core arc items accept `null` artist/album/loudness (→ `""` / `-14.0`); `parse_core_arc`; the fallback is now logged | `33fcd7f` | Input only: the three `nullable_*` cases parse. The output shape is unchanged. |
+| W2 (D2): `DeckId` enum for the 5 deck actions and `active_deck`; `api.ts` `toggle_hold` narrowed | `5604a88` | `"C"` is rejected. **Also found:** before the radio first runs, `radio_status` sent `active_deck: ""`; it now sends `"A"`. |
+| W3 (D4): `free_bytes` clamped to `Number.MAX_SAFE_INTEGER` on the wire | `8551296` | `u64::MAX` → `9007199254740991` |
+| W4 (§4.7): finite guards | `b0c193e` | Only for abnormal values. |
+
+**W4, guard by guard:**
+- `RadioParams::sanitized` at `radio_start` / `radio_update_params`
+- engine pitch, radio pitch and crossfader keep their current value
+- core arc `pitch_pct` / `lufs_integrated`
+- `v_f64` (every catalog float), `rg_track_peak`, `atlas_uv`
+- taste priors, ratings and completion sums
+
+There is one test per source in `ipc_golden::non_finite_floats`; reverting any guard fails its
+test. The engine pitch/crossfader guards have no engine-level test, only the shared `finite_or`.
+
+Side changes:
+- `ts-rs` gains the `no-serde-warnings` feature, because it warned on `deserialize_with` /
+  `serialize_with`, which don't affect the generated types.
+- `v_i64` (built on `v_f64`) now reads a non-finite stored number as absent instead of
+  saturating it.
