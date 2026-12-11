@@ -3,6 +3,7 @@
 
 import { api, type AiReadiness } from "../api";
 import { store } from "../store";
+import { esc } from "../html";
 
 export interface Tier2GateSpec {
   id: string;
@@ -14,9 +15,6 @@ export interface Tier2GateSpec {
   onEnable: () => void;
   onBackToLibrary: () => void;
 }
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 let cachedReadiness: Promise<AiReadiness | null> | null = null;
 function getReadiness(): Promise<AiReadiness | null> {

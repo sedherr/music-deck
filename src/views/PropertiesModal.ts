@@ -8,9 +8,7 @@ import {
 } from "../api";
 import { createLatestRunner, escapeStack, type FocusTarget } from "../dom";
 import { fmtTime, toast } from "../store";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { esc } from "../html";
 
 function fmtBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes)) return "—";

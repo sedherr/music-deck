@@ -13,9 +13,7 @@ import {
 import { icons } from "../icons";
 import { createLatestRunner } from "../dom";
 import { fmtTime, store, toast } from "../store";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { esc } from "../html";
 
 const LANES: readonly {
   key: RouletteLaneName;

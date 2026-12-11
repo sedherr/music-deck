@@ -4,9 +4,7 @@
 import { api, type AppConfig } from "../api";
 import { escapeStack } from "../dom";
 import { loadLibrary, store, toast } from "../store";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { esc } from "../html";
 
 export class OnboardingModal {
   private dialog: HTMLDialogElement;

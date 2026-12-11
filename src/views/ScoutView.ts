@@ -17,11 +17,9 @@ import {
 } from "../api";
 import { icons } from "../icons";
 import { store, toast, togglePlay } from "../store";
+import { esc } from "../html";
 
 type ScoutSubTab = "new_drop" | "similar_artist" | "wantlist" | "mutes";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 function safeHttps(u: string | null | undefined): string | null {
   if (!u) return null;

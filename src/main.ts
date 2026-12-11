@@ -43,10 +43,9 @@ import { SampleJarView } from "./views/SampleJarView";
 import { ScoutView } from "./views/ScoutView";
 import { SettingsController } from "./views/SettingsDialog";
 import { mountTier2Gate } from "./views/Tier2Gate";
+import { esc } from "./html";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 // ---------------------------------------------------------------------------- markup
 

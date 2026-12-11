@@ -19,14 +19,13 @@ import {
   surpriseMe,
   toast,
 } from "../store";
+import { esc } from "../html";
 
 export type DrawerTab = "queue" | "inspector";
 export type FilterPillKind = "creator" | "label" | "scene";
 
 const QUEUE_ROW_H = 34;
 const OVERSCAN = 6;
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 function matchPct(score: number | null | undefined): string {
   if (score == null || !isFinite(score)) return "—";

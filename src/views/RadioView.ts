@@ -4,9 +4,7 @@ import { api, type RadioCrates, type RadioDeckSnapshot, type RadioParams, type R
 import { drawCover } from "../covers";
 import { bindPointerScrub, isEditableTarget } from "../dom";
 import { store, toast } from "../store";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { esc } from "../html";
 
 const PRESETS: { id: string; label: string; screw: number; drift: number; gravity: number; unheard: number; autoChop: boolean }[] = [
   { id: "blend", label: "Blend", screw: 0, drift: 0.35, gravity: 0.70, unheard: 0.25, autoChop: false },

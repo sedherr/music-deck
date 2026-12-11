@@ -20,9 +20,8 @@ import {
   tagPathKey,
   undoBannerText,
 } from "../tagOps";
+import { esc } from "../html";
 
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const WRITING = "Writing tags…";
 

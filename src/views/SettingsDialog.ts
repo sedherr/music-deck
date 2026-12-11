@@ -45,11 +45,9 @@ import {
   toast,
   toastAction,
 } from "../store";
+import { esc } from "../html";
 
 export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;

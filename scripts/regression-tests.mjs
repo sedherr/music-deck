@@ -464,3 +464,12 @@ test("v0.5.7 tag undo banner: Find Tags offers Undo for earlier tag writes on th
   const main = read("src-tauri/src/main.rs");
   assert.match(main, /tagger::commands::tagger_undo_candidates/, "command is registered");
 });
+
+test("html.esc escapes markup and quotes; null/undefined become empty", async () => {
+  const { esc } = await loadPureModule("src/html.ts");
+  assert.equal(esc(`<a href="x">Tom & Jerry's</a>`), "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;");
+  assert.equal(esc(null), "");
+  assert.equal(esc(undefined), "");
+  assert.equal(esc(0), "0");
+  assert.equal(esc("&amp;"), "&amp;amp;", "escapes are not idempotent: never double-pass");
+});
