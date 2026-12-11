@@ -102,6 +102,16 @@ pub async fn radio_start(state: State<'_, AppState>, params: Option<RadioParams>
     let b_row = b_meta
         .as_ref()
         .and_then(|m| state.with_catalog(|c| c.radio_track(&m.track_id)).ok().flatten());
+    if a_meta.is_none() && b_meta.is_none() {
+        return Err(format!("Auto DJ's {planner} planner returned no tracks for the selected crate"));
+    }
+    if a_row.is_none() && b_row.is_none() {
+        // e.g. music-core planned from an index this app's local catalog doesn't hold.
+        return Err(format!(
+            "Auto DJ's {planner} planner picked tracks that aren't in this library's catalog; \
+             wait for library sync, or check that music-core and Music Deck use the same index"
+        ));
+    }
 
     // P1-6: Move blocking audio decode/window prep off Tokio async worker threads.
     let (deck_a, deck_b) = tokio::task::spawn_blocking(move || {
