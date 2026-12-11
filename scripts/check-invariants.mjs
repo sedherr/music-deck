@@ -101,6 +101,8 @@ const fsWritePatterns = [
 for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
   if (rel.endsWith("invariants_test.rs")) continue;
+  // `foo/tests.rs` files are `#[cfg(test)] mod tests;` modules (checked below).
+  if (rel.endsWith("/tests.rs")) continue;
   const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
   if (src.includes("paths::assert_move_destination") && !rel.endsWith("/file_ops.rs")) {
     failures.push(`[move-only] Additive media publication is restricted to file_ops.rs: ${rel}`);
@@ -108,6 +110,34 @@ for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   for (const { name, re } of fsWritePatterns) {
     if (re.test(src) && !src.includes("assert_writable")) {
       failures.push(`[readonly-archive] Unguarded ${name} in ${rel}. Validate target with paths::assert_writable first.`);
+    }
+  }
+}
+
+// 3b. Test-only module files must really be test-only, and in-place tag writes (auto-tagger,
+// user decision 2026-12-11) must go through paths::assert_tag_writable and never rename/replace
+// files (that would break the NTFS hardlinks into D:\\Music_Canonical).
+for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
+  const rel = path.relative(root, file).replace(/\\/g, "/");
+  if (!rel.endsWith("/tests.rs")) continue;
+  const parent = path.join(path.dirname(file), "mod.rs");
+  if (!fs.existsSync(parent) || !/#\[cfg\(test\)\]\s*mod\s+tests\s*;/.test(fs.readFileSync(parent, "utf8"))) {
+    failures.push(`[readonly-archive] ${rel} must be declared as #[cfg(test)] mod tests; in its mod.rs`);
+  }
+}
+const taggerDir = path.join(root, "src-tauri", "src", "tagger");
+if (fs.existsSync(taggerDir)) {
+  const taggerMod = stripRustCommentsAndTests(fs.readFileSync(path.join(taggerDir, "mod.rs"), "utf8"));
+  const writeFn = taggerMod.slice(taggerMod.indexOf("fn write_and_verify"));
+  if (!/paths::assert_tag_writable\(/.test(writeFn.slice(0, 600))) {
+    failures.push("[tag-in-place] tagger::write_and_verify must start with paths::assert_tag_writable.");
+  }
+  for (const file of walk(taggerDir, [".rs"])) {
+    const rel = path.relative(root, file).replace(/\\/g, "/");
+    if (rel.endsWith("/tests.rs")) continue;
+    const src = stripRustCommentsAndTests(fs.readFileSync(file, "utf8"));
+    if (/\.save_to_path\s*\(|\bfs::rename\s*\(/.test(src.replace(/fs::rename\(&tmp, &path\)/g, "") /* journal JSON commit, not media */)) {
+      failures.push(`[tag-in-place] ${rel}: tag writes must edit through the open handle (no save_to_path / rename).`);
     }
   }
 }
@@ -142,4 +172,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("check-invariants: PASS (single-dac-owner, sqlite-readonly, sqlite-wal, readonly-archive, core-url, no-shell-exec)");
+console.log("check-invariants: PASS (single-dac-owner, sqlite-readonly, sqlite-wal, readonly-archive, tag-in-place, core-url, no-shell-exec)");

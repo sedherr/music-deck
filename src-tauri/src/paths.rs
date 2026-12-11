@@ -62,6 +62,11 @@ pub fn move_journals_dir() -> PathBuf {
     to_unc_path(&join_sub(&index_root(), "move_journals"))
 }
 
+/// Undo journals for in-place tag edits (auto-tagger), mirroring `move_journals`.
+pub fn tag_journals_dir() -> PathBuf {
+    to_unc_path(&join_sub(&index_root(), "tag_journals"))
+}
+
 pub fn packs_root() -> String {
     if let Some(v) = env_override("ABLETON_ROULETTE_PACKS") {
         return v;
@@ -340,6 +345,57 @@ pub fn assert_writable(path: &str) -> Result<PathBuf, String> {
     Ok(to_unc_path(path))
 }
 
+/// Canonical projection roots (NTFS hardlink farms owned by music-core). Tag writes must go
+/// through the `D:\Music` original instead, so these are refused even for tagging.
+pub fn canonical_roots() -> Vec<String> {
+    let mut roots = vec![DEFAULT_CANONICAL_ROOT.to_string()];
+    if let Some(canon) = env_override("MUSIC_CORE_CANONICAL_ROOT") {
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(&canon)) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+/// Narrow guard for **in-place tag edits** (auto-tagger, user decision 2026-12-11).
+///
+/// Unlike [`assert_writable`] (file operations: create/rename/move/delete), this allows editing
+/// tags of existing files inside the library roots. It still refuses empty paths, Win32 device
+/// namespaces, the canonical hardlink projection (writing through it is fine for the bytes but
+/// hides which original changed and confuses Core's projector), the index root, and anything
+/// that is not an existing regular file. The caller applies the stable-`track_id` gate.
+pub fn assert_tag_writable(path: &str) -> Result<PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("refusing to tag an empty path".into());
+    }
+    if is_device_namespace(path) {
+        return Err(format!("refusing to tag a Win32 device namespace path: {path}"));
+    }
+    let unc = to_unc_path(path);
+    let lexical = unc.to_string_lossy().to_string();
+    let mut forbidden = canonical_roots();
+    forbidden.push(index_root());
+    let refuse = |root: &str| {
+        Err(format!("refusing to tag inside {root}: edit the original library file instead"))
+    };
+    // Lexical first (no filesystem access), then resolved identity (junctions, symlinks, 8.3).
+    if let Some(root) = forbidden.iter().find(|r| is_inside(&lexical, r)) {
+        return refuse(root);
+    }
+    let resolved = resolve_identity_key(path);
+    if let Some(root) = forbidden
+        .iter()
+        .find(|r| key_is_inside(&resolved, &resolve_identity_key(r)))
+    {
+        return refuse(root);
+    }
+    match std::fs::symlink_metadata(&unc) {
+        Ok(m) if m.file_type().is_file() => Ok(unc),
+        Ok(_) => Err(format!("refusing to tag a non-regular file (link or folder): {path}")),
+        Err(e) => Err(format!("cannot tag {path}: {e}")),
+    }
+}
+
 fn explicit_raw_output(root: &str) -> bool {
     let raw = normalize_compare_key(DEFAULT_RAW_ROOT);
     cfg!(windows) && normalize_compare_key(&to_unc_path(root).to_string_lossy()) == raw
@@ -427,6 +483,25 @@ mod tests {
         assert!(!is_read_only_root(r"D:\Music_Index\telemetry.sqlite"));
         assert!(assert_writable(r"D:\Music\x").is_err());
         assert!(assert_writable(r"\\.\PhysicalDrive0").is_err());
+    }
+
+    #[test]
+    fn tag_writable_allows_plain_files_but_refuses_canonical_index_and_devices() {
+        assert!(assert_tag_writable("").is_err());
+        assert!(assert_tag_writable(r"\\.\PhysicalDrive0").is_err());
+        let canon = assert_tag_writable(r"D:\Music_Canonical\A\B\01.flac").unwrap_err();
+        assert!(canon.contains("Music_Canonical"), "{canon}");
+        assert!(assert_tag_writable(r"d:/music_canonical/x.flac").is_err());
+
+        let dir = std::env::temp_dir().join(format!("music_deck_tagw_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("song.flac");
+        std::fs::write(&f, b"x").unwrap();
+        let fs_path = f.to_string_lossy().to_string();
+        assert!(assert_tag_writable(&fs_path).is_ok(), "regular file outside protected roots");
+        assert!(assert_tag_writable(&dir.to_string_lossy()).is_err(), "folders are not taggable");
+        assert!(assert_tag_writable(&dir.join("missing.flac").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod os_shell;
 mod paths;
 mod scout;
 mod shell_menu;
+mod tagger;
 mod verify;
 #[cfg(test)]
 mod invariants_test;
@@ -193,6 +194,15 @@ fn main() {
             commands::execute_move_to_library,
             commands::cancel_move_to_library,
             commands::undo_move_to_library,
+            tagger::commands::tagger_search,
+            tagger::commands::tagger_release,
+            tagger::commands::tagger_preview,
+            tagger::commands::tagger_apply,
+            tagger::commands::tagger_undo,
+            tagger::commands::discogs_token_status,
+            tagger::commands::discogs_token_set,
+            tagger::commands::discogs_token_clear,
+            tagger::commands::discogs_token_test,
             commands::scan_incoming_folders,
             commands::set_incoming_folders,
             commands::move_to_recycle_bin,
