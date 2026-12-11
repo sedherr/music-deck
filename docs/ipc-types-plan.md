@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1–5 (§12–§16). Next: step 6 (swap `api.ts` to the generated types). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1–6 (§12–§17). Next: step 7 (command/event contract checker). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -444,3 +444,27 @@ Out of scope here, and left untyped on purpose:
   writes. `RoulettePackLane` / `RouletteLaneName` stay TS-side narrowings.
 
 Drift report: 55 → **54**. The remaining untyped findings are exactly the decisions above.
+
+## 17. Step 6 results (`f4f7787`)
+
+- **`api.ts` imports 73 generated types** and is down from 1118 lines to about 510.
+- **Still hand-written, on purpose:**
+  - **TS-only helpers:** `Stars`, `EventMap`, `Backend`, `Unlisten`, `RadioCrateType`,
+    `RouletteLaneName`, `RoulettePackLane`.
+  - **`OutputMode`** is now `EngineStatus["mode"]`.
+  - **The music-core contract types** (§16).
+  - **`Diagnostics` and `RoulettePackSummary`:** generated, but with their pass-through
+    `JsonValue` fields narrowed via `Omit<…> & {…}`.
+- **`tsc` fallout,** none of it a runtime bug in the real app:
+  - `execute_move_to_library` is now typed as `MoveExecuteResponse` (step-3 finding D).
+  - `saveAppConfig(Partial<AppConfig>)` matches Rust's container `#[serde(default)]` (§14.1 B).
+  - `RadioView` accepts `unheard_count: null`.
+  - `previewBackend` gained the fields Rust always sends.
+  - `ResolvedShellOpen` became its own binding.
+- **Proof the gate works:** renaming one Rust field and regenerating gives 25 `tsc` errors in
+  the UI. Forgetting to regenerate fails `bindings_are_fresh`.
+- **Smoke test:** the preview app loads Library, Auto DJ, Sample Jar and Settings with no console
+  errors, and `vite build` succeeds. The real Tauri app was not run: this step changes no runtime
+  code outside `previewBackend`.
+- **Drift report:** now follows re-exports and `Omit`/`&` types. 12 findings remain, all the
+  deliberate untyped-JSON decisions in §16.
