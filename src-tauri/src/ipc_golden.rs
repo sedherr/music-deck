@@ -590,7 +590,7 @@ mod audio_radio_events {
                 ("min", track_started_payload(0, "t1", &None, &None, "Shared", &None)),
                 (
                     "full",
-                    track_started_payload(9_007, "sha256:ab12", &Some("Ça 🎧".into()), &Some("Björk".into()), "32f Radio", &Some("om-1".into())),
+                    track_started_payload(9_007, "sha256:ab12", &Some("Ça 🎧".into()), &Some("Björk".into()), "32f DJ", &Some("om-1".into())),
                 ),
             ],
         );

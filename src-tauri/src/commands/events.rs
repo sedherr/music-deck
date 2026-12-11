@@ -100,7 +100,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 varispeed_ratio,
             } => {
                 if !is_ephemeral_pack_id(&track_id) {
-                    let mode = if output_mode == "32f DJ" || output_mode == "32f Radio" {
+                    let mode = if output_mode == "32f DJ" {
                         "pirate_radio".to_string()
                     } else {
                         output_mode.clone()
