@@ -11,12 +11,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct AudioDeviceInfo {
-    pub name: String,
-    pub is_default: bool,
-    pub is_virtual: bool,
-}
+use super::output::AudioDeviceInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutKind {

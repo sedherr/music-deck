@@ -41,12 +41,7 @@ pub fn is_virtual_name(name: &str) -> bool {
     VIRTUAL_MARKERS.iter().any(|m| n.contains(m))
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct AudioDeviceInfo {
-    pub name: String,
-    pub is_default: bool,
-    pub is_virtual: bool,
-}
+use super::output::AudioDeviceInfo;
 
 /// Enumerates active Windows WASAPI render devices on a dedicated MTA thread.
 pub fn list_render_devices() -> Result<Vec<AudioDeviceInfo>, String> {
