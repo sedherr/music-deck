@@ -2,9 +2,9 @@
 
 export type EngineStatus = { playing: boolean, track_id: string | null, 
 /**
- * `Shared` | `Bit-Perfect` | `DSP Pitch`
+ * `Shared` | `Bit-Perfect` | `DSP Pitch` | `32f DJ` (see `ipc_bindings::NARROWED`)
  */
-mode: string, codec: string | null, lossless: boolean, sample_rate: number | null, bit_depth: number | null, channels: number | null, 
+mode: "Shared" | "Bit-Perfect" | "DSP Pitch" | "32f DJ", codec: string | null, lossless: boolean, sample_rate: number | null, bit_depth: number | null, channels: number | null, 
 /**
  * Negotiated exclusive container, e.g. `"32/24"`.
  */

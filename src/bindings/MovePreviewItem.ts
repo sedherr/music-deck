@@ -4,7 +4,7 @@ export type MovePreviewItem = { source: string, destination: string, is_companio
 /**
  * `"ready"` | `"conflict"` | `"blocked"` | `"error"`
  */
-status: string, reason: string | null, 
+status: "ready" | "conflict" | "blocked" | "error", reason: string | null, 
 /**
  * Advisory-only catalog match (`"duplicate"` | `"upgrade"`). Never auto-skips on metadata.
  */

@@ -226,3 +226,96 @@ fn every_binding_has_a_golden() {
         .collect();
     assert!(missing.is_empty(), "exported types without a wire golden: {missing:?}");
 }
+
+/// Plan §14.3: `String` fields whose binding is narrowed with `#[ts(type = "…")]`.
+/// (binding file, TS field, allowed values, producers). A producer is
+/// `(source file, region, prefix)`: in that file (outside `#[cfg(test)]`), within the statement
+/// that starts at `region` (whole file if empty), every literal written as `<prefix>"x".into()` /
+/// `.to_string()` must be an allowed value.
+type Producer = (&'static str, &'static str, &'static str);
+type Narrowed = (&'static str, &'static str, &'static [&'static str], &'static [Producer]);
+const OUTPUT_MODES: &[&str] = &["Shared", "Bit-Perfect", "DSP Pitch", "32f DJ"];
+const MODE_PRODUCERS: &[Producer] = &[
+    ("audio/engine.rs", "fn mode_label(&self) -> String {", ""),
+    ("audio/engine.rs", "", "mode: "),
+    ("audio/engine.rs", "", "output_mode: "),
+];
+const TAG_SOURCES: &[&str] = &["musicbrainz", "discogs"];
+const TAG_SOURCE_PRODUCERS: &[Producer] = &[("tagger/matcher.rs", "", "source: "), ("tagger/sources.rs", "", "source: ")];
+const NARROWED: &[Narrowed] = &[
+    ("EngineStatus.ts", "mode", OUTPUT_MODES, MODE_PRODUCERS),
+    ("TrackStartedEvent.ts", "outputMode", OUTPUT_MODES, MODE_PRODUCERS),
+    (
+        "MovePreviewItem.ts",
+        "status",
+        &["ready", "conflict", "blocked", "error"],
+        &[("file_ops.rs", "", "status: "), ("file_ops.rs", "let (status, reason) =", "")],
+    ),
+    ("ScanProgress.ts", "phase", &["scanning", "covers", "done", "error"], &[("db/indexer.rs", "", "phase: "), ("commands/settings.rs", "", "phase: ")]),
+    ("ReleaseCandidate.ts", "source", TAG_SOURCES, TAG_SOURCE_PRODUCERS),
+    ("ReleaseDetail.ts", "source", TAG_SOURCES, TAG_SOURCE_PRODUCERS),
+    ("AiReadiness.ts", "accelerator", &["cuda", "mps", "cpu"], &[("commands/settings.rs", "let accelerator =", "")]),
+];
+
+/// The statement starting at `at`: up to the first `;` outside braces, or the close of a block
+/// opened before it (an `fn` body).
+fn statement(src: &str) -> &str {
+    let mut depth = 0i32;
+    for (j, c) in src.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return &src[..j];
+                }
+            }
+            ';' if depth == 0 => return &src[..j],
+            _ => {}
+        }
+    }
+    src
+}
+
+/// Literals turned into a `String` at `prefix` inside `region` of `file` (non-test part only).
+fn produced_literals((file, region, prefix): &Producer) -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    let full = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let src = full.split("#[cfg(test)]\nmod ").next().unwrap(); // drop the test module
+    let regions: Vec<&str> = if region.is_empty() {
+        vec![src]
+    } else {
+        src.match_indices(region).map(|(i, _)| statement(&src[i + region.len()..])).collect()
+    };
+    let mut out = Vec::new();
+    for r in regions {
+        // walk the literals in order (so a closing quote is never read as an opening one)
+        let mut k = 0;
+        while let Some(open) = r[k..].find('"').map(|o| k + o) {
+            let Some(close) = r[open + 1..].find('"').map(|c| open + 1 + c) else { break };
+            k = close + 1;
+            let before = &r[..open];
+            let after = &r[close + 1..];
+            let made_string = [".into()", ".to_string()", ".to_owned()"].iter().any(|s| after.starts_with(s));
+            // `Some("…".into())` is the reason/message next to the value, not the value
+            if made_string && before.ends_with(prefix) && !before.ends_with("Some(") {
+                out.push(r[open + 1..close].to_string());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn narrowed_strings_match_their_producers() {
+    let dir = bindings_dir();
+    for (file, field, allowed, producers) in NARROWED {
+        let union = allowed.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(" | ");
+        let ts = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(ts.contains(&format!("{field}: {union},")), "{file}: `{field}` is not `{union}`:\n{ts}");
+        let found: Vec<String> = producers.iter().flat_map(produced_literals).collect();
+        assert!(!found.is_empty(), "{file}.{field}: producer scan found nothing; markers are stale");
+        let bad: Vec<&String> = found.iter().filter(|v| !allowed.contains(&v.as_str())).collect();
+        assert!(bad.is_empty(), "{file}.{field}: Rust produces {bad:?}, outside {allowed:?}");
+    }
+}

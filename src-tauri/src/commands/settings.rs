@@ -146,7 +146,8 @@ pub fn get_scan_status() -> bool {
 #[derive(Serialize, ts_rs::TS)]
 pub struct AiReadiness {
     pub platform: String,
-    pub accelerator: String, // "cuda" | "mps" | "cpu"
+    #[ts(type = "\"cuda\" | \"mps\" | \"cpu\"")]
+    pub accelerator: String,
     pub gpu_name: Option<String>,
     pub uv_available: bool,
     pub core_detected: bool,

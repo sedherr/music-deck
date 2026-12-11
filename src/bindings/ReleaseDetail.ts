@@ -4,4 +4,4 @@ import type { ReleaseTrack } from "./ReleaseTrack";
 /**
  * A full release with its tracklist.
  */
-export type ReleaseDetail = { source: string, id: string, title: string, artist: string, date: string | null, label: string | null, catalog_no: string | null, genre: string | null, style: string | null, release_group_id: string | null, disc_total: number, tracks: Array<ReleaseTrack>, };
+export type ReleaseDetail = { source: "musicbrainz" | "discogs", id: string, title: string, artist: string, date: string | null, label: string | null, catalog_no: string | null, genre: string | null, style: string | null, release_group_id: string | null, disc_total: number, tracks: Array<ReleaseTrack>, };

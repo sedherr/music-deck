@@ -210,6 +210,7 @@ pub struct TrackStartedEvent {
     pub track_id: String,
     pub title: Option<String>,
     pub artist: Option<String>,
+    #[ts(type = "\"Shared\" | \"Bit-Perfect\" | \"DSP Pitch\" | \"32f DJ\"")]
     pub output_mode: String,
     pub omakase_session: Option<String>,
 }

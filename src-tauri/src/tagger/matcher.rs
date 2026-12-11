@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 pub struct ReleaseCandidate {
     /// `"musicbrainz"` | `"discogs"`
+    #[ts(type = "\"musicbrainz\" | \"discogs\"")]
     pub source: String,
     pub id: String,
     pub title: String,
@@ -35,6 +36,7 @@ pub struct ReleaseTrack {
 /// A full release with its tracklist.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 pub struct ReleaseDetail {
+    #[ts(type = "\"musicbrainz\" | \"discogs\"")]
     pub source: String,
     pub id: String,
     pub title: String,

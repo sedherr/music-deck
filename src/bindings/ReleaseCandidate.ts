@@ -7,7 +7,7 @@ export type ReleaseCandidate = {
 /**
  * `"musicbrainz"` | `"discogs"`
  */
-source: string, id: string, title: string, artist: string, year: string | null, country: string | null, label: string | null, catalog_no: string | null, format: string | null, track_count: number | null, 
+source: "musicbrainz" | "discogs", id: string, title: string, artist: string, year: string | null, country: string | null, label: string | null, catalog_no: string | null, format: string | null, track_count: number | null, 
 /**
  * 0..=100 fit against the local album (higher is better).
  */

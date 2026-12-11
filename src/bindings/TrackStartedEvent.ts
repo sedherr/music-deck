@@ -3,4 +3,4 @@
 /**
  * `audio://track-started`.
  */
-export type TrackStartedEvent = { playbackSeq: number, trackId: string, title: string | null, artist: string | null, outputMode: string, omakaseSession: string | null, };
+export type TrackStartedEvent = { playbackSeq: number, trackId: string, title: string | null, artist: string | null, outputMode: "Shared" | "Bit-Perfect" | "DSP Pitch" | "32f DJ", omakaseSession: string | null, };

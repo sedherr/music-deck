@@ -42,6 +42,7 @@ pub struct MovePreviewItem {
     pub is_companion: bool,
     pub size_bytes: u64,
     /// `"ready"` | `"conflict"` | `"blocked"` | `"error"`
+    #[ts(type = "\"ready\" | \"conflict\" | \"blocked\" | \"error\"")]
     pub status: String,
     pub reason: Option<String>,
     /// Advisory-only catalog match (`"duplicate"` | `"upgrade"`). Never auto-skips on metadata.

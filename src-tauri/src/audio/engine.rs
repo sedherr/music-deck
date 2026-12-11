@@ -90,7 +90,8 @@ pub enum EngineCmd {
 pub struct EngineStatus {
     pub playing: bool,
     pub track_id: Option<String>,
-    /// `Shared` | `Bit-Perfect` | `DSP Pitch`
+    /// `Shared` | `Bit-Perfect` | `DSP Pitch` | `32f DJ` (see `ipc_bindings::NARROWED`)
+    #[ts(type = "\"Shared\" | \"Bit-Perfect\" | \"DSP Pitch\" | \"32f DJ\"")]
     pub mode: String,
     pub codec: Option<String>,
     pub lossless: bool,
