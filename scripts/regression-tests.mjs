@@ -25,6 +25,19 @@ function loadPureModule(rel) {
 
 const loadPlaylistOps = () => loadPureModule("src/playlistOps.ts");
 
+/**
+ * The source between the first `start` and the next `end` after it. Fails loudly when either
+ * marker is missing, so a rename or reorder can never turn a slice into "" (or the rest of the
+ * file) and make the assertions on it pass vacuously.
+ */
+function sliceBetween(src, start, end) {
+  const a = src.indexOf(start);
+  assert.ok(a >= 0, `slice start marker not found: ${start}`);
+  const b = src.indexOf(end, a + start.length);
+  assert.ok(b > a, `slice end marker not found after start: ${end}`);
+  return src.slice(a, b);
+}
+
 test("Explorer batches deduplicate and naturally order unknown track numbers last", async () => {
   const { explorerOrder } = await loadPlaylistOps();
   const meta = id => ({artist:"a",album_artist:null,album:"b",track_no:id === "tagged" ? 4 : null,title:id});
@@ -47,24 +60,21 @@ test("Bug 2: Galaxy hover-autoplay has reliable audition default, Alt sync, hit 
   assert.match(gv, /uiPrefs\.load\(\)\.galaxyAudition/, "GalaxyView should initialize auditionLatched from uiPrefs.galaxyAudition");
   assert.match(gv, /e\.altKey/, "GalaxyView pointermove must sync e.altKey so Alt works even if WebView2 swallows keyup/blur");
   // 2. previewTrack .catch must clear previewingId and surface non-DAC errors via toast (no silent swallow).
-  const previewCatch = gv.slice(gv.indexOf("api.previewTrack("), gv.indexOf("private stopPreviewNow"));
+  const previewCatch = sliceBetween(gv, "api.previewTrack(", "private stopPreviewNow");
   assert.match(previewCatch, /this\.previewingId\s*=\s*null/, "previewTrack catch must clear stale previewingId so retries work");
   assert.match(previewCatch, /toast\([^)]*"error"/, "previewTrack catch must toast actionable error when non-DAC failure occurs");
   // 3. Generous hit radius in pickStar (>= 18px).
   const radMatch = renderer.match(/let\s+bestScore\s*=\s*(\d+)\s*\*\s*\1/);
   assert.ok(radMatch && Number(radMatch[1]) >= 18, `Expected pickStar hit radius >= 18px, got ${radMatch?.[1]}`);
   // 4. Rust engine mixes preview audio during DJ Mode (radio_bus.is_some()) instead of silently dropping it.
-  const radioRender = engine.slice(
-    engine.indexOf("if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat)"),
-    engine.indexOf("let produced = if self.tail_cycles > 0"),
-  );
+  const radioRender = sliceBetween(engine, "if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat)", "let produced = if self.tail_cycles > 0");
   assert.match(radioRender, /next_preview_frame/, "DJ Mode render path must mix Galaxy preview voice instead of dropping it");
 });
 
 test("Bug 3: Galaxy tracks lastPannedId and smoothly auto-pans on setActive(true) when track changed off-tab", () => {
   const gv = read("src/views/GalaxyView.ts");
   assert.match(gv, /\blastPannedId\b/, "GalaxyView must track lastPannedId");
-  const setActiveBlock = gv.slice(gv.indexOf("setActive(on: boolean)"), gv.indexOf("setSearchMatches("));
+  const setActiveBlock = sliceBetween(gv, "setActive(on: boolean)", "setSearchMatches(");
   assert.match(
     setActiveBlock,
     /panToPlayingIfNeeded|focusTrack\(/,
@@ -103,20 +113,29 @@ test("Bug 6: Broad sweep — no silent catches on SampleJar/Radio interactive ac
     "SampleJarView playLocalPackAudio must surface errors via toast",
   );
 
-  // RadioView: radioStop and radioDeckControl calls must attach error handlers
-  const unguardedRadioCalls = rv.match(/void\s+api\.(?:radioStop|radioDeckControl)\([^;]*\);/g) ?? [];
-  for (const call of unguardedRadioCalls) {
-    assert.match(call, /\.catch\(/, `Unguarded RadioView IPC call without .catch: ${call}`);
+  // RadioView: every radioStop / radioDeckControl call (with or without `void`) must surface
+  // failures through a toast, not an empty or missing .catch.
+  const radioCalls = [...rv.matchAll(/(?<!typeof )api\.(?:radioStop|radioDeckControl)\(/g)].map((m) =>
+    rv.slice(m.index, rv.indexOf("\n", m.index)),
+  );
+  assert.ok(radioCalls.length >= 2, "expected RadioView radioStop/radioDeckControl call sites");
+  for (const call of radioCalls) {
+    assert.match(call, /\.catch\(\(?\w*\)?\s*=>\s*toast\(/, `RadioView IPC call must .catch into a toast: ${call}`);
   }
 
   // Rust engine: stop_radio invalidates radio_gen so stale in-flight loads/replenishes drop cleanly
-  const stopRadio = engine.slice(engine.indexOf("fn stop_radio(&mut self)"), engine.indexOf("fn handle_radio_action"));
+  const stopRadio = sliceBetween(engine, "fn stop_radio(&mut self)", "fn handle_radio_action");
   assert.match(stopRadio, /radio_gen\s*=\s*self\.radio_gen\.wrapping_add\(1\)/, "stop_radio must bump radio_gen");
   assert.match(stopRadio, /radio_replenishing\s*=\s*false/, "stop_radio must reset radio_replenishing");
 
   // Rust commands: RadioNeedReplenish failure must not strand radio_replenishing=true forever
-  const replenishBlock = cmds.slice(cmds.indexOf("EngineEvent::RadioNeedReplenish"), cmds.indexOf("EngineEvent::MediaKey"));
+  const replenishBlock = sliceBetween(cmds, "EngineEvent::RadioNeedReplenish", "EngineEvent::MediaKey");
   assert.match(replenishBlock, /Err\(/, "RadioNeedReplenish must handle planner errors instead of stranding radio_replenishing");
+  assert.match(
+    replenishBlock,
+    /EngineCmd::RadioReplenishFailed\s*\{\s*gen\s*\}/,
+    "a failed replenish must tell the engine (RadioReplenishFailed) so radio_replenishing is cleared",
+  );
 });
 
 test("Track B: Cross-platform Cargo gating, standalone onboarding, Tier-2 opt-in gates, and configurable shortcuts", () => {
@@ -241,7 +260,7 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
   assert.match(lv, /buildSelectedAlbumSortOrder/, "LibraryView must sort only highlighted tracks via buildSelectedAlbumSortOrder");
   assert.match(lv, /computeAppendSnapPlan/, "LibraryView must snap appended rows by entry_id via computeAppendSnapPlan");
   assert.doesNotMatch(lv, /Sort Playlist by Album \/ Track #/, "Context menu must not expose full-playlist album sort; only selected tracks");
-  const appendFn = lv.slice(lv.indexOf("async appendToCurrentPlaylist("), lv.indexOf("private async loadRecentPlays("));
+  const appendFn = sliceBetween(lv, "async appendToCurrentPlaylist(", "private async loadRecentPlays(");
   assert.match(appendFn, /capabilities\.can_append/, "appendToCurrentPlaylist must verify capabilities.can_append");
   assert.match(appendFn, /this\.runPlaylistMutation\(/, "appendToCurrentPlaylist must route through serialized runPlaylistMutation");
   assert.doesNotMatch(appendFn, /snapToTrackInView/, "appendToCurrentPlaylist must not snap by track_id (breaks on duplicates)");
@@ -249,18 +268,18 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
 
 test("Settings target folder picker updates input and persists chosen directory", () => {
   const sd = read("src/views/SettingsDialog.ts");
-  const pickBlock = sd.slice(sd.indexOf('"#set-move-dest-pick"'), sd.indexOf('"#set-move-dest")?.addEventListener'));
+  const pickBlock = sliceBetween(sd, '"#set-move-dest-pick"', '"#set-move-dest")?.addEventListener');
   assert.match(pickBlock, /inp\.value\s*=\s*picked/, "Folder picker must update #set-move-dest input value before refreshing preview");
   assert.match(pickBlock, /refreshMovePreview\(picked\)/, "Folder picker must pass picked folder directly to refreshMovePreview");
 });
 
 test("Explorer lookup uses full catalog path_index (raw + canonical) and omits noisy undo toast", () => {
   const cmds = read("src-tauri/src/commands/shell.rs");
-  const lookupFn = cmds.slice(cmds.indexOf("fn lookup_catalog_id_by_path("), cmds.indexOf("pub fn resolve_shell_open_inner("));
+  const lookupFn = sliceBetween(cmds, "fn lookup_catalog_id_by_path(", "pub fn resolve_shell_open_inner(");
   assert.match(lookupFn, /c\.path_index\(\)/, "lookup_catalog_id_by_path must use Catalog::path_index() so D:\\Music raw paths match catalog tracks");
   assert.match(lookupFn, /catalog::normalize_key/, "lookup_catalog_id_by_path must normalize keys identically to Catalog::path_index()");
   const mainTs = read("src/main.ts");
-  const enqueueBlock = mainTs.slice(mainTs.indexOf('action === "enqueue"'), mainTs.indexOf("const handleShellOpen"));
+  const enqueueBlock = sliceBetween(mainTs, 'action === "enqueue"', "const handleShellOpen");
   assert.doesNotMatch(enqueueBlock, /undoToast:\s*true/, "Explorer enqueue must not pop up the undo toast banner");
   assert.match(mainTs, /semantic\|catalog\|sync/, "main.ts must react to semantic_updated WebSocket events");
   const drawerTs = read("src/views/LibraryDrawer.ts");
@@ -269,7 +288,7 @@ test("Explorer lookup uses full catalog path_index (raw + canonical) and omits n
 
 test("v0.5.7 Bug B: Undo Last Move rescans Incoming and forgets stale move mappings", () => {
   const sd = read("src/views/SettingsDialog.ts");
-  const undo = sd.slice(sd.indexOf("const runUndoLastMove"), sd.indexOf("const refreshMovePreview"));
+  const undo = sliceBetween(sd, "const runUndoLastMove", "const refreshMovePreview");
   assert.match(undo, /store\.emit\("incoming"\)/, "undo success must trigger the same Incoming rescan as a move");
   assert.match(undo, /forgetMovedPaths\(res\.moved_pairs\)/, "undo must drop original->library path mappings");
 });
@@ -324,9 +343,9 @@ test("v0.5.7 session restore: parse rejects junk; plan falls back for missing tr
 
 test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack and boot restores after the catalog", () => {
   const store = read("src/store.ts");
-  const toggle = store.slice(store.indexOf("export async function togglePlay"), store.indexOf("export async function surpriseMe"));
+  const toggle = sliceBetween(store, "export async function togglePlay", "export async function surpriseMe");
   assert.match(toggle, /store\.restorePending[\s\S]*jumpToQueueIndex\(store\.queueIndex\)/);
-  const prime = store.slice(store.indexOf("export function primeRestoredSession"), store.indexOf("export function triggerLastUndo"));
+  const prime = sliceBetween(store, "export function primeRestoredSession", "export function triggerLastUndo");
   assert.doesNotMatch(prime, /playTrack/, "restore must not start playback");
   const main = read("src/main.ts");
   assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
@@ -337,18 +356,18 @@ test("v0.5.7 session restore hardening: Auto DJ never saved, playlist ext items 
   assert.match(st, /specialSession: store\.ephemeralSession \|\|/, "Auto DJ / Omakase / stray engine queues are not saved");
   assert.match(st, /if \(s\.mode === "32f DJ"\) store\.ephemeralSession = true;/);
   assert.match(st, /ephemeralSession = true;\n  store\.omakase = \{/, "Surprise Me marks the session ephemeral");
-  const playFrom = st.slice(st.indexOf("export async function playFrom"), st.indexOf("export function enqueueAfterCurrent"));
+  const playFrom = sliceBetween(st, "export async function playFrom", "export function enqueueAfterCurrent");
   assert.match(playFrom, /store\.ephemeralSession = false;/, "a real queue makes the session savable again");
-  const next = st.slice(st.indexOf("export async function next"), st.indexOf("export async function prev"));
+  const next = sliceBetween(st, "export async function next", "export async function prev");
   assert.match(next, /store\.restorePending = false;/, "Next clears the restore state");
-  const toggle = st.slice(st.indexOf("export async function togglePlay"), st.indexOf("export async function surpriseMe"));
+  const toggle = sliceBetween(st, "export async function togglePlay", "export async function surpriseMe");
   assert.match(toggle, /!store\.status\.track_id/, "Play retries the queue entry when the engine has nothing loaded");
   assert.match(st, /export async function seekTo/);
   const main = read("src/main.ts");
   assert.doesNotMatch(main, /api\.seek\(dragMs\)/, "scrubbing goes through seekTo (kept while a restore is pending)");
   assert.match(main, /seekAndPlay\(clipSelection\.startMs\)/);
   const lib = read("src/views/LibraryView.ts");
-  const rs = lib.slice(lib.indexOf("async restoreSession"), lib.indexOf("private snapToTrackInView"));
+  const rs = sliceBetween(lib, "async restoreSession", "private snapToTrackInView");
   assert.ok(rs.indexOf("loadPlaylistDetail(savedPlaylist)") < rs.indexOf("planSessionRestore("), "playlist detail loads before planning");
   assert.match(rs, /store\.queue\.length > 0/, "an Explorer launch that already queued wins over the restore");
 });
@@ -435,7 +454,7 @@ test("v0.5.7 tagger wiring: Find Tags in the context menu and Incoming bar; toke
   assert.match(lib, /"Find Tags…"/);
   assert.match(lib, /incoming-tag-btn/);
   const settings = read("src/views/SettingsDialog.ts");
-  const section = settings.slice(settings.indexOf("private appendTaggingSection"), settings.indexOf("private renderAudio"));
+  const section = sliceBetween(settings, "private appendTaggingSection", "private renderAudio");
   assert.match(section, /type="password"/);
   assert.doesNotMatch(section, /localStorage|saveConfigPatch|uiPrefs/, "token goes only to the OS credential store");
 });
