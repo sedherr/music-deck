@@ -341,6 +341,27 @@ test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack a
   assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
 });
 
+test("v0.5.7 session restore hardening: Auto DJ never saved, playlist ext items survive, Play never wedges", () => {
+  const st = read("src/store.ts");
+  assert.match(st, /specialSession: store\.ephemeralSession \|\|/, "Auto DJ / Omakase / stray engine queues are not saved");
+  assert.match(st, /if \(s\.mode === "32f DJ"\) store\.ephemeralSession = true;/);
+  assert.match(st, /ephemeralSession = true;\n  store\.omakase = \{/, "Surprise Me marks the session ephemeral");
+  const playFrom = st.slice(st.indexOf("export async function playFrom"), st.indexOf("export function enqueueAfterCurrent"));
+  assert.match(playFrom, /store\.ephemeralSession = false;/, "a real queue makes the session savable again");
+  const next = st.slice(st.indexOf("export async function next"), st.indexOf("export async function prev"));
+  assert.match(next, /store\.restorePending = false;/, "Next clears the restore state");
+  const toggle = st.slice(st.indexOf("export async function togglePlay"), st.indexOf("export async function surpriseMe"));
+  assert.match(toggle, /!store\.status\.track_id/, "Play retries the queue entry when the engine has nothing loaded");
+  assert.match(st, /export async function seekTo/);
+  const main = read("src/main.ts");
+  assert.doesNotMatch(main, /api\.seek\(dragMs\)/, "scrubbing goes through seekTo (kept while a restore is pending)");
+  assert.match(main, /seekAndPlay\(clipSelection\.startMs\)/);
+  const lib = read("src/views/LibraryView.ts");
+  const rs = lib.slice(lib.indexOf("async restoreSession"), lib.indexOf("private snapToTrackInView"));
+  assert.ok(rs.indexOf("loadPlaylistDetail(savedPlaylist)") < rs.indexOf("planSessionRestore("), "playlist detail loads before planning");
+  assert.match(rs, /store\.queue\.length > 0/, "an Explorer launch that already queued wins over the restore");
+});
+
 test("v0.5.7 free-space pre-flight: same-volume needs the largest file, cross-volume the total", async () => {
   const { moveSpaceShortfall, requiredMoveBytes, heldCompanions, FREE_SPACE_HEADROOM_BYTES: H } = await loadPureModule("src/moveOps.ts");
   const GB = 1024 ** 3;

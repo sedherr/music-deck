@@ -25,6 +25,8 @@ import {
   rate,
   reconnectDaemon,
   revealOmakase,
+  seekAndPlay,
+  seekTo,
   store,
   surpriseMe,
   toast,
@@ -1038,9 +1040,7 @@ clipAuditionBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   if (!clipSelection) return;
   store.positionMs = clipSelection.startMs;
-  void api.seek(clipSelection.startMs).then(() => {
-    if (!store.status?.playing) return api.transport("play");
-  }).catch((err) => toast(String(err), "error"));
+  void seekAndPlay(clipSelection.startMs).catch((err) => toast(String(err), "error"));
   renderPosition();
 });
 clipClearBtn.addEventListener("click", (e) => {
@@ -1144,7 +1144,7 @@ bindPointerScrub(scrubber, {
     dragging = false;
     dragMs = curMs;
     store.positionMs = dragMs;
-    void api.seek(dragMs).catch((e) => toast(String(e), "error"));
+    void seekTo(dragMs).catch((e) => toast(String(e), "error"));
     renderPosition();
   },
   onCancel: () => {
@@ -1165,7 +1165,7 @@ bindPointerScrub(scrubber, {
 scrubber.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  void api.seek(store.positionMs + (e.key === "ArrowRight" ? 5000 : -5000)).catch((err) => toast(String(err), "error"));
+  void seekTo(store.positionMs + (e.key === "ArrowRight" ? 5000 : -5000)).catch((err) => toast(String(err), "error"));
 });
 
 // Pitch (varispeed, DSP mode only).

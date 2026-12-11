@@ -75,6 +75,13 @@ class Store extends EventTarget {
   queueSource: SessionSource = { kind: "library" };
   /** True after a session restore primed the queue but the engine has not loaded the track yet. */
   restorePending = false;
+  /** Scrub position chosen while a restored track was not loaded yet (applied on first Play). */
+  pendingSeek: { index: number; ms: number } | null = null;
+  /**
+   * The queue was built by Auto DJ / Omakase / a stray engine track, not by the user: never
+   * saved as the session (so stopping Auto DJ does not overwrite the last real queue).
+   */
+  ephemeralSession = false;
   omakase: OmakaseState | null = null;
   spectrum: number[] = new Array(12).fill(0);
   optionalCols = uiPrefs.load().optionalCols;
@@ -354,6 +361,8 @@ export async function playFrom(
   const run = playbackRunner.next();
   store.queueSource = source;
   store.restorePending = false;
+  store.pendingSeek = null;
+  store.ephemeralSession = false;
   store.queueEntryKeys = keys?.slice() ?? ids.map(() => null);
   store.queue = ids.slice();
   store.queueIndex = Math.max(0, Math.min(index, ids.length - 1));
@@ -410,15 +419,45 @@ export function insertIntoQueueAt(ids: string[], beforeIndex: number | null) {
 export async function jumpToQueueIndex(index: number): Promise<void> {
   if (index < 0 || index >= store.queue.length) return;
   const run = playbackRunner.next();
+  const seek = store.pendingSeek?.index === index ? store.pendingSeek.ms : 0;
+  store.pendingSeek = null;
   store.restorePending = false;
   store.queueIndex = index;
   store.omakase = null;
   store.emit("queue");
-  await api.playTrack(store.queue[index]).catch((e) => {
-    if (run.isCurrent()) toast(String(e), "error");
-  });
+  const ok = await api.playTrack(store.queue[index]).then(
+    () => true,
+    (e) => {
+      if (run.isCurrent()) toast(String(e), "error");
+      return false;
+    },
+  );
   if (!run.isCurrent()) return;
+  if (ok && seek > 0) await api.seek(seek).catch(() => undefined);
   syncQueueNext();
+}
+
+/** Seeks; while a restored track is not loaded yet, remembers the spot for the first Play. */
+export async function seekTo(ms: number): Promise<void> {
+  const target = Math.max(0, ms);
+  if (store.restorePending && store.queueIndex >= 0) {
+    store.pendingSeek = { index: store.queueIndex, ms: target };
+    store.positionMs = target;
+    store.emit("position");
+    return;
+  }
+  await api.seek(target);
+}
+
+/** Seeks and makes sure playback runs (clip audition); loads a restored track first. */
+export async function seekAndPlay(ms: number): Promise<void> {
+  if (store.restorePending && store.queueIndex >= 0) {
+    store.pendingSeek = { index: store.queueIndex, ms: Math.max(0, ms) };
+    await jumpToQueueIndex(store.queueIndex);
+    return;
+  }
+  await api.seek(ms);
+  if (!store.status?.playing) await api.transport("play");
 }
 
 export function moveQueueItem(fromIndex: number, toIndex: number): void {
@@ -497,6 +536,8 @@ export async function next(): Promise<void> {
   }
   if (store.queueIndex + 1 < store.queue.length) {
     const run = playbackRunner.next();
+    store.restorePending = false;
+    store.pendingSeek = null;
     store.queueIndex++;
     store.emit("queue");
     await api.playTrack(store.queue[store.queueIndex]).catch((e) => {
@@ -544,6 +585,12 @@ export async function togglePlay(): Promise<void> {
     await playFrom(ids, 0);
     return;
   }
+  // The engine has nothing loaded (e.g. the restored file was deleted and its load failed):
+  // retry the queue entry instead of toggling a silent, empty transport.
+  if (store.status && !store.status.track_id && store.queueIndex >= 0 && store.queueIndex < store.queue.length) {
+    await jumpToQueueIndex(store.queueIndex);
+    return;
+  }
   await api.transport("toggle").catch((e) => toast(String(e), "error"));
 }
 
@@ -561,6 +608,7 @@ export async function surpriseMe(opts: { auto?: boolean; scope?: "library" | "fi
     return;
   }
   store.nowPlayingId = pick.track_id;
+  store.ephemeralSession = true;
   store.omakase = {
     sessionId: pick.session_id,
     trackId: pick.track_id,
@@ -717,6 +765,7 @@ export function initStoreEvents(): void {
   });
   on("audio://status", (s) => {
     store.status = s;
+    if (s.mode === "32f DJ") store.ephemeralSession = true;
     if (s.duration_ms != null) store.durationMs = s.duration_ms;
     if (s.mode === "32f DJ" && s.track_id && s.track_id !== store.nowPlayingId) {
       store.nowPlayingId = s.track_id;
@@ -755,6 +804,8 @@ export function initStoreEvents(): void {
       if (idx < 0) idx = store.queue.indexOf(e.trackId);
       if (idx >= 0) store.queueIndex = idx;
       else {
+        // A track the queue does not know (Auto DJ deck, preview, engine-side start).
+        store.ephemeralSession = true;
         store.queueEntryKeys = [null];
         store.queue = [e.trackId];
         store.queueIndex = 0;
@@ -873,7 +924,7 @@ function saveSessionNow(): void {
     queue: store.queue,
     entryKeys: store.queueEntryKeys,
     queueIndex: store.queueIndex,
-    specialSession: store.omakase != null || store.status?.mode === "32f DJ",
+    specialSession: store.ephemeralSession || store.omakase != null || store.status?.mode === "32f DJ",
     now: Date.now(),
   });
   if (!snap) return;
@@ -911,6 +962,8 @@ export function primeRestoredSession(plan: SessionRestorePlan): void {
   store.queueSource = plan.source;
   store.nowPlayingId = plan.trackId;
   store.restorePending = true;
+  store.pendingSeek = null;
+  store.ephemeralSession = false;
   store.positionMs = 0;
   store.durationMs = store.byId.get(plan.trackId)?.duration_ms ?? null;
   store.emit("queue");

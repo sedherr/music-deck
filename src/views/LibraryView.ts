@@ -1554,29 +1554,42 @@ export class LibraryView {
    */
   async restoreSession(snap: SessionSnapshot | null): Promise<boolean> {
     if (!snap) return false;
+    // The user (or an Explorer "Play" launch) already started something: leave it alone.
+    const userStarted = () => store.nowPlayingId != null || store.queue.length > 0;
     await this.playlistsReady;
+    if (userStarted()) return false;
     const needsIncoming =
       snap.source.kind === "incoming" || snap.queue.some((id) => id.startsWith("ext:"));
     if (needsIncoming) await this.loadIncoming(false);
+    // A playlist's external (`ext:`) items exist in store.byId only after its detail loads, so
+    // load it BEFORE planning, or they would be dropped from the restored queue.
+    const src = snap.source;
+    const savedPlaylist = src.kind === "playlist" && this.playlists.some((p) => p.id === src.id) ? src.id : null;
+    if (savedPlaylist) {
+      this.resetForRailSource(savedPlaylist);
+      this.renderHeader();
+      this.renderRail();
+      await this.loadPlaylistDetail(savedPlaylist);
+      if (userStarted()) return false;
+    }
     const plan = planSessionRestore(snap, {
       hasTrack: (id) => store.byId.has(id),
       hasPlaylist: (id) => this.playlists.some((p) => p.id === id),
     });
-    if (!plan || store.nowPlayingId != null) return false; // gone, or the user already started playing
+    if (!plan || userStarted()) return false; // gone, or the user already started playing
 
-    const railId =
-      plan.source.kind === "playlist" ? plan.source.id
-      : plan.source.kind === "incoming" ? INCOMING_PLAYLIST_ID
-      : null;
-    this.resetForRailSource(railId);
-    this.renderHeader();
-    this.renderRail();
-    if (plan.source.kind === "playlist") {
-      await this.loadPlaylistDetail(plan.source.id);
-    } else {
-      this.recompute();
+    if (!(plan.source.kind === "playlist" && plan.source.id === savedPlaylist)) {
+      const railId =
+        plan.source.kind === "playlist" ? plan.source.id
+        : plan.source.kind === "incoming" ? INCOMING_PLAYLIST_ID
+        : null;
+      this.resetForRailSource(railId);
+      this.renderHeader();
+      this.renderRail();
+      if (plan.source.kind === "playlist") await this.loadPlaylistDetail(plan.source.id);
+      else this.recompute();
     }
-    if (store.nowPlayingId != null) return false;
+    if (userStarted()) return false;
     primeRestoredSession(plan);
     this.refreshPlayingIndex();
     this.snapToTrackInView(plan.trackId, true);
