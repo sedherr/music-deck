@@ -44,17 +44,22 @@ These are the traps a mechanical split would fall into:
 | 5 | Dead TS: `covers.atlasBitmap`; duplicate `loadPlaylistOps` loader in tests | Low | None | **Done** |
 | 6 | `fmtTime` / `fmtRate` / `codecLabel` live in `store.ts` (side-effectful), so they can't be unit-tested | Med | None | **Done** |
 | 7 | Split `regression-tests.mjs` per area | Med | Low | Proposed |
-| 8 | `api.ts`: ~1,150-line browser preview backend inside the IPC module | Med | Low | Proposed |
+| 8 | `api.ts`: ~1,150-line browser preview backend inside the IPC module | Med | Low | **Done** (lazy `import()`) |
 | 9 | `commands.rs` (3.4k) → `commands/` by its existing section banners | High | Low–Med | **Done** |
-| 10 | `main.ts` (1.6k) → transport bar / search / status pill modules | High | Med | Proposed (touches playback UI) |
-| 11 | `LibraryView.ts` (3.5k) → VirtualList, context menu, drag, Incoming, cascade | High | Med | Proposed |
-| 12 | Path-key normalisation implemented 6× in TS, 3× in Rust | High | Med | Proposed, ask first |
-| 13 | `store.ts` (1k) → queue/transport, session persistence, toast | Med | Med | Proposed (playback) |
+| 10 | `main.ts` (1.6k) → transport bar / search modules | High | Med | Later; see §9 for the import-time trap |
+| 11 | `LibraryView.ts` (3.5k) → VirtualList, context menu, drag, Incoming, cascade | High | Med | VirtualList + columns **done**; rest after a `LibraryModel` (§9) |
+| 12 | Path-key normalisation implemented 6× in TS, 3× in Rust (two real bugs, §9) | High | Med | Next, after v0.5.7 merges; ask first |
+| 13 | `store.ts` (1k) → queue/transport, session persistence, toast | Med | Med | `toast.ts` **done**; queue only after a playback state machine (§9) |
 | 14 | `file_ops.rs` (3k) → `file_ops/` (naming, dedupe, sizing, execute, undo) | Med | **High** | Ask first (move path) |
 | 15 | `SettingsDialog.ts` (2k): Move preview/progress lives in a settings dialog | Med | Med | Proposed (move UI) |
 | 16 | Orphaned IPC: `list_scenes`, `radio_status`, `get_scan_status` never called from TS | Low | Low | Proposed |
 | 17 | Clippy findings (identical `if` branches, `FRAC_1_SQRT_2`, no-op shift) | Low | Low–Med | Report only |
 | 18 | Dependency hygiene | Low | Low | Report only |
+| 19 | Regression slices pass vacuously when a marker is renamed (red-team) | High | None | **Done** (`sliceBetween`) |
+| 20 | `[readonly-archive]` passes a whole file on one `assert_writable`; misses copy/hard_link/OpenOptions (red-team) | High | Low | **Done** (per-function rule, mutation-checked) |
+| 21 | Binary-only rustc warnings invisible to `npm run check` / CI (red-team) | High | None | **Done** (`check-rust-warnings.mjs`) |
+| 22 | Hand-synced IPC types in `api.ts` (~675 lines) drift from Rust (red-team) | High | Med | Proposed: `specta`/`ts-rs` |
+| 23 | `Result<T, String>` errors matched by English substrings in the UI (red-team) | Med | Med | Proposed: `{ code, message }` |
 
 ## 2. Oversized modules: proposed split lines
 
@@ -132,8 +137,9 @@ since several `const x = $("#…")` lookups run at import time.
 
 ### 2.4 `src/store.ts` (1,054 lines), ranked #13
 
-- `format.ts`: `fmtTime`, `fmtRate`, `codecLabel`. **Done** (re-exported from `store.ts`).
-- `toast.ts`: `toast`, `toastAction`, `triggerLastUndo` (893–1031). Pure DOM, used everywhere.
+- `format.ts`: `fmtTime`, `fmtRate`, `codecLabel`. **Done.** Callers import from `format.ts`
+  directly; `store.ts` does *not* re-export them (an earlier draft of this doc said it did).
+- `toast.ts`: `toast`, `toastAction`, `triggerLastUndo`. **Done**; callers repointed.
 - `sessionPersistence.ts`: `loadSavedSession`, `initSessionPersistence`, `primeRestoredSession`
   (906–973). `session.ts` already holds the pure part.
 - `queue.ts` / transport (`playFrom` … `dispatchMediaKey`, 354–702) is the playback path.
@@ -295,3 +301,64 @@ regression tests 24 → 26, `tsc` clean, `cargo test` 89 passed):
 
 Not done, and needs a decision before it starts: #9–#15 (module splits), #12 (path keys), #16
 (IPC removals), symphonia feature trim.
+
+## 9. Red-team review (Gemini, 2026-12-11) and the revised plan
+
+Gemini (browser, read-only: it diffed `ed2ab99` against `eb206fc` but ran no commands) found
+**no behavioural regressions or invariant breaks** in commits 1–9. Report:
+`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_refactor-audit-redteam_RETURN.md`.
+Its findings were re-checked here before acting.
+
+### Acted on (commits after `eb206fc`)
+- **Vacuous slices** (#19). `src.slice(src.indexOf(A), src.indexOf(B))` turns into `""` or
+  the rest of the file when a marker moves. All 17 slices now go through `sliceBetween()`,
+  which asserts both markers in order. The RadioView IPC check now also covers calls without
+  `void` and requires the `.catch` to toast. The replenish check now requires
+  `RadioReplenishFailed`. This mattered at once: extracting `toast.ts` moved the end marker
+  of the `primeRestoredSession` slice.
+- **Per-function write guards** (#20). Each write must be guarded in its own fn, through a
+  same-file guarding helper, or (for private helpers) in every caller. The check now also
+  covers `fs::copy`, `fs::hard_link` and `OpenOptions` write flags. Unguarded writes injected
+  into `file_ops.rs`, `commands/library.rs`, `tagger/mod.rs` and `db/indexer.rs` all fail.
+  *Limit:* it proves a guard runs in that fn, not that the guard checks the same path.
+- **Rust warnings gate** (#21): `cargo check --bins --tests`, wired into `npm run check`, so CI
+  enforces it on all three OSes.
+- **Extractions:** `toast.ts`, `VirtualList.ts`, `libraryColumns.ts` (now unit-tested, since
+  `loadPureModule` links relative imports), and the lazy preview backend (#8). The preview
+  backend is now a separate 25.7 kB chunk; it still ships in `dist` but Tauri never loads it.
+
+### Pre-existing bugs it surfaced (verified here, not fixed)
+- `tagOps.tagPathKey("\\?\UNC\NAS\Share\A.flac")` returns `UNC\NAS\Share\A.flac`, which
+  never equals `\\nas\share\a.flac`. So the Find Tags "currently playing" check misses NAS paths
+  that arrive in extended form.
+- `paths::normalize_compare_key` folds ASCII case only (`to_ascii_lowercase`), while
+  `norm_match_path` / `catalog::normalize_key` fold Unicode case. Non-ASCII paths
+  (`Étoile`) get different keys on Windows.
+- Minor: `prev()` doesn't clear `store.pendingSeek`. It is index-keyed, so the worst case is a
+  stale seek when returning to that queue index.
+
+### Revised order (supersedes the "Proposed" items above)
+1. **Path keys (#12)**, right after v0.5.7 merges and before v0.6 move/tagger work. Rust emits a
+   `path_key` next to each path. TS uses it only as a Map/Set key and keeps sending raw paths
+   back for file operations. One Rust/TS fixture table checks both sides. It fixes both bugs
+   above. Keep `ext:<blake3>` ids hashing the same input (saved sessions reference them) and
+   stay compatible with `playlist_items.locator` rows matched through `catalog::normalize_key`.
+2. **Generated IPC types (#22)** with `specta` + `tauri-specta` (or `ts-rs`), then structured
+   errors (#23). Drift already exists: `execute_move_to_library` returns `MoveExecuteResponse`
+   and `undo_move_to_library` returns `MoveExecuteResult`, which `api.ts` merges into one
+   interface with optional fields. Do this before the IPC surface (74 commands) grows.
+3. **`LibraryModel`** (pure: projection, multi-select, filter-cascade state, unit-tested),
+   *then* `LibraryContextMenu.ts` and `IncomingBar.ts`. Leave drag inside `LibraryView`.
+   Splitting DOM subviews on top of ad-hoc host interfaces would mean ~250 lines of glue and
+   async races on `projectionRev`.
+4. **`main.ts`**: extract `ui/transportBar.ts` and `ui/search.ts` with `init(root, actions)`.
+   Rules: no top-level DOM queries in `ui/*.ts` (static imports run before `main.ts` fills
+   `#app`), and a `$()` that throws on a missing element instead of `!`.
+5. **`store.ts`**: no mechanical `queue.ts` move. Replace the seven interdependent playback flags
+   with a pure, unit-tested `PlaybackMode` reducer the next time playback or session restore
+   changes.
+6. **Tests (#7)**: split per area after v0.5.7 merges. Check `node --test <dir>` discovery under
+   Node 20 on Windows `cmd.exe` first. Use `happy-dom` only where DOM lifecycle matters.
+7. **`file_ops.rs` (#14)**: leave as one file (agreed). Clippy gate after triaging the 44
+   diagnostics. Optional `.gitattributes` (`* text=auto eol=lf`): its renormalisation touches
+   every working copy, so it needs your call.
