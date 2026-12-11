@@ -8,7 +8,8 @@ import test from "node:test";
 import ts from "typescript";
 
 const root = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+// Normalised to LF so regexes with a literal `\n` also pass on `core.autocrlf=true` checkouts.
+const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 
 const moduleCache = new Map();
 /** Transpiles a dependency-free TS module (type-only imports allowed) and imports it. */
@@ -22,17 +23,7 @@ function loadPureModule(rel) {
   return moduleCache.get(rel);
 }
 
-let playlistOpsPromise;
-function loadPlaylistOps() {
-  if (!playlistOpsPromise) {
-    const src = read("src/playlistOps.ts");
-    const { outputText } = ts.transpileModule(src, {
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-    });
-    playlistOpsPromise = import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
-  }
-  return playlistOpsPromise;
-}
+const loadPlaylistOps = () => loadPureModule("src/playlistOps.ts");
 
 test("Explorer batches deduplicate and naturally order unknown track numbers last", async () => {
   const { explorerOrder } = await loadPlaylistOps();
