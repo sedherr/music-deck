@@ -1,0 +1,44 @@
+{
+  "full": {
+    "parsed": {
+      "cue_locator": "cue://a.cue#2",
+      "locator": "a.cue",
+      "track_id_hint": "ext:9f86"
+    },
+    "send": {
+      "cue_locator": "cue://a.cue#2",
+      "locator": "a.cue",
+      "track_id_hint": "ext:9f86"
+    }
+  },
+  "locator_only": {
+    "parsed": {
+      "cue_locator": null,
+      "locator": "D:\\Music\\a.flac",
+      "track_id_hint": null
+    },
+    "send": {
+      "locator": "D:\\Music\\a.flac"
+    }
+  },
+  "missing_locator": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "cue_locator": "x"
+    }
+  },
+  "nulls": {
+    "parsed": {
+      "cue_locator": null,
+      "locator": "a",
+      "track_id_hint": null
+    },
+    "send": {
+      "cue_locator": null,
+      "locator": "a",
+      "track_id_hint": null
+    }
+  }
+}

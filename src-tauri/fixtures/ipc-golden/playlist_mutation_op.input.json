@@ -1,0 +1,187 @@
+{
+  "append": {
+    "parsed": {
+      "items": [
+        {
+          "cue_locator": null,
+          "locator": "a.flac",
+          "track_id_hint": null
+        }
+      ],
+      "op": "append",
+      "skip_existing": null
+    },
+    "send": {
+      "items": [
+        {
+          "locator": "a.flac"
+        }
+      ],
+      "op": "append"
+    }
+  },
+  "append_skip": {
+    "parsed": {
+      "items": [
+        {
+          "cue_locator": null,
+          "locator": "a.flac",
+          "track_id_hint": null
+        }
+      ],
+      "op": "append",
+      "skip_existing": true
+    },
+    "send": {
+      "items": [
+        {
+          "locator": "a.flac"
+        }
+      ],
+      "op": "append",
+      "skip_existing": true
+    }
+  },
+  "camel_case_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "op": "permanentSort",
+      "orderedEntryIds": []
+    }
+  },
+  "delete": {
+    "parsed": {
+      "op": "delete"
+    },
+    "send": {
+      "op": "delete"
+    }
+  },
+  "move_before": {
+    "parsed": {
+      "before_entry_id": "e3",
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    },
+    "send": {
+      "before_entry_id": "e3",
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    }
+  },
+  "move_before_omitted": {
+    "parsed": {
+      "before_entry_id": null,
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    },
+    "send": {
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    }
+  },
+  "move_to_end": {
+    "parsed": {
+      "before_entry_id": null,
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    },
+    "send": {
+      "before_entry_id": null,
+      "entry_ids": [
+        "e1"
+      ],
+      "op": "move"
+    }
+  },
+  "permanent_sort": {
+    "parsed": {
+      "op": "permanent_sort",
+      "ordered_entry_ids": [
+        "e2",
+        "e1"
+      ]
+    },
+    "send": {
+      "op": "permanent_sort",
+      "ordered_entry_ids": [
+        "e2",
+        "e1"
+      ]
+    }
+  },
+  "remove": {
+    "parsed": {
+      "entry_ids": [
+        "e1",
+        "e2"
+      ],
+      "op": "remove"
+    },
+    "send": {
+      "entry_ids": [
+        "e1",
+        "e2"
+      ],
+      "op": "remove"
+    }
+  },
+  "rename": {
+    "parsed": {
+      "name": "Ça ✓",
+      "op": "rename"
+    },
+    "send": {
+      "name": "Ça ✓",
+      "op": "rename"
+    }
+  },
+  "reset": {
+    "parsed": {
+      "op": "reset"
+    },
+    "send": {
+      "op": "reset"
+    }
+  },
+  "set_hidden": {
+    "parsed": {
+      "hidden": true,
+      "op": "set_hidden"
+    },
+    "send": {
+      "hidden": true,
+      "op": "set_hidden"
+    }
+  },
+  "undo": {
+    "parsed": {
+      "op": "undo",
+      "operation_id": "op-1"
+    },
+    "send": {
+      "op": "undo",
+      "operation_id": "op-1"
+    }
+  },
+  "unknown_op": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "op": "explode"
+    }
+  }
+}

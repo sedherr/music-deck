@@ -155,9 +155,18 @@ const fnAt = (fns, idx) =>
   fns.filter((f) => f.start <= idx && idx <= f.end).sort((a, b) => b.start - a.start)[0] ?? null;
 const callRe = (name, flags = "") => new RegExp(`\\b${name}\\s*\\(`, flags);
 
+// Crate-root modules that main.rs declares test-only (`#[cfg(test)] mod name;`). Their files are
+// compiled into test builds only, so the write guard doesn't apply. Derived from main.rs, not a
+// name list, so a file can't be exempted without really being test-only.
+const testOnlyRootFiles = new Set(
+  [...stripRustComments(readText(path.join(root, "src-tauri", "src", "main.rs"))).matchAll(/#\[cfg\(test\)\]\s*mod\s+(\w+)\s*;/g)].map(
+    (m) => `src-tauri/src/${m[1]}.rs`,
+  ),
+);
+
 for (const file of walk(path.join(root, "src-tauri", "src"), [".rs"])) {
   const rel = path.relative(root, file).replace(/\\/g, "/");
-  if (rel.endsWith("invariants_test.rs")) continue;
+  if (testOnlyRootFiles.has(rel)) continue;
   // `foo/tests.rs` files are `#[cfg(test)] mod tests;` modules (checked below).
   if (rel.endsWith("/tests.rs")) continue;
   const src = stripRustCommentsAndTests(readText(file));

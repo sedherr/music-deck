@@ -1,0 +1,42 @@
+{
+  "full": {
+    "capabilities": {
+      "can_append": true,
+      "can_delete": true,
+      "can_hide": true,
+      "can_remove": true,
+      "can_rename": true,
+      "can_reorder": true,
+      "can_reset": true
+    },
+    "hidden": true,
+    "id": "fb2k:Late Night Screw",
+    "item_count": 18087,
+    "mode": "live_import",
+    "name": "Late Night Screw ✓",
+    "revision": 9007,
+    "source_kind": "fb2k",
+    "source_status": "source_changed",
+    "unresolved_count": 3
+  },
+  "min": {
+    "capabilities": {
+      "can_append": false,
+      "can_delete": false,
+      "can_hide": false,
+      "can_remove": false,
+      "can_rename": false,
+      "can_reorder": false,
+      "can_reset": false
+    },
+    "hidden": false,
+    "id": "p1",
+    "item_count": 0,
+    "mode": "native",
+    "name": "",
+    "revision": 0,
+    "source_kind": "native",
+    "source_status": "native",
+    "unresolved_count": 0
+  }
+}

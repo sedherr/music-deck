@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **plan only, nothing implemented yet.** Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b slice 1 (library, playlists, config). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
