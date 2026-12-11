@@ -32,6 +32,19 @@ pub struct RadioParams {
     pub auto_chop: bool,
 }
 
+impl RadioParams {
+    /// Non-finite tuning values (JSON can carry `1e40`, which is `inf` as an `f32`) fall back to
+    /// the defaults, so they never reach the planner, the engine or the echoed radio state.
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        self.screw_bias_pct = super::finite_or(self.screw_bias_pct, d.screw_bias_pct);
+        self.arc_drift = super::finite_or(self.arc_drift, d.arc_drift);
+        self.anchor_gravity = super::finite_or(self.anchor_gravity, d.anchor_gravity);
+        self.unheard_ratio = super::finite_or(self.unheard_ratio, d.unheard_ratio);
+        self
+    }
+}
+
 impl Default for RadioParams {
     fn default() -> Self {
         Self {
@@ -85,7 +98,12 @@ fn null_as_unmeasured_lufs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32
 /// `Err` when items are there but don't match `RadioArcItem` (a contract break worth logging).
 pub fn parse_core_arc(v: &serde_json::Value) -> Result<Option<(String, Vec<RadioArcItem>)>, String> {
     let Some(arc) = v.get("arc") else { return Ok(None) };
-    let items: Vec<RadioArcItem> = serde_json::from_value(arc.clone()).map_err(|e| format!("music-core arc rejected: {e}"))?;
+    let mut items: Vec<RadioArcItem> = serde_json::from_value(arc.clone()).map_err(|e| format!("music-core arc rejected: {e}"))?;
+    for it in &mut items {
+        // f32 fields: a large number from core is `inf` here (W4).
+        it.pitch_pct = super::finite_or(it.pitch_pct, 0.0).clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+        it.lufs_integrated = super::finite_or(it.lufs_integrated, UNMEASURED_LUFS);
+    }
     if items.is_empty() {
         return Ok(None);
     }

@@ -92,7 +92,8 @@ pub fn compute_from_maps(
 
     for t in tracks {
         let stat = behavior.get(&t.id);
-        let rating = ratings.get(&t.id).copied().or(t.rating);
+        // Stored numbers can be non-finite; treat them as absent (W4).
+        let rating = ratings.get(&t.id).copied().or(t.rating).filter(|r| r.is_finite());
         let omakase_r = omakase.get(&t.id).copied();
 
         let mut track_score = 0.0;
@@ -103,7 +104,7 @@ pub fn compute_from_maps(
 
         if let Some(st) = stat {
             plays = st.plays;
-            comp_sum = st.completion_sum;
+            comp_sum = if st.completion_sum.is_finite() { st.completion_sum } else { 0.0 };
             comp_n = st.plays;
             let partial = (st.plays - st.completed_plays - st.early_skips).max(0);
             track_score += (st.completed_plays as f64) * 2.0
@@ -132,7 +133,7 @@ pub fn compute_from_maps(
             }
         }
 
-        if let Some(tp) = t.taste_prior {
+        if let Some(tp) = t.taste_prior.filter(|tp| tp.is_finite()) {
             has_core_prior = true;
             track_score += tp * 1.5;
         }

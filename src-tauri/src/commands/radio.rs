@@ -81,7 +81,7 @@ pub(super) async fn plan_arc_with_fallback(
 
 #[tauri::command]
 pub async fn radio_start(state: State<'_, AppState>, params: Option<RadioParams>) -> R<()> {
-    let p = params.unwrap_or_default();
+    let p = params.unwrap_or_default().sanitized();
     if let Some(ref seed) = p.seed_track_id {
         if is_ephemeral_pack_id(seed) {
             return Err("Auto DJ requires a catalog track — wait for library sync to finish".into());
@@ -132,6 +132,7 @@ pub fn radio_stop(state: State<'_, AppState>) -> R<()> {
 
 #[tauri::command]
 pub async fn radio_update_params(state: State<'_, AppState>, params: RadioParams) -> R<()> {
+    let params = params.sanitized();
     let rs = state.engine.radio_status();
     let active_deck = if rs.active_deck == crate::audio::radio::DeckId::B { &rs.deck_b } else { &rs.deck_a };
     let cued_deck = if rs.active_deck == crate::audio::radio::DeckId::B { &rs.deck_a } else { &rs.deck_b };

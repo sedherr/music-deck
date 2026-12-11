@@ -516,6 +516,7 @@ impl Engine {
                 Ok(())
             }
             EngineCmd::SetPitch(p) => {
+                let p = super::finite_or(p, self.pitch);
                 self.pitch = (p * 10.0).round().clamp(PITCH_MIN * 10.0, PITCH_MAX * 10.0) / 10.0;
                 if self.pitch == 0.0 {
                     self.hpf.iter_mut().for_each(|f| f.reset_state());
@@ -1390,7 +1391,8 @@ impl Engine {
         let Some(bus) = self.radio_bus.as_mut() else { return };
         match act {
             RadioDeckAction::SetPitch { deck, pitch_pct } => {
-                let p = pitch_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+                let current = if deck == DeckId::B { bus.deck_b.pitch_pct } else { bus.deck_a.pitch_pct };
+                let p = super::finite_or(pitch_pct, current).clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
                 if deck == DeckId::B {
                     bus.deck_b.pitch_pct = p;
                     bus.deck_b.manual_pitch = true;
@@ -1427,7 +1429,7 @@ impl Engine {
             RadioDeckAction::SetCrossfader { value } => {
                 bus.auto_mix = false;
                 bus.auto_xfade = false;
-                bus.crossfader = value.clamp(0.0, 1.0);
+                bus.crossfader = super::finite_or(value, bus.crossfader).clamp(0.0, 1.0);
                 bus.bass_owner = if bus.crossfader >= 0.5 { 'B' } else { 'A' };
             }
             RadioDeckAction::SetAutoMix { enabled } => {

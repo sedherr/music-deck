@@ -9,3 +9,10 @@ pub mod radio;
 pub mod smtc;
 #[cfg(windows)]
 pub mod wasapi_out;
+
+/// `v`, or `fallback` when `v` is NaN/±inf. `clamp` keeps NaN as NaN, and serde_json writes a
+/// non-finite float as `null`, so every float that can reach the engine or the wire goes through
+/// this first (ipc-types-plan §4.7, W4).
+pub fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}

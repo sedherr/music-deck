@@ -504,7 +504,7 @@ mod audio_radio_events {
 
     /// One arc item as `music_core/server/radio.py::_make_item` emits it (incl. the extra
     /// `cosine_sim` / `beat_regularity` keys Rust ignores).
-    fn core_arc_item() -> Value {
+    pub(super) fn core_arc_item() -> Value {
         json!({
             "track_id": "sha256:ab12", "title": "Ça 🎧", "artist": "Björk", "album": "Début",
             "bpm": 140.0, "pitch_pct": -12.5, "half_time": false, "effective_bpm": 122.5,
@@ -1554,3 +1554,94 @@ mod settings_diagnostics_shell_core {
         );
     }
 }
+
+// ============================================================================ step 4 W4:
+// non-finite floats. serde_json writes NaN/±inf as `null`, inside fields the UI types as
+// `number`, and `f32::NAN.clamp(..)` is still NaN. One test per source (ipc-types-plan §4.7).
+
+mod non_finite_floats {
+    use super::*;
+    use crate::audio::radio::{parse_core_arc, RadioParams};
+
+    /// Every number in `v`, recursively, with its path; fails on any `null` at `paths`.
+    fn assert_numbers(v: &Value, paths: &[&str]) {
+        for p in paths {
+            let got = v.pointer(p).unwrap_or_else(|| panic!("no {p} in {v}"));
+            assert!(got.is_number(), "{p} is {got}, expected a finite number");
+        }
+    }
+
+    /// JSON `1e40` is `inf` as an `f32`; the radio commands sanitize params on the way in.
+    #[test]
+    fn radio_params_from_the_ui() {
+        let p: RadioParams =
+            serde_json::from_value(json!({ "screw_bias_pct": 1e40, "arc_drift": -1e40, "unheard_ratio": 0.5 })).unwrap();
+        assert!(p.screw_bias_pct.is_infinite() && p.arc_drift.is_infinite());
+        let s = p.sanitized();
+        assert_eq!((s.screw_bias_pct, s.arc_drift, s.unheard_ratio), (0.0, 0.35, 0.5));
+        let wire = serde_json::to_value(&s).unwrap();
+        assert_numbers(&wire, &["/screw_bias_pct", "/arc_drift", "/anchor_gravity", "/unheard_ratio"]);
+    }
+
+    /// `music-core` arc items: f32 pitch/loudness overflow to inf.
+    #[test]
+    fn core_arc_item_floats() {
+        let mut it = super::audio_radio_events::core_arc_item();
+        it["pitch_pct"] = json!(1e40);
+        it["lufs_integrated"] = json!(-1e40);
+        let (_, arc) = parse_core_arc(&json!({ "arc": [it] })).unwrap().unwrap();
+        assert_eq!((arc[0].pitch_pct, arc[0].lufs_integrated), (0.0, -14.0));
+        assert_numbers(&serde_json::to_value(&arc[0]).unwrap(), &["/pitch_pct", "/lufs_integrated"]);
+    }
+
+    /// Catalog numbers: a stored inf/NaN, or text too long for an f64, reads as absent.
+    #[test]
+    fn catalog_numbers() {
+        use crate::db::v_f64;
+        use rusqlite::types::ValueRef;
+        assert_eq!(v_f64(ValueRef::Real(1.5)), Some(1.5));
+        assert_eq!(v_f64(ValueRef::Real(f64::INFINITY)), None);
+        assert_eq!(v_f64(ValueRef::Real(f64::NAN)), None);
+        let huge = "9".repeat(400);
+        assert_eq!(v_f64(ValueRef::Text(huge.as_bytes())), None);
+        assert_eq!(v_f64(ValueRef::Text(b"-7.25 dB")), Some(-7.25));
+        // a corrupt but finite true peak overflows the dB -> linear conversion
+        use crate::db::catalog::peak_from_dbtp;
+        assert_eq!(peak_from_dbtp(-20.0), Some(0.1));
+        assert_eq!(peak_from_dbtp(1e4), None);
+    }
+
+    /// Taste profile: non-finite priors, ratings and completion sums count as absent.
+    #[test]
+    fn taste_scores() {
+        use crate::db::taste::compute_from_maps;
+        use crate::db::telemetry::PlayBehaviorStat;
+        use std::collections::HashMap;
+        let mut tracks = Vec::new();
+        for (i, artist) in ["Burial", "Kode9", "Loraine James"].iter().enumerate() {
+            let mut t = track_full();
+            t.id = format!("t{i}");
+            t.artist = artist.to_string();
+            t.taste_prior = Some([f64::INFINITY, f64::NAN, 0.8][i]);
+            tracks.push(t);
+        }
+        let behavior: HashMap<String, PlayBehaviorStat> = (0..3)
+            .map(|i| {
+                let st = PlayBehaviorStat { plays: 6, completed_plays: 5, early_skips: 0, completion_sum: [f64::NAN, f64::INFINITY, 4.8][i] };
+                (format!("t{i}"), st)
+            })
+            .collect();
+        let ratings: HashMap<String, f64> = [("t0".to_string(), f64::NAN)].into();
+        let prof = compute_from_maps(&tracks, &behavior, &ratings, &HashMap::new());
+        let wire = serde_json::to_value(&prof).unwrap();
+        let mut seen = 0;
+        for list in ["top_artists", "top_labels", "top_genres"] {
+            for (i, _) in wire[list].as_array().unwrap().iter().enumerate() {
+                assert_numbers(&wire, &[&format!("/{list}/{i}/score"), &format!("/{list}/{i}/avg_completion")]);
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "fixture produced no seeds: {wire}");
+    }
+}
+

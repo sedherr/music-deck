@@ -541,6 +541,11 @@ fn rows_json(conn: &Connection, sql: &str) -> Result<Vec<Value>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// Linear peak from true-peak dBTP; `None` when a corrupt value overflows (W4).
+pub(crate) fn peak_from_dbtp(dbtp: f64) -> Option<f64> {
+    Some(10_f64.powf(dbtp / 20.0)).filter(|p| p.is_finite())
+}
+
 fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let s = |i: usize| -> rusqlite::Result<Option<String>> { Ok(v_str(r.get_ref(i)?)) };
     let n = |i: usize| -> rusqlite::Result<Option<i64>> { Ok(v_i64(r.get_ref(i)?)) };
@@ -553,9 +558,9 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     });
     let artist = s(3)?.unwrap_or_default();
     let uv = s(28)?.and_then(|j| serde_json::from_str::<Vec<f64>>(&j).ok()).and_then(|v| {
-        (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+        (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| [v[0], v[1], v[2], v[3]])
     });
-        let rg_track_peak = f(22)?.map(|dbtp| 10_f64.powf(dbtp / 20.0));
+        let rg_track_peak = f(22)?.and_then(peak_from_dbtp);
         Ok(Track {
             id: s(0)?.unwrap_or_default(),
             path,
