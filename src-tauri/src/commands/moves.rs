@@ -299,7 +299,7 @@ pub async fn execute_move_to_library(
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct IncomingScanResult {
     pub folders: Vec<String>,
     pub tracks: Vec<Track>,

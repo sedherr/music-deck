@@ -58,7 +58,7 @@ pub struct MovePreviewItem {
     pub same_volume: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovePreviewResult {
     pub destination_root: String,
     pub template: String,
@@ -351,13 +351,16 @@ pub struct MovedPair {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct ApprovedMovePair {
     pub source: String,
     pub destination: String,
     #[serde(default)]
+    // Input-only: the UI may omit it (serde defaults to false).
+    #[ts(as = "Option<bool>", optional)]
     pub is_companion: bool,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub expected_size_bytes: Option<u64>,
 }
 
@@ -376,7 +379,7 @@ pub struct MoveExecuteResult {
     pub recovery_needed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MoveProgress {
     /// `"planning"` | `"moving"` | `"pruning"` | `"undoing"` | `"done"` | `"cancelled"` | `"error"`
     pub phase: String,

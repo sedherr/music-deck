@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::db::catalog::Track;
 use crate::db::telemetry::{PlayBehaviorStat, Telemetry};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TasteSeed {
     pub name: String,
     pub score: f64,
@@ -23,7 +23,7 @@ pub struct TasteSeed {
     pub track_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TasteProfile {
     pub top_artists: Vec<TasteSeed>,
     pub top_labels: Vec<TasteSeed>,

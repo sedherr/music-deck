@@ -81,6 +81,12 @@ const NESTED_COVERAGE: &[(&str, &str)] = &[
     ("AudioPositionEvent", "audio_position_event"),
     ("TrackStartedEvent", "audio_track_started_event"),
     ("TrackEndedEvent", "audio_track_ended_event"),
+    ("ReleaseCandidate", "tag_search_response"),
+    ("ReleaseTrack", "release_detail"),
+    ("MatchedTrack", "tag_preview"),
+    ("FieldChange", "tag_preview"),
+    ("TagPreviewFile", "tag_preview"),
+    ("TasteSeed", "taste_profile"),
 ];
 
 // ----------------------------------------------------------------------------- shared fixtures

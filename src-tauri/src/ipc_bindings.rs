@@ -51,6 +51,27 @@ fn export_all(out_dir: &Path) {
         crate::commands::AudioPositionEvent,
         crate::commands::TrackStartedEvent,
         crate::commands::TrackEndedEvent,
+        // slice 3: moves, tagger, scout, sample jar
+        crate::file_ops::MovePreviewResult,
+        crate::file_ops::MoveExecuteResult,
+        crate::file_ops::MoveProgress,
+        crate::file_ops::ApprovedMovePair,
+        crate::commands::IncomingScanResult,
+        crate::os_shell::RecycleBinResult,
+        crate::tagger::commands::TagSearchResponse,
+        crate::tagger::matcher::ReleaseDetail,
+        crate::tagger::TagPreview,
+        crate::tagger::TagApplyResult,
+        crate::tagger::TagUndoCandidate,
+        crate::scout::ScoutSnapshot,
+        crate::scout::PreviewResolved,
+        crate::scout::ScoutProgress,
+        crate::db::telemetry::WantlistItem,
+        crate::db::telemetry::ScoutMute,
+        crate::db::telemetry::OmakasePick,
+        crate::db::telemetry::StagedRouletteItem,
+        crate::db::taste::TasteProfile,
+        crate::commands::RoulettePackSummary,
     );
 }
 
@@ -186,7 +207,7 @@ fn every_binding_has_a_golden() {
     };
     let missing: Vec<String> = read_tree(&bindings_dir())
         .keys()
-        .map(|f| f.trim_end_matches(".ts").to_string())
+        .map(|f| f.rsplit('/').next().unwrap().trim_end_matches(".ts").to_string())
         .filter(|n| n != "JsonValue" && !word(n)) // serde_json::Value: arbitrary JSON by definition
         .collect();
     assert!(missing.is_empty(), "exported types without a wire golden: {missing:?}");

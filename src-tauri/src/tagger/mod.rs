@@ -450,14 +450,14 @@ pub fn read_local_info(path: &str) -> LocalTrackInfo {
 
 // ---------------------------------------------------------------------------------- preview
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct FieldChange {
     pub field: TagField,
     pub current: Option<String>,
     pub proposed: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MatchedTrack {
     pub disc: u32,
     pub position: u32,
@@ -465,7 +465,7 @@ pub struct MatchedTrack {
     pub length_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagPreviewFile {
     pub path: String,
     pub taggable: bool,
@@ -475,7 +475,7 @@ pub struct TagPreviewFile {
     pub changes: Vec<FieldChange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagPreview {
     pub release: ReleaseDetail,
     pub files: Vec<TagPreviewFile>,
@@ -635,7 +635,7 @@ pub struct JournalMeta {
 }
 
 /// One earlier tag operation that can still be undone on some of the selected files.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TagUndoCandidate {
     pub operation_id: String,
     pub created_at: String,
@@ -647,7 +647,7 @@ pub struct TagUndoCandidate {
     pub total_pending: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, ts_rs::TS)]
 pub struct TagApplyResult {
     pub operation_id: String,
     pub applied: usize,

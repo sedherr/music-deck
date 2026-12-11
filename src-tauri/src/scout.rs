@@ -28,7 +28,7 @@ const PREVIEW_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
 const PREVIEW_MAX_FILE_BYTES: usize = 15 * 1024 * 1024; // 15 MB
 const MB_PACE_MS: u64 = 1100;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct ScoutProgress {
     pub phase: String,
     pub done: usize,
@@ -37,7 +37,7 @@ pub struct ScoutProgress {
     pub found: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct ScoutSnapshot {
     pub items: Vec<ScoutItem>,
     pub wantlist: Vec<WantlistItem>,
@@ -46,7 +46,7 @@ pub struct ScoutSnapshot {
     pub refreshing: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct PreviewResolved {
     pub local_path: String,
     pub track_id: String,

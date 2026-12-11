@@ -13,14 +13,14 @@ pub struct Telemetry {
     pub journal_mode: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct OmakasePick {
     pub session_id: String,
     pub track_id: String,
     pub prior_score: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct StagedRouletteItem {
     pub item_id: String,
     pub track_id: String,
@@ -49,7 +49,7 @@ pub struct PlayBehaviorStat {
     pub completion_sum: f64,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct ScoutItem {
     pub item_id: String,
     pub source: String,
@@ -67,7 +67,7 @@ pub struct ScoutItem {
     pub dismissed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct WantlistItem {
     pub want_id: String,
     pub artist: String,
@@ -83,7 +83,7 @@ pub struct WantlistItem {
     pub acquired_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct ScoutMute {
     pub kind: String,
     pub name_norm: String,

@@ -96,7 +96,7 @@ pub fn update_staged_lane(state: State<'_, AppState>, item_id: String, lane_hint
     state.with_telemetry(|t| t.update_staged_lane(&item_id, &lane_hint))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct RoulettePackSummary {
     pub pack_name: String,
     pub pack_dir: String,

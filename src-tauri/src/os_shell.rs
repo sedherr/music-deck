@@ -136,7 +136,7 @@ fn open_target_native(target: &str) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 pub struct RecycleBinResult {
     pub trashed: Vec<String>,
     pub skipped: Vec<String>,
