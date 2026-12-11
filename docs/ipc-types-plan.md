@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1, 2 (§12, §13). Next: step 3 (drift report). Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1, 2, 3 (§12–§14). Next: step 4, **waiting for approval** of the items in §14.4. Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -318,3 +318,69 @@ v0.5.7 merges.
     Step 7's contract checker makes this permanent.
 - Not yet decided (step 3): string fields the TS narrows (`mode`, `deck`, `active_deck`,
   `status`, `phase`, …) are exported as plain `string` for now.
+
+## 14. Step 3: drift report
+
+`node scripts/ipc-drift-report.mjs` (add `--json` for machine output) compares the generated types with
+`src/api.ts` using the TypeScript checker. It runs on demand and is not part of `npm run check`.
+It checks two things:
+
+- every same-named pair (plus two renames: `FieldChange`~`TagFieldChange` and
+  `AudioPositionEvent`~`PositionEvent`)
+- every `backend.call<T>("cmd")` site against that command's Rust return type
+
+Each comparison runs **in both directions**, field by field and, for tagged unions, variant by
+variant. Before the run, a planted phantom field and a planted `never` field were both reported.
+
+**Result: 70 type pairs and 96 call sites give 67 findings. None of them is a dangerous kind.**
+The dangerous kinds would be:
+- an output field that Rust may omit or send as `null`, but that TS treats as always present
+- an input the UI may send that Rust rejects
+- a tagged-union variant missing on either side
+
+`Track`, the largest type, matches exactly. Every Rust command has an `api.ts` call site.
+
+### 14.1 Classification
+
+| Class | Count | Items | Verdict |
+|---|---|---|---|
+| **A. TS narrows a Rust `String`** | 12 | `EngineStatus.mode`, `TrackStartedEvent.outputMode` (`OutputMode`); `MovePreviewItem.status`; `ScanProgress.phase`; `ReleaseCandidate/ReleaseDetail.source`; `AiReadiness.accelerator`; `RadioStatePayload.active_deck`; `RadioDeckAction.deck` in 4 variants | **TS is right; the Rust type is loose.** I checked every producer: each emits only the values in the TS union. Fix the *binding* with `#[ts(type = "…")]`, which leaves the wire unchanged. |
+| **B. TS marks an always-sent output field optional** | 35 | `AppConfig` ×8, the `execute_move_to_library` call site ×5, `MovePreviewResult` ×4, `MoveExecuteResult` ×3, `RadioStatePayload.chop_*` ×3, `TrackStartedEvent` ×3, `StagedRouletteItem` ×2, and singles | Cosmetic: TS is more defensive than it needs to be. After the swap the `?? default` fallbacks become dead code but still compile. `AppConfig` is also an *input* (`save_app_config`) and its container-level `#[serde(default)]` makes every field optional there, so the step-7 contract types that argument as `Partial<AppConfig>`, the same pattern as `RadioParams`. |
+| **C. An input Rust accepts more loosely than TS sends** | 4 | `ApprovedMovePair.is_companion` / `expected_size_bytes` (omittable), `Append.skip_existing` and `TriggerChop.beats` (`null` accepted) | Benign: TS sends a subset of what Rust accepts. |
+| **D. Phantom fields** | 2 | `MoveExecuteResult.moved_tracks`, `.relinked_playlist_entries` | TS is wrong in a harmless way. `api.ts` uses one type for both `execute_move_to_library` (Rust: `MoveExecuteResponse`, which has these fields through `flatten`) and `undo_move_to_library` (Rust: `MoveExecuteResult`, which doesn't). The UI reads them only after execute (`SettingsDialog.ts:1416`). Fixed by the step-6 swap: execute returns `MoveExecuteResponse`. |
+| **E. Untyped JSON** | 14 | 8 `Value` commands, plus `Diagnostics.anomalies/taste_gaps/catalog/telemetry`, `CoreStatus.last_sync` and `RoulettePackSummary.provenance` | Step 5. The phantom TS types behind them number **11** (the plan said 9): `LoopSearchItem`, `StemJobResponse`, `CoreHealth`, `CoreEnrichTriggerResponse`, `CoreSyncStatus`, `CoreEnrichStatus`, `RadioCrates`, `RadioCrate`, `RadioCrateType`, `RoulettePackLane`, `RouletteLaneName`. |
+
+`Backend`, `EventMap`, `Unlisten`, `Stars` and `OutputMode` exist only in TS and are not IPC types. In the
+other direction, `LogEntry`, `MatchedTrack` and `MoveExecuteResponse` were generated but have no
+hand-written twin, because TS inlines them or (for `MoveExecuteResponse`) uses the wrong type (D above).
+
+### 14.2 Corrections to earlier assumptions
+
+- **The "`OutputMode` / `"32f Radio"` gap" (§7, step 4) is not real.** `Engine::mode_label` returns only
+  `Shared`, `Bit-Perfect`, `DSP Pitch` and `32f DJ`, which are exactly the TS union. Nothing produces
+  `"32f Radio"`. `commands/events.rs` compares against it in a dead branch, and the
+  `audio_track_started_event` golden uses it only as a sample string.
+- **D2 is confirmed and benign.** Every deck action treats anything other than `"B"` as deck A, so
+  `"C"` controls A. The UI only ever sends `"A"`/`"B"`.
+- §4.2 expected step 3 to find wrong TS `?:` marks. It found 35, all in the harmless direction (class B).
+- D1, D3, D4 and the non-finite floats concern *values*, so a type comparison can't see them. They
+  stay on the step-4 list unchanged.
+
+### 14.3 Step 4 items that do not change the wire (can go ahead)
+
+1. `#[ts(type = "…")]` for the 12 class-A fields, so the bindings carry the unions. A Rust test
+   checks each producer's possible values against the same list. Shared definitions: `OutputMode`,
+   `MoveStatus`, `ScanPhase`, `TagSource`, `Accelerator`, `DeckId`.
+2. Delete the dead `"32f Radio"` comparison in `commands/events.rs`, and switch the golden's sample
+   to `"32f DJ"`.
+
+### 14.4 Step 4 items that **change the wire or the accepted input (need approval, one commit each)**
+
+| # | Change | What changes on the wire |
+|---|---|---|
+| W1 (D1) | `RadioArcItem.artist`, `album` → `Option<String>`, `lufs_integrated` → `Option<f32>` (or defaulted). Log when a core arc is rejected. | Core arcs with nulls stop being silently dropped. `RadioStatePayload.queue[].artist/album` can then be `null`. |
+| W2 (D2) | Reject a `deck` other than `"A"`/`"B"` (a `DeckId` enum). | `"C"` becomes an error instead of meaning A. No change for the real UI. |
+| W3 (D4) | Clamp `free_bytes` to 2^53−1. | Only on quota-less mounts. |
+| W4 (§4.7) | Finite checks at the `NaN` sources (pitch/crossfader commands, taste accumulation, `atlas_uv`, `rg_track_peak`, `RadioArcItem` floats). | Only for abnormal values (`null` → a clamped or default number). |
+
+D3 (`f32` widening) stays as a documented caveat, with no fix.
