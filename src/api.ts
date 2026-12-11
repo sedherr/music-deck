@@ -258,7 +258,7 @@ export type RadioDeckAction =
   | { action: "set_pitch"; deck: "A" | "B"; pitch_pct: number }
   | { action: "toggle_half_time"; deck: "A" | "B" }
   | { action: "toggle_hold_a" }
-  | { action: "toggle_hold"; deck: string }
+  | { action: "toggle_hold"; deck: "A" | "B" }
   | { action: "set_auto_mix"; enabled: boolean }
   | { action: "trigger_chop"; beats?: number }
   | { action: "reroll_cued" }

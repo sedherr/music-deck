@@ -108,7 +108,7 @@
   },
   "min": {
     "active": false,
-    "active_deck": "",
+    "active_deck": "A",
     "auto_mix": false,
     "bass_owner": "",
     "chop_active": false,
@@ -182,7 +182,7 @@
   },
   "nonfinite": {
     "active": false,
-    "active_deck": "",
+    "active_deck": "A",
     "auto_mix": false,
     "bass_owner": "",
     "chop_active": false,

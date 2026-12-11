@@ -133,8 +133,8 @@ pub fn radio_stop(state: State<'_, AppState>) -> R<()> {
 #[tauri::command]
 pub async fn radio_update_params(state: State<'_, AppState>, params: RadioParams) -> R<()> {
     let rs = state.engine.radio_status();
-    let active_deck = if rs.active_deck == "B" { &rs.deck_b } else { &rs.deck_a };
-    let cued_deck = if rs.active_deck == "B" { &rs.deck_a } else { &rs.deck_b };
+    let active_deck = if rs.active_deck == crate::audio::radio::DeckId::B { &rs.deck_b } else { &rs.deck_a };
+    let cued_deck = if rs.active_deck == crate::audio::radio::DeckId::B { &rs.deck_a } else { &rs.deck_b };
     let mut exclude: Vec<String> = Vec::new();
     if let Some(ref id) = active_deck.track_id {
         exclude.push(id.clone());

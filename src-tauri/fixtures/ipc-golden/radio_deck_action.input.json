@@ -47,7 +47,7 @@
     }
   },
   "seek_deck": {
-    "parsed": "SeekDeck { deck: \"B\", position_ms: 36000000 }",
+    "parsed": "SeekDeck { deck: B, position_ms: 36000000 }",
     "send": {
       "action": "seek_deck",
       "deck": "B",
@@ -69,7 +69,7 @@
     }
   },
   "set_bass_owner": {
-    "parsed": "SetBassOwner { deck: \"B\" }",
+    "parsed": "SetBassOwner { deck: B }",
     "send": {
       "action": "set_bass_owner",
       "deck": "B"
@@ -90,7 +90,7 @@
     }
   },
   "set_pitch": {
-    "parsed": "SetPitch { deck: \"A\", pitch_pct: -8.5 }",
+    "parsed": "SetPitch { deck: A, pitch_pct: -8.5 }",
     "send": {
       "action": "set_pitch",
       "deck": "A",
@@ -98,14 +98,14 @@
     }
   },
   "toggle_half_time": {
-    "parsed": "ToggleHalfTime { deck: \"B\" }",
+    "parsed": "ToggleHalfTime { deck: B }",
     "send": {
       "action": "toggle_half_time",
       "deck": "B"
     }
   },
   "toggle_hold": {
-    "parsed": "ToggleHold { deck: \"A\" }",
+    "parsed": "ToggleHold { deck: A }",
     "send": {
       "action": "toggle_hold",
       "deck": "A"
@@ -139,7 +139,9 @@
     }
   },
   "unknown_deck_accepted": {
-    "parsed": "ToggleHold { deck: \"C\" }",
+    "parsed": {
+      "rejected": true
+    },
     "send": {
       "action": "toggle_hold",
       "deck": "C"

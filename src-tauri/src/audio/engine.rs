@@ -29,7 +29,7 @@ use rustfft::FftPlanner;
 use serde::Serialize;
 
 use super::decoder::TrackDecoder;
-use super::radio::{
+use super::radio::{DeckId, 
     shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
     RadioParams, RadioStatePayload, RADIO_PITCH_MAX, RADIO_PITCH_MIN, RADIO_SR,
 };
@@ -747,7 +747,7 @@ impl Engine {
 
     fn seek(&mut self, ms: u64) -> Result<(), String> {
         if self.radio_bus.is_some() {
-            let deck = if self.bottom_bar_deck == 'B' { "B" } else { "A" }.to_string();
+            let deck = DeckId::from_slot(self.bottom_bar_deck);
             self.handle_radio_action(RadioDeckAction::SeekDeck { deck, position_ms: ms });
             return Ok(());
         }
@@ -1391,20 +1391,20 @@ impl Engine {
         match act {
             RadioDeckAction::SetPitch { deck, pitch_pct } => {
                 let p = pitch_pct.clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
-                if deck == "B" {
+                if deck == DeckId::B {
                     bus.deck_b.pitch_pct = p;
                     bus.deck_b.manual_pitch = true;
                 } else {
                     bus.deck_a.pitch_pct = p;
                     bus.deck_a.manual_pitch = true;
                 }
-                if (deck == "B" && bus.active_deck == 'B') || (deck != "B" && bus.active_deck == 'A') {
+                if (deck == DeckId::B && bus.active_deck == 'B') || (deck != DeckId::B && bus.active_deck == 'A') {
                     self.radio_params.screw_bias_pct = p;
                     bus.target_solo_pitch = Some(p);
                 }
             }
             RadioDeckAction::ToggleHalfTime { deck } => {
-                if deck == "B" {
+                if deck == DeckId::B {
                     bus.deck_b.half_time = !bus.deck_b.half_time;
                 } else {
                     bus.deck_a.half_time = !bus.deck_a.half_time;
@@ -1418,7 +1418,7 @@ impl Engine {
                 }
             }
             RadioDeckAction::ToggleHold { deck } => {
-                if deck == "B" {
+                if deck == DeckId::B {
                     bus.deck_b.hold = !bus.deck_b.hold;
                 } else {
                     bus.deck_a.hold = !bus.deck_a.hold;
@@ -1445,7 +1445,7 @@ impl Engine {
                 bus.auto_chop = enabled;
             }
             RadioDeckAction::SeekDeck { deck, position_ms } => {
-                let is_b = deck == "B";
+                let is_b = deck == DeckId::B;
                 let is_cued = (is_b && bus.active_deck == 'A') || (!is_b && bus.active_deck == 'B');
                 let v = if is_b { &mut bus.deck_b } else { &mut bus.deck_a };
                 if let Some(ref mut t) = v.track {
@@ -1462,7 +1462,7 @@ impl Engine {
                 self.emit_position();
             }
             RadioDeckAction::SetBassOwner { deck } => {
-                bus.bass_owner = if deck == "B" { 'B' } else { 'A' };
+                bus.bass_owner = if deck == DeckId::B { 'B' } else { 'A' };
             }
             RadioDeckAction::TriggerChop { beats } => {
                 let b = beats.unwrap_or(1.0);
@@ -1641,7 +1641,7 @@ impl Engine {
             params: self.radio_params.clone(),
             deck_a: deck_a_snap,
             deck_b: deck_b_snap,
-            active_deck: self.radio_bus.as_ref().map(|b| b.active_deck.to_string()).unwrap_or_else(|| "A".into()),
+            active_deck: self.radio_bus.as_ref().map_or(DeckId::A, |b| DeckId::from_slot(b.active_deck)),
             auto_mix: self.radio_bus.as_ref().map(|b| b.auto_mix).unwrap_or(true),
             chop_active,
             chop_pattern,

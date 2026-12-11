@@ -654,7 +654,7 @@ mod audio_radio_events {
             params: params_full(),
             deck_a: deck_full(),
             deck_b: RadioDeckSnapshot::default(),
-            active_deck: "B".into(),
+            active_deck: crate::audio::radio::DeckId::B,
             auto_mix: true,
             chop_active: true,
             chop_pattern: Some("stutter".into()),

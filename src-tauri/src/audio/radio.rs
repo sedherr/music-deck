@@ -54,6 +54,21 @@ fn default_blend() -> String {
     "blend".into()
 }
 
+/// A radio deck. On the wire `"A"` / `"B"`; anything else is rejected (it used to mean deck A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub enum DeckId {
+    #[default]
+    A,
+    B,
+}
+
+impl DeckId {
+    /// The engine's internal slot (`'A'` / `'B'`); anything but `'B'` is A, as before.
+    pub fn from_slot(slot: char) -> Self {
+        if slot == 'B' { DeckId::B } else { DeckId::A }
+    }
+}
+
 /// Loudness assumed for a track with no measurement (same fallback as the Rust planner).
 const UNMEASURED_LUFS: f32 = -14.0;
 
@@ -148,7 +163,7 @@ pub struct RadioStatePayload {
     pub params: RadioParams,
     pub deck_a: RadioDeckSnapshot,
     pub deck_b: RadioDeckSnapshot,
-    pub active_deck: String, // "A" | "B"
+    pub active_deck: DeckId,
     pub auto_mix: bool,
     pub chop_active: bool,
     pub chop_pattern: Option<String>,
@@ -167,15 +182,15 @@ pub struct RadioStatePayload {
 #[derive(Debug, Clone, Deserialize, ts_rs::TS)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RadioDeckAction {
-    SetPitch { deck: String, pitch_pct: f32 },
-    ToggleHalfTime { deck: String },
+    SetPitch { deck: DeckId, pitch_pct: f32 },
+    ToggleHalfTime { deck: DeckId },
     ToggleHoldA,
-    ToggleHold { deck: String },
+    ToggleHold { deck: DeckId },
     SetCrossfader { value: f32 },
     SetAutoMix { enabled: bool },
     SetAutoChop { enabled: bool },
-    SeekDeck { deck: String, position_ms: u64 },
-    SetBassOwner { deck: String },
+    SeekDeck { deck: DeckId, position_ms: u64 },
+    SetBassOwner { deck: DeckId },
     TriggerChop {
         #[ts(optional = nullable)]
         beats: Option<f32>,
