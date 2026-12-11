@@ -95,21 +95,24 @@ pub struct PlaylistDetail {
     pub extra_tracks: Vec<Track>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistItemInput {
     pub locator: String,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub cue_locator: Option<String>,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub track_id_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PlaylistMutationOp {
     Append {
         items: Vec<PlaylistItemInput>,
         #[serde(default)]
+        #[ts(optional = nullable)]
         skip_existing: Option<bool>,
     },
     Remove {

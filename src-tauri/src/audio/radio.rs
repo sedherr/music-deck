@@ -137,7 +137,7 @@ pub struct RadioStatePayload {
     pub played: Vec<RadioPlayedItem>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ts_rs::TS)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RadioDeckAction {
     SetPitch { deck: String, pitch_pct: f32 },
@@ -149,11 +149,17 @@ pub enum RadioDeckAction {
     SetAutoChop { enabled: bool },
     SeekDeck { deck: String, position_ms: u64 },
     SetBassOwner { deck: String },
-    TriggerChop { beats: Option<f32> },
+    TriggerChop {
+        #[ts(optional = nullable)]
+        beats: Option<f32>,
+    },
     DropNext,
     RerollB,
     RerollCued,
-    DislikeCut { track_id: Option<String> },
+    DislikeCut {
+        #[ts(optional = nullable)]
+        track_id: Option<String>,
+    },
     EjectQueue { index: usize },
 }
 

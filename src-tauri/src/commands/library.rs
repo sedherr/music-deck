@@ -135,7 +135,7 @@ pub struct InspectedTrackProperties {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TrackPropertiesSummary {
     pub total_entries: usize,
     pub unique_files: usize,

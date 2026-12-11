@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{quote_ident, v_f64, v_i64, v_json, v_str};
 use crate::paths;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Track {
     pub id: String,
     pub path: String,

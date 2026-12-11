@@ -35,7 +35,7 @@ const AUDIO_EXTS: &[&str] = &[
 
 const COMPANION_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "cue", "log", "lrc", "txt", "nfo"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovePreviewItem {
     pub source: String,
     pub destination: String,
@@ -345,7 +345,7 @@ impl CatalogDuplicateIndex {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovedPair {
     pub from: String,
     pub to: String,
@@ -361,7 +361,7 @@ pub struct ApprovedMovePair {
     pub expected_size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MoveExecuteResult {
     pub undo_available: bool,
     pub operation_id: String,

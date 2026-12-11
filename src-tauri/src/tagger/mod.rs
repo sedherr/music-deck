@@ -52,7 +52,7 @@ pub fn is_stable_track_id(id: &str) -> bool {
     STABLE_ID_PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TagField {
     Artist,
@@ -586,7 +586,7 @@ where
 
 // ---------------------------------------------------------------------------- apply / undo
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagApplyFile {
     pub path: String,
     /// Fields to set (the user's checked subset of the preview).

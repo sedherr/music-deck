@@ -17,6 +17,8 @@ mod verify;
 #[cfg(test)]
 mod invariants_test;
 #[cfg(test)]
+mod ipc_bindings;
+#[cfg(test)]
 mod ipc_golden;
 
 use std::sync::{mpsc, Arc};

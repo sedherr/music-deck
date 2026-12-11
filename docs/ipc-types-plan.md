@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: step 0a (`8009887`, `cd5ad4d`), step 0b, all 4 slices (every command return type and all 19 event channels pinned, except the `music-core` passthrough `core://sync`/`core://event`, which Rust never shapes). Next: step 1. Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: step 0a, step 0b (all 4 slices), step 1 (spike + freshness gate; §12). Next: step 2. Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -281,3 +281,17 @@ v0.5.7 merges.
 | D2 | slice 2, `radio_deck_action` golden | `deck` is a `String`; `"C"` is accepted. | Depends on the engine's handling; to check in step 3 (§4.8). |
 | D3 | slice 2, `radio_params` golden | `f32` fields widen on the wire (`0.7` → `0.699999988079071`). | Cosmetic; the UI must not compare these for equality with literals. |
 | D4 | slice 3, `move_preview_result` golden | `free_bytes: Option<u64>` can be `u64::MAX` on quota-less mounts and goes out as `18446744073709551615`. | JS rounds it to `18446744073709552000`; free-space display/warnings on such mounts are meaningless. Clamp to 2^53−1 (§4.1). |
+
+## 12. What the step-1 spike settled (ts-rs 12.0.1, read from its source)
+
+| Question | Answer | Consequence |
+|---|---|---|
+| Where does the bigint setting live? (§4.1 P0) | ts-rs 12 takes a **runtime** `Config`; `TS_RS_*` env vars are read only by the tests that `#[ts(export)]` generates (`Config::from_env`). | No `.cargo/config.toml` and no env var. `src-tauri/src/ipc_bindings.rs` builds `Config::new().with_large_int("number")` in code, and **no type uses `#[ts(export)]`** (it would write `bigint` files into `./bindings` on every `cargo test`). The P0 risk is gone rather than mitigated. |
+| `usize`? | Always `number`. | Nothing to configure. |
+| Input optionals (§4.2) | `#[ts(optional = nullable)]` → `field?: T \| null`. Output `Option` → `T \| null`. `skip_serializing_if` + `default` → `field?: T`. | As planned; pinned. |
+| Tagged enums (§4.3) | Discriminated unions with the serde spellings (`"op": "permanent_sort"`). | As planned; pinned. |
+| `flatten` (§4.5) | **Inlines** the flattened fields (one flat object, no intersection). | Simpler than planned; pinned. |
+| Maps (§4.6) | `HashMap<String, usize>` → `{ [key in string]: number }`; `BTreeMap<TagField, String>` → `{ [key in TagField]?: string }`. | As planned; pinned. |
+| `#[ts(type = "…")]` (§4.8) | Works; emits the literal TS. | Pinned on a probe type; real uses wait for step 3. |
+| Freshness | `bindings_are_fresh` (in `cargo test`, so in `npm run check`) exports to a temp dir and reports missing, stale and changed files. `npm run gen:bindings` regenerates. | Mutation-tested: a Rust rename, a stray file and a deleted file each fail it. Replaces the planned `check-bindings.mjs`. |
+| Do generated files compile? | Yes, under the repo's `tsc` settings (`moduleResolution: bundler`); they use extensionless `import type`. | Committed in `src/bindings/`; not imported by app code until step 6. |

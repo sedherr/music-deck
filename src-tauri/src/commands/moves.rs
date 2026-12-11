@@ -100,7 +100,7 @@ pub async fn preview_move_to_library(
     .map_err(|e| format!("preview join failed: {e}"))?
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct MoveExecuteResponse {
     #[serde(flatten)]
     pub result: MoveExecuteResult,
