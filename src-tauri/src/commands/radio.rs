@@ -131,6 +131,15 @@ pub async fn radio_start(state: State<'_, AppState>, params: Option<RadioParams>
     if deck_a.is_none() && deck_b.is_none() {
         return Err("Auto DJ could not decode any candidate tracks from the selected crate".into());
     }
+    // Deck A is the one on air at start. If only the second pick opened, put it on
+    // Deck A so playback starts; the engine then cues the next arc item into Deck B.
+    let (deck_a, deck_b) = match (deck_a, deck_b) {
+        (None, Some(b)) => {
+            state.push_log("radio", "Auto DJ could not open its first pick; starting from the second");
+            (Some(b), None)
+        }
+        pair => pair,
+    };
     state.engine.send(EngineCmd::RadioStart { params: p, planner, arc, deck_a, deck_b })
 }
 
