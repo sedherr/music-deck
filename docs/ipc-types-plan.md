@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: steps 0a, 0b, 1–7 (§12–§18). Next: step 8 (typed preview backend). Revision 2 (2026-12-11), after Gemini's
+Status: **all steps done** (0a, 0b, 1–8; §12–§19). Remaining from §8: the Windows sandbox checklist (smoke plan, layer C). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -518,3 +518,24 @@ Drift report: 55 → **54**. The remaining untyped findings are exactly the deci
   12 deliberate findings.
 - **Not run:** the real Tauri app. The Rust change only swaps how each emit is spelled, with the
   same channel names and the same serialized payloads (rustc-checked).
+
+## 19. Step 8 results
+
+- **Typed handler table.** `previewBackend.ts` types its table as
+  `{ [K in keyof Commands]: (args: Commands[K]["args"]) => Commands[K]["ret"] | Promise<…> }`,
+  and `call` has the same signature as `Backend.call`. The `as T` cast is gone; the only cast left
+  is narrowing `handlers[cmd]` to the handler for that `K`, which TS can't correlate by itself.
+- **The 5 missing handlers** are added:
+  - `tagger_release` rejects (release lookups need the network).
+  - `tagger_preview` echoes the release with no matched files.
+  - The `discogs_token_*` handlers keep an in-memory token: `set` rejects an empty one, and `test` rejects with Rust's own "No Discogs token saved" or a desktop-only message.
+- **Shape bugs `tsc` found** (4; `EngineStatus` and `preview_move_to_library` were already completed in step 6):
+  - `semantic_search` returned numeric `track_id`s; it now returns real track ids (strings).
+  - `save_app_config` echoed the *partial* config back as the whole config. The preview now keeps
+    one `AppConfig` that `save` merges into and `get` returns, the way Rust does.
+  - `load_cover_atlas` could return `undefined` by its type, though not at runtime.
+  - `rate_track` could store `undefined` as a rating; it now clears to `null`.
+- **String rejections.** All 6 `throw new Error(...)` became `throw "<message>"`, matching how
+  Tauri rejects `R<T>` errors. That includes the unknown-command path.
+- **Mutation-tested** (each one gives a `tsc` error): a missing handler, a wrong return type, a
+  wrong arg key and an extra command not in `Commands`.

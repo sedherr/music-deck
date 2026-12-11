@@ -4,6 +4,7 @@
 
 import type {
   AiReadiness,
+  AppConfig,
   AppConfigPayload,
   CoreEnrichTriggerResponse,
   CoreHealth,
@@ -26,6 +27,7 @@ import type {
   ShellMenuStatus,
   StagedRouletteItem,
   TagApplyResult,
+  TagPreview,
   TagSearchResponse,
   TagUndoCandidate,
   TailscaleStatus,
@@ -34,7 +36,14 @@ import type {
   Unlisten,
   UpdateInfo,
   Backend,
+  CallArgs,
+  Commands,
 } from "./api";
+
+/** One handler per command, checked against `Commands`: a missing command, a wrong argument
+ *  shape or a wrong return shape is a `tsc` error (docs/ipc-types-plan.md §5.4). */
+type Handler<K extends keyof Commands> = (args: Commands[K]["args"]) => Commands[K]["ret"] | Promise<Commands[K]["ret"]>;
+type PreviewHandlers = { [K in keyof Commands]: Handler<K> };
 
 /** Browser-only stand-in. Deterministic data, simulated transport, no audio output. */
 export function createPreviewBackend(): Backend {
@@ -161,7 +170,7 @@ export function createPreviewBackend(): Backend {
   };
   const start = (tid: string, session: string | null) => {
     const t = byId.get(tid);
-    if (!t) throw new Error(`track ${tid} not found`);
+    if (!t) throw `track ${tid} not found`;
     if (status.track_id != null) {
       emit("audio://track-ended", { trackId: status.track_id, listenedMs: status.position_ms, durationMs: status.duration_ms ?? 0, completed: false });
     }
@@ -528,7 +537,40 @@ export function createPreviewBackend(): Backend {
     return buf;
   };
 
-  const handlers: Record<string, (a: Record<string, any>) => unknown> = {
+  let appConfig: AppConfig = {
+    version: 1,
+    mode: "external_core",
+    library_folders: [],
+    external_index_root: "D:\\Music_Index",
+    core_url: null,
+    core_dir: null,
+    core_bearer_token: null,
+    core_tailscale_enabled: false,
+    core_tailscale_ip: null,
+    stems_root: "D:\\Music_Stems",
+    packs_root: "D:\\Ableton_Roulette_Packs",
+    ableton_path: null,
+    global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
+    check_updates: true,
+    onboarding_completed: true,
+    move_template: "{artist}/{album}/{track_num} - {title}",
+    move_to_library_enabled: false,
+    ingest_root: null,
+    incoming_folders: [],
+    context_menu_enabled: false,
+  };
+  const appConfigPayload = (): AppConfigPayload => ({
+    config: structuredClone(appConfig),
+    platform: "windows",
+    app_version: "0.1.0",
+    index_root: "D:\\Music_Index",
+    catalog_exists: true,
+    scan_running: false,
+    supports_wasapi_exclusive: true,
+  });
+  let discogsToken: string | null = null;
+
+  const handlers: PreviewHandlers = {
     list_tracks: () => tracks.map((t) => ({ ...t })),
     list_scenes: () => scenes.map((name, i) => ({ id: i + 1, name })),
     list_playlists: () =>
@@ -554,7 +596,7 @@ export function createPreviewBackend(): Backend {
       })),
     get_playlist: ({ id }) => {
       const p = playlists.find((x) => x.id === id);
-      if (!p) throw new Error(`NOT_FOUND: ${id}`);
+      if (!p) throw `NOT_FOUND: ${id}`;
       return {
         summary: {
           id: p.id,
@@ -644,8 +686,9 @@ export function createPreviewBackend(): Backend {
         completion_ratio: 0.65,
       })),
     load_cover_atlas: ({ atlasId }) => {
-      if (!atlasCache.has(atlasId)) atlasCache.set(atlasId, makeAtlas(atlasId));
-      return atlasCache.get(atlasId);
+      let atlas = atlasCache.get(atlasId);
+      if (!atlas) atlasCache.set(atlasId, (atlas = makeAtlas(atlasId)));
+      return atlas;
     },
     load_umap_points: () => {
       const centers = Array.from({ length: 12 }, (_, i) => {
@@ -729,7 +772,7 @@ export function createPreviewBackend(): Backend {
       publish();
     },
     preview_track: () => {
-      if (status.dac_locked) throw new Error("DAC_LOCKED");
+      if (status.dac_locked) throw "DAC_LOCKED";
     },
     stop_preview: () => {},
     engine_status: () => ({ ...status, mode: mode() }),
@@ -751,7 +794,7 @@ export function createPreviewBackend(): Backend {
     }),
     rate_track: ({ trackId, stars }) => {
       const t = byId.get(trackId);
-      if (t) t.rating = stars;
+      if (t) t.rating = stars ?? null;
     },
     surprise_me: ({ exclude, candidateIds }) => {
       const allow = Array.isArray(candidateIds) && candidateIds.length ? new Set<string>(candidateIds) : null;
@@ -824,7 +867,7 @@ export function createPreviewBackend(): Backend {
       let h = 0;
       for (const ch of String(query)) h = (h * 31 + ch.charCodeAt(0)) | 0;
       return Array.from({ length: Math.min(k ?? 20, 12) }, (_, i) => ({
-        track_id: 1 + (Math.abs(h * (i + 7)) % tracks.length),
+        track_id: tracks[Math.abs(h * (i + 7)) % tracks.length].id,
         score: Math.round((0.92 - i * 0.03) * 1000) / 1000,
       }));
     },
@@ -1005,45 +1048,12 @@ export function createPreviewBackend(): Backend {
     },
     load_radio_peaks: ({ trackId }) => rp54Peaks(String(trackId)),
     radio_status: () => structuredClone(radio),
-    get_app_config: (): AppConfigPayload => ({
-      config: {
-        version: 1,
-        mode: "external_core",
-        library_folders: [],
-        external_index_root: "D:\\Music_Index",
-        core_url: null,
-        core_dir: null,
-        core_bearer_token: null,
-        core_tailscale_enabled: false,
-        core_tailscale_ip: null,
-        stems_root: "D:\\Music_Stems",
-        packs_root: "D:\\Ableton_Roulette_Packs",
-        ableton_path: null,
-        global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
-        check_updates: true,
-        onboarding_completed: true,
-        move_template: "{artist}/{album}/{track_num} - {title}",
-        move_to_library_enabled: false,
-        ingest_root: null,
-        incoming_folders: [],
-        context_menu_enabled: false,
-      },
-      platform: "windows",
-      app_version: "0.1.0",
-      index_root: "D:\\Music_Index",
-      catalog_exists: true,
-      scan_running: false,
-      supports_wasapi_exclusive: true,
-    }),
-    save_app_config: ({ config }) => ({
-      config,
-      platform: "windows",
-      app_version: "0.1.0",
-      index_root: "D:\\Music_Index",
-      catalog_exists: true,
-      scan_running: false,
-      supports_wasapi_exclusive: true,
-    }),
+    get_app_config: () => appConfigPayload(),
+    save_app_config: ({ config }) => {
+      // Rust merges the partial config into the saved one (container `#[serde(default)]`).
+      appConfig = { ...appConfig, ...config };
+      return appConfigPayload();
+    },
     pick_music_folder: () => null,
     start_library_scan: () => undefined,
     get_scan_status: () => false,
@@ -1075,7 +1085,7 @@ export function createPreviewBackend(): Backend {
       note: "Browser preview",
     }),
     install_update: (): void => {
-      throw new Error("In-app updates are only available in the desktop app");
+      throw "In-app updates are only available in the desktop app";
     },
     get_taste_profile: (): TasteProfile => ({
       top_artists: [],
@@ -1107,7 +1117,7 @@ export function createPreviewBackend(): Backend {
       refreshing: false,
     }),
     scout_play_preview: () => {
-      throw new Error("Preview streaming requires the desktop app");
+      throw "Preview streaming requires the desktop app";
     },
     scout_dismiss_item: () => undefined,
     scout_mute_entity: (): ScoutSnapshot => ({
@@ -1161,7 +1171,24 @@ export function createPreviewBackend(): Backend {
       operation_id: "preview-op", applied: 0, skipped: 0, failed: 0, undo_available: false, changed_paths: [], errors: [], halted: false,
     }),
     tagger_undo_candidates: (): TagUndoCandidate[] => [],
-    discogs_token_status: () => false,
+    tagger_release: () => {
+      throw "Release lookups require the desktop app";
+    },
+    tagger_preview: ({ release }): TagPreview => ({ release, files: [], unmatched_tracks: release.tracks.length }),
+    discogs_token_status: () => discogsToken !== null,
+    discogs_token_set: ({ token }) => {
+      const t = token.trim();
+      if (!t) throw "Discogs token is empty";
+      discogsToken = t;
+      return true;
+    },
+    discogs_token_clear: () => {
+      discogsToken = null;
+    },
+    discogs_token_test: () => {
+      if (discogsToken === null) throw "No Discogs token saved";
+      throw "Discogs lookups require the desktop app";
+    },
     undo_move_to_library: (): MoveExecuteResult => ({
       undo_available: true,
       operation_id: "preview-op",
@@ -1202,11 +1229,12 @@ export function createPreviewBackend(): Backend {
   };
 
   return {
-    async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
-      const h = handlers[cmd];
-      if (!h) throw new Error(`preview backend: unknown command ${cmd}`);
+    async call<K extends keyof Commands>(cmd: K, ...[args]: CallArgs<K>): Promise<Commands[K]["ret"]> {
+      const h = handlers[cmd] as Handler<K> | undefined;
+      // Tauri rejects with the error string, not an Error; mirror that so UI error paths match.
+      if (!h) throw `preview backend: unknown command ${cmd}`;
       await new Promise((r) => setTimeout(r, 0));
-      return (await h(args as Record<string, any>)) as T;
+      return await h((args ?? {}) as Commands[K]["args"]);
     },
     async on<K extends keyof EventMap>(event: K, cb: (payload: EventMap[K]) => void): Promise<Unlisten> {
       const set = listeners.get(event) ?? new Set<(p: unknown) => void>();
