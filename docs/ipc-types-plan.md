@@ -1,6 +1,6 @@
 # Plan: generated IPC types (audit #22)
 
-Status: **in progress.** Done: step 0a, step 0b (all 4 slices), step 1 (spike + freshness gate; §12). Next: step 2. Revision 2 (2026-12-11), after Gemini's
+Status: **in progress.** Done: steps 0a, 0b, 1, 2 (§12, §13). Next: step 3 (drift report). Revision 2 (2026-12-11), after Gemini's
 red-team review (`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-types-plan-redteam_RETURN.md`).
 I checked every P0/P1 finding against the code before acting on it; §10 lists what changed and why.
 The test plan that goes with this is [`smoke-test-plan.md`](smoke-test-plan.md).
@@ -295,3 +295,26 @@ v0.5.7 merges.
 | `#[ts(type = "…")]` (§4.8) | Works; emits the literal TS. | Pinned on a probe type; real uses wait for step 3. |
 | Freshness | `bindings_are_fresh` (in `cargo test`, so in `npm run check`) exports to a temp dir and reports missing, stale and changed files. `npm run gen:bindings` regenerates. | Mutation-tested: a Rust rename, a stray file and a deleted file each fail it. Replaces the planned `check-bindings.mjs`. |
 | Do generated files compile? | Yes, under the repo's `tsc` settings (`moduleResolution: bundler`); they use extensionless `import type`. | Committed in `src/bindings/`; not imported by app code until step 6. |
+
+## 13. Step 2 results
+
+- 74 generated binding files (`src/bindings/`, incl. `serde_json/JsonValue.ts`), in four
+  slice commits (`ecc243d`, `da2a305`, `c8b9683`, `dbb5e5c`).
+- **Review gate held in every slice:** outside `ipc_bindings.rs` / `ipc_golden.rs`, each diff was
+  derive lists only, plus the three named playback event structs (slice 2) and these input
+  attributes:
+  - `#[ts(optional = nullable)]` on `ApprovedMovePair.expected_size_bytes` and all three
+    `InspectTrackInput` fields (plus the step-1 ones)
+  - `#[ts(as = "Option<bool>", optional)]` on `ApprovedMovePair.is_companion`: ts-rs allows
+    `optional` only on `Option`, so a serde-defaulted `bool` input is exported as an optional
+    `Option<bool>`
+- **The wire is unchanged:** all 38 golden tests pass untouched after every slice, including
+  after the `json!` → struct conversion of the playback events.
+- **Coverage gates now in `npm run check`:**
+  - `bindings_are_fresh` (step 1)
+  - `every_binding_has_a_golden`: every generated type has a golden, or is listed in
+    `ipc_golden::NESTED_COVERAGE` with the parent golden that serialises it (mutation-tested)
+  - a one-off scan found no command argument/return type or emitted struct without a binding.
+    Step 7's contract checker makes this permanent.
+- Not yet decided (step 3): string fields the TS narrows (`mode`, `deck`, `active_deck`,
+  `status`, `phase`, …) are exported as plain `string` for now.
