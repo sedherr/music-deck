@@ -654,6 +654,8 @@ pub struct TagApplyResult {
     pub skipped: usize,
     pub failed: usize,
     pub undo_available: bool,
+    /// Files written: each resolved target, plus the caller's path for it when that differs
+    /// (a canonical hardlink name), so the UI can match the paths it sent.
     pub changed_paths: Vec<String>,
     pub errors: Vec<String>,
     /// The batch stopped early because a file could not be restored after a failed write.
@@ -1198,6 +1200,9 @@ where
                     }
                     res.applied += 1;
                     res.changed_paths.push(target.clone());
+                    if paths::compare_key(&f.path) != paths::compare_key(&target) {
+                        res.changed_paths.push(f.path.clone());
+                    }
                 }
             }
             Err(err) => {
@@ -1262,8 +1267,16 @@ where
 {
     let mut journal = load_journal(journal_dir, op_id)?;
     prepare_journal_dir(journal_dir)?;
-    let scope: Option<std::collections::HashSet<String>> = only.map(|ps| {
-        ps.iter().filter_map(|p| resolve(p).ok()).map(|t| paths::compare_key(&t)).collect()
+    // Target key → the caller's names for it (e.g. a canonical hardlink path), reported back in
+    // `changed_paths` so the UI can match what it sent.
+    let scope: Option<std::collections::HashMap<String, Vec<String>>> = only.map(|ps| {
+        let mut m: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for p in ps {
+            if let Ok(t) = resolve(p) {
+                m.entry(paths::compare_key(&t)).or_default().push(p.clone());
+            }
+        }
+        m
     });
     let mut res = TagApplyResult { operation_id: op_id.to_string(), ..Default::default() };
     for i in 0..journal.entries.len() {
@@ -1271,7 +1284,7 @@ where
             continue;
         }
         if let Some(s) = &scope {
-            if !s.contains(&paths::compare_key(&journal.entries[i].path)) {
+            if !s.contains_key(&paths::compare_key(&journal.entries[i].path)) {
                 continue;
             }
         }
@@ -1313,6 +1326,10 @@ where
                 journal.entries[i].phase = TagEntryPhase::Undone;
                 res.applied += 1;
                 res.changed_paths.push(entry.path.clone());
+                let key = paths::compare_key(&entry.path);
+                if let Some(names) = scope.as_ref().and_then(|s| s.get(&key)) {
+                    res.changed_paths.extend(names.iter().filter(|n| paths::compare_key(n) != key).cloned());
+                }
             }
             Err(err) => {
                 let msg = err.message().to_string();

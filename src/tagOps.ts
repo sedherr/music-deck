@@ -143,7 +143,7 @@ export function patchTrackFromTags(t: Track, set: TagValues): boolean {
 }
 
 /** The edits that actually landed: all of them on a clean run, else those whose file is in
- *  `changed_paths` (which holds resolved targets, so a clean run is the common case). */
+ *  `changed_paths` (resolved targets plus the caller's own path for each, e.g. canonical names). */
 export function landedEdits<T extends { path: string }>(edits: readonly T[], res: TagApplyResult): T[] {
   if (!res.applied) return [];
   if (!res.failed && !res.skipped) return [...edits];

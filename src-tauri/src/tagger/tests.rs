@@ -590,6 +590,12 @@ fn canonical_paths_resolve_to_raw_originals_and_whole_file_ids_stay_refused() {
     assert_eq!(title_of(&can_stray).as_deref(), Some("Stray"));
     let j = load_journal(&jdir, &op).unwrap();
     assert_eq!(paths::compare_key(&j.entries[0].path), paths::compare_key(&s(&raw_ok)), "journal names the original");
+    let changed: Vec<String> = res.changed_paths.iter().map(|p| paths::compare_key(p)).collect();
+    assert!(changed.contains(&paths::compare_key(&s(&raw_ok))), "changed_paths has the written original");
+    assert!(
+        changed.contains(&paths::compare_key(&s(&can_ok))),
+        "changed_paths also has the caller's (canonical) path, so a partial batch still updates the UI"
+    );
 
     // Undo with tampered journals naming the b3_ file: refused either way.
     for (after, before) in [
@@ -621,9 +627,12 @@ fn canonical_paths_resolve_to_raw_originals_and_whole_file_ids_stay_refused() {
     persist(&jdir, &tampered).unwrap();
     assert_eq!(undo_tags(&tampered.operation_id, &jdir, resolve).unwrap().applied, 0);
 
-    // The real Undo works and goes through the original.
-    assert_eq!(undo_tags(&op, &jdir, resolve).unwrap().applied, 1);
+    // The real Undo (scoped by the canonical name, as the UI does) works and goes through the original.
+    let u = undo_tags_scoped(&op, &jdir, Some(&[s(&can_ok)]), resolve).unwrap();
+    assert_eq!(u.applied, 1, "{:?}", u.errors);
     assert_eq!(title_of(&can_ok).as_deref(), Some("Old Title"));
+    let changed: Vec<String> = u.changed_paths.iter().map(|p| paths::compare_key(p)).collect();
+    assert!(changed.contains(&paths::compare_key(&s(&raw_ok))) && changed.contains(&paths::compare_key(&s(&can_ok))));
 
     // The engine's current file is refused under any of its names.
     let busy = TagTargets::new(rows, vec![], vec![s(&raw)], vec![s(&canon)]);

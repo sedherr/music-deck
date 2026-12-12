@@ -293,7 +293,9 @@ export class TaggerDialog {
           durationMs: 12000,
           onUndo: async () => {
             try {
-              const u = await api.taggerUndo(res.operation_id);
+              // Scoped to the files that landed, by the paths we sent: the backend reports those
+              // names back in changed_paths, so the rows can be matched even after a partial undo.
+              const u = await api.taggerUndo(res.operation_id, landed.length ? landed.map((e) => e.path) : undefined);
               showTagsNow(landedEdits(previousValues(landed, previewFiles), u));
               if (u.applied) store.emit("incoming");
               toast(`Restored previous tags on ${u.applied} file${u.applied === 1 ? "" : "s"}`);
