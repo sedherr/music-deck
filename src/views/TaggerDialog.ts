@@ -15,9 +15,13 @@ import { store } from "../store";
 import { toast, toastAction } from "../toast";
 import {
   fmtTrackLength,
+  landedEdits,
+  previousValues,
+  reflectTagEdits,
   selectedTagEdits,
   TAG_FIELD_LABELS,
   tagChangeKey,
+  type TagValues,
   undoBannerText,
 } from "../tagOps";
 import { samePath } from "../pathKey";
@@ -266,9 +270,12 @@ export class TaggerDialog {
     this.busy = WRITING;
     this.render();
     try {
+      const previewFiles = this.preview.files;
       const res = await api.taggerApply(edits, release.source, release.id, `${release.artist} – ${release.title}`);
       this.busy = null;
       if (session === this.session) this.close(true, true);
+      const landed = landedEdits(edits, res);
+      showTagsNow(landed); // rows update now; the rescan that follows confirms from the files
       if (res.applied) store.emit("incoming"); // Incoming rows show the new tags
       if (res.halted) {
         toast(
@@ -287,6 +294,7 @@ export class TaggerDialog {
           onUndo: async () => {
             try {
               const u = await api.taggerUndo(res.operation_id);
+              showTagsNow(landedEdits(previousValues(landed, previewFiles), u));
               if (u.applied) store.emit("incoming");
               toast(`Restored previous tags on ${u.applied} file${u.applied === 1 ? "" : "s"}`);
               if (u.halted) toast("Undo stopped: a file could not be restored; its original is kept in the tag journal folder.", "error");
@@ -428,4 +436,9 @@ export function matchExplanation(c: ReleaseCandidate, fileCount: number): string
         ? `Track count matches (${c.track_count}).`
         : `Track count: ${c.track_count} on the release vs ${fileCount} selected file${fileCount === 1 ? "" : "s"}.`;
   return `${Math.round(c.score)}% match against your selection: album title (up to 50), artist (up to 30), track count (up to 20). ${tracks}`;
+}
+
+/** Optimistic UI: show written tags on loaded tracks immediately (Library, playlists, Incoming). */
+function showTagsNow(edits: readonly { path: string; set: TagValues }[]) {
+  if (reflectTagEdits(store.byId.values(), edits)) store.emit("tracks");
 }

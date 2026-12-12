@@ -564,3 +564,37 @@ test("moveOps.heldCompanions groups by canonical parent folder (case, separators
   const held = heldCompanions(items, new Set(["D:\\In\\Alb\\02.flac"]));
   assert.deepEqual([...held], ["\\\\?\\D:\\IN\\alb\\cover.jpg"]);
 });
+
+test("Find Tags: written tags show on loaded tracks at once, and Undo puts the old values back", async () => {
+  const { landedEdits, previousValues, reflectTagEdits, patchTrackFromTags } = await loadPureModule("src/tagOps.ts");
+  const track = (path) => ({ id: path, path, title: "t", artist: "a", album: "x", album_artist: null, track_no: null, year: null, genre: null, label: null, catalog_number: null, discogs_release_id: null });
+  const a = track("D:\\Music\\Ylia\\01.flac");
+  const b = track("D:\\Music\\Ylia\\02.flac");
+  const edits = [
+    { path: "d:/music/ylia/01.flac", set: { date: "2023-05-12", track_number: "1/8", label: "Balmat", title: "Ame" } },
+    { path: "D:\\Music\\Ylia\\02.flac", set: { date: "2023" } },
+  ];
+  const ok = { applied: 2, failed: 0, skipped: 0, changed_paths: [] };
+  assert.equal(reflectTagEdits([a, b], landedEdits(edits, ok)), 2);
+  assert.deepEqual([a.year, a.track_no, a.label, a.title, b.year], [2023, 1, "Balmat", "Ame", 2023]);
+  assert.equal(reflectTagEdits([a, b], landedEdits(edits, ok)), 0, "already shown: no change, no re-render");
+
+  // Partial run: only files listed in changed_paths are patched.
+  const c = track("D:\\Music\\Ylia\\02.flac");
+  const partial = { applied: 1, failed: 1, skipped: 0, changed_paths: ["D:\\Music\\Ylia\\01.flac"] };
+  assert.deepEqual(landedEdits(edits, partial).map((e) => e.path), ["d:/music/ylia/01.flac"]);
+  assert.equal(reflectTagEdits([c], landedEdits(edits, partial)), 0);
+  assert.deepEqual(landedEdits(edits, { applied: 0, failed: 2, skipped: 0, changed_paths: [] }), []);
+
+  // Undo: back to the preview's current values; a tag that was absent is cleared.
+  const files = [{ path: "D:\\Music\\Ylia\\01.flac", changes: [
+    { field: "date", current: null, proposed: "2023-05-12" },
+    { field: "track_number", current: "1", proposed: "1/8" },
+    { field: "label", current: null, proposed: "Balmat" },
+    { field: "title", current: "Old", proposed: "Ame" },
+  ] }];
+  const undo = previousValues([edits[0]], files);
+  reflectTagEdits([a], undo);
+  assert.deepEqual([a.year, a.track_no, a.label, a.title], [null, 1, null, "Old"]);
+  assert.equal(patchTrackFromTags(a, { style: "Ambient" }), false, "fields rows don't show are left to the rescan");
+});
