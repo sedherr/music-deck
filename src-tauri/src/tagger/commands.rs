@@ -156,6 +156,7 @@ pub async fn tagger_apply(
         .await
         .map_err(|e| e.to_string())??;
     if res.applied > 0 {
+        state.reprobe_external_tracks(&res.changed_paths);
         trigger_resync(&app, &state);
     }
     Ok(res)
@@ -187,6 +188,7 @@ pub async fn tagger_undo(
     .await
     .map_err(|e| e.to_string())??;
     if res.applied > 0 {
+        state.reprobe_external_tracks(&res.changed_paths);
         trigger_resync(&app, &state);
     }
     Ok(res)

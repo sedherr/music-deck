@@ -124,6 +124,26 @@ impl AppState {
         Ok(map)
     }
 
+    /// Re-reads cached non-catalog tracks (`ext:` ids) for files whose tags were just written, so
+    /// playlist reloads and Properties show the new tags. Entries are replaced in place (the id
+    /// comes from the path), so queued `ext:` ids keep resolving.
+    pub fn reprobe_external_tracks(&self, written: &[String]) {
+        let keys: std::collections::HashSet<String> = written.iter().map(|p| crate::paths::compare_key(p)).collect();
+        if keys.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.external_tracks.lock() {
+            for t in map.values_mut() {
+                if keys.contains(&crate::paths::compare_key(&t.path)) {
+                    let fresh = build_external_track(&t.path);
+                    if fresh.id == t.id {
+                        *t = fresh;
+                    }
+                }
+            }
+        }
+    }
+
     /// Resolves a non-catalog file locator into the live `external_tracks` registry if the file exists.
     pub fn resolve_external_locator(&self, locator: &str) -> Option<Track> {
         let stripped = locator.trim().strip_prefix("file://").unwrap_or(locator.trim());

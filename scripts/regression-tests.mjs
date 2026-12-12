@@ -600,6 +600,12 @@ test("Find Tags: written tags show on loaded tracks at once, and Undo puts the o
   reflectTagEdits([a], undo);
   assert.deepEqual([a.year, a.track_no, a.label, a.title], [null, 1, null, "Old"]);
   assert.equal(patchTrackFromTags(a, { style: "Ambient" }), false, "fields rows don't show are left to the rescan");
+
+  // Cached non-catalog (ext:) tracks are re-read after Apply and Undo, in place (ids stay valid).
+  const cmds = read("src-tauri/src/tagger/commands.rs");
+  assert.equal((cmds.match(/state\.reprobe_external_tracks\(&res\.changed_paths\);/g) || []).length, 2, "apply and undo re-read ext: tracks");
+  const reprobe = read("src-tauri/src/commands/mod.rs").match(/pub fn reprobe_external_tracks[\s\S]*?\n    \}/)[0];
+  assert.match(reprobe, /if fresh\.id == t\.id \{\s*\*t = fresh;/, "replaced in place, never removed");
 });
 
 // ---------------------------------------------------------------- v0.6.0 Library browser rework
