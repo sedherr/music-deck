@@ -52,6 +52,7 @@ import { PropertiesModal } from "./PropertiesModal";
 import { TaggerDialog } from "./TaggerDialog";
 import { VirtualList } from "./VirtualList";
 import { parentKey } from "../pathKey";
+import { keepStoredCrate } from "../smartCrateRule";
 
 const CASCADE_ROW_H = 22;
 const DRAG_THRESHOLD_PX = 6;
@@ -79,7 +80,8 @@ const SMART_CRATES_KEY = "music-deck.smart-crates.v1";
  * A Smart Crate is a saved Library filter: browser picks (genre/scene/label, artist, album or
  * Unheard Gems) plus optional BPM / key / unplayed rules. It always filters the whole library and
  * updates as the library changes. (Crates saved by v0.6.0 could record an open playlist; that
- * link is dropped on load, see `loadSmartCrates`.)
+ * link is dropped on load, and such a crate with no picks or rules is dropped entirely, see
+ * `keepStoredCrate`.)
  */
 interface SmartCrate {
   id: string;
@@ -99,7 +101,9 @@ interface SmartCrate {
 const smartCratesStore = persistJson<{ items: SmartCrate[] }>(SMART_CRATES_KEY, { items: [] });
 
 function loadSmartCrates(): SmartCrate[] {
-  return smartCratesStore.load().items.map((c) => ({
+  const stored: unknown = smartCratesStore.load().items;
+  if (!Array.isArray(stored)) return [];
+  return (stored.filter(keepStoredCrate) as SmartCrate[]).map((c) => ({
     id: c.id,
     name: c.name,
     facetMode: c.facetMode,

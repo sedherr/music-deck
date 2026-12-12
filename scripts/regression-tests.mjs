@@ -756,7 +756,9 @@ test("Smart Crates are library-wide saved filters: picks always saved, no playli
   const iface = lib.match(/interface SmartCrate \{[\s\S]*?\n\}/)[0];
   assert.doesNotMatch(iface, /playlistId/, "a crate never records the open playlist");
   assert.match(lib, /private smartCrates: SmartCrate\[\] = loadSmartCrates\(\);/, "legacy crates are normalized on load");
-  assert.doesNotMatch(lib.match(/function loadSmartCrates[\s\S]*?\n\}/)[0], /playlistId/, "the v0.6.0 playlist link is dropped");
+  const loader = lib.match(/function loadSmartCrates[\s\S]*?\n\}/)[0];
+  assert.doesNotMatch(loader, /playlistId/, "the v0.6.0 playlist link is dropped");
+  assert.match(loader, /Array\.isArray\(stored\)[\s\S]*filter\(keepStoredCrate\)/, "malformed storage and empty legacy crates are skipped");
   const apply = lib.match(/private applySmartCrate\(crate: SmartCrate\) \{[\s\S]*?\n  \}/)[0];
   assert.match(apply, /this\.playlistSel = null;/, "opening a crate shows the Library");
   assert.doesNotMatch(apply, /loadPlaylistDetail/, "opening a crate never loads a playlist (the NOT_FOUND toast)");
@@ -770,7 +772,7 @@ test("engine mode never flips on a stray click; Standalone-with-music-core shows
   const dlg = read("src/views/SettingsDialog.ts");
   const toggle = dlg.match(/querySelectorAll<HTMLButtonElement>\("\[data-mode\]"\)\.forEach\(\(btn\) => \{[\s\S]*?\n    \}\);/)[0];
   assert.doesNotMatch(toggle, /saveConfigPatch/, "clicking a mode only previews it");
-  assert.match(dlg, /#set-mode-confirm[\s\S]{0,300}this\.saveConfigPatch\(\{ mode \}\)/, "switching takes the explicit Use button");
+  assert.match(dlg, /#set-mode-confirm[\s\S]{0,600}this\.saveConfigPatch\(\{ mode \}\)/, "switching takes the explicit Use button");
   const save = dlg.match(/private async saveConfigPatch[\s\S]*?\n  \}/)[0];
   assert.doesNotMatch(save, /mode: "standalone"/, "a save never falls back to default settings");
   assert.match(save, /api\.getAppConfig\(\)/, "unloaded config is read before saving");
@@ -784,4 +786,19 @@ test("engine mode never flips on a stray click; Standalone-with-music-core shows
   assert.equal(isModeMismatch({ config: cfg({ mode: "external_core", core_dir: "C:\\core" }), catalog_exists: false }), false);
   assert.equal(isModeMismatch(null), false);
   assert.match(read("src/main.ts"), /mountModeMismatchNotice\(\);/, "notice is mounted at startup");
+  assert.match(dlg, /if \(mode === "standalone"\) acknowledgeStandalone\(\);\s*const ok = await this\.saveConfigPatch/,
+    "a deliberate Use Standalone does not pop the switch-back notice");
+  assert.match(read("src/main.ts"), /prog\.phase === "done"[\s\S]{0,200}loadAppConfig\(\)/, "a finished scan refreshes catalog_exists");
+});
+
+test("legacy Smart Crates: empty playlist-linked v0.6.0 crates are dropped, others kept", async () => {
+  const { keepStoredCrate } = await loadPureModule("src/smartCrateRule.ts");
+  const base = { facetSel: null, artistSel: null, albumMode: "all", albumSel: null, bpmMin: null, bpmMax: null, camelotKey: null, unplayedOnly: false };
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1" }), false, "playlist link and nothing else: would show the whole library");
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1", bpmMin: 85 }), true, "a rule survives as a library filter");
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1", albumMode: "gems" }), true, "Unheard Gems counts");
+  assert.equal(keepStoredCrate({ ...base, playlistId: null, facetSel: "Hip Hop" }), true);
+  assert.equal(keepStoredCrate({ ...base }), true, "no link: kept as before");
+  assert.equal(keepStoredCrate(null), false);
+  assert.equal(keepStoredCrate("x"), false);
 });
