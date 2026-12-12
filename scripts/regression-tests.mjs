@@ -765,3 +765,23 @@ test("Smart Crates are library-wide saved filters: picks always saved, no playli
   assert.match(lib, /saveBtn\.disabled = !parts\.length;/, "Save needs a pick or a rule");
   assert.doesNotMatch(lib, /status-save-crate|status-browser-add|tracks in browser/, "status bar has no Save Crate button or browser pill");
 });
+
+test("engine mode never flips on a stray click; Standalone-with-music-core shows a way back", async () => {
+  const dlg = read("src/views/SettingsDialog.ts");
+  const toggle = dlg.match(/querySelectorAll<HTMLButtonElement>\("\[data-mode\]"\)\.forEach\(\(btn\) => \{[\s\S]*?\n    \}\);/)[0];
+  assert.doesNotMatch(toggle, /saveConfigPatch/, "clicking a mode only previews it");
+  assert.match(dlg, /#set-mode-confirm[\s\S]{0,300}this\.saveConfigPatch\(\{ mode \}\)/, "switching takes the explicit Use button");
+  const save = dlg.match(/private async saveConfigPatch[\s\S]*?\n  \}/)[0];
+  assert.doesNotMatch(save, /mode: "standalone"/, "a save never falls back to default settings");
+  assert.match(save, /api\.getAppConfig\(\)/, "unloaded config is read before saving");
+
+  const { isModeMismatch } = await loadPureModule("src/modeMismatchRule.ts");
+  const cfg = (o) => ({ mode: "standalone", external_index_root: null, core_dir: null, core_url: null, ...o });
+  assert.equal(isModeMismatch({ config: cfg({ external_index_root: "D:\\Idx" }), catalog_exists: false }), true);
+  assert.equal(isModeMismatch({ config: cfg({ core_url: "http://x" }), catalog_exists: false }), true);
+  assert.equal(isModeMismatch({ config: cfg({ external_index_root: "D:\\Idx" }), catalog_exists: true }), false, "a real local catalog is fine");
+  assert.equal(isModeMismatch({ config: cfg({}), catalog_exists: false }), false, "plain Standalone (first run) is fine");
+  assert.equal(isModeMismatch({ config: cfg({ mode: "external_core", core_dir: "C:\\core" }), catalog_exists: false }), false);
+  assert.equal(isModeMismatch(null), false);
+  assert.match(read("src/main.ts"), /mountModeMismatchNotice\(\);/, "notice is mounted at startup");
+});

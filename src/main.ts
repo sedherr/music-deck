@@ -41,6 +41,7 @@ import { ScoutView } from "./views/ScoutView";
 import { SettingsController } from "./views/SettingsDialog";
 import { mountTier2Gate } from "./views/Tier2Gate";
 import { esc } from "./html";
+import { isModeMismatch, mountModeMismatchNotice } from "./modeMismatch";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 
@@ -1430,6 +1431,7 @@ async function boot() {
   document.documentElement.style.setProperty("--row-h", `${store.rowHeight}px`);
   initStoreEvents();
   const cfgPayload = await loadAppConfig();
+  mountModeMismatchNotice();
 
   // Boot-time WebView cache hygiene: clear transient caches when app version upgrades.
   if (cfgPayload?.app_version) {
@@ -1536,7 +1538,7 @@ async function boot() {
     } catch (e) {
       if (cfgPayload?.config.mode === "standalone" && cfgPayload.config.library_folders.length > 0) {
         void api.startLibraryScan().catch(() => {});
-      } else {
+      } else if (!isModeMismatch(cfgPayload)) {
         toast(`Catalog unavailable: ${e}`, "error");
       }
     }
