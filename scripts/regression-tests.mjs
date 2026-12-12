@@ -11,28 +11,39 @@ const root = process.cwd();
 // Normalized to LF: Windows CI checks files out with CRLF, and source-matching regexes use \n.
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 
-const moduleCache = new Map();
-/** Transpiles a dependency-free TS module (type-only imports allowed) and imports it. */
-function loadPureModule(rel) {
-  if (!moduleCache.has(rel)) {
+const moduleUrls = new Map();
+/**
+ * Transpiles a DOM-free TS module to a data: URL. Relative imports are resolved the same way
+ * (recursively), so pure modules may import other pure modules; type-only imports are erased.
+ */
+function pureModuleUrl(rel) {
+  if (!moduleUrls.has(rel)) {
     const { outputText } = ts.transpileModule(read(rel), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
     });
-    moduleCache.set(rel, import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`));
-  }
-  return moduleCache.get(rel);
-}
-
-let playlistOpsPromise;
-function loadPlaylistOps() {
-  if (!playlistOpsPromise) {
-    const src = read("src/playlistOps.ts");
-    const { outputText } = ts.transpileModule(src, {
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    const linked = outputText.replace(/(\bfrom\s*|\bimport\s*)"(\.{1,2}\/[^"]+)"/g, (_, kw, spec) => {
+      const target = path.posix.join(path.posix.dirname(rel), spec.endsWith(".ts") ? spec : `${spec}.ts`);
+      return `${kw}"${pureModuleUrl(target)}"`;
     });
-    playlistOpsPromise = import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+    moduleUrls.set(rel, `data:text/javascript;base64,${Buffer.from(linked).toString("base64")}`);
   }
-  return playlistOpsPromise;
+  return moduleUrls.get(rel);
+}
+const loadPureModule = (rel) => import(pureModuleUrl(rel));
+
+const loadPlaylistOps = () => loadPureModule("src/playlistOps.ts");
+
+/**
+ * The source between the first `start` and the next `end` after it. Fails loudly when either
+ * marker is missing, so a rename or reorder can never turn a slice into "" (or the rest of the
+ * file) and make the assertions on it pass vacuously.
+ */
+function sliceBetween(src, start, end) {
+  const a = src.indexOf(start);
+  assert.ok(a >= 0, `slice start marker not found: ${start}`);
+  const b = src.indexOf(end, a + start.length);
+  assert.ok(b > a, `slice end marker not found after start: ${end}`);
+  return src.slice(a, b);
 }
 
 test("Explorer batches deduplicate and naturally order unknown track numbers last", async () => {
@@ -57,24 +68,21 @@ test("Bug 2: Galaxy hover-autoplay has reliable audition default, Alt sync, hit 
   assert.match(gv, /uiPrefs\.load\(\)\.galaxyAudition/, "GalaxyView should initialize auditionLatched from uiPrefs.galaxyAudition");
   assert.match(gv, /e\.altKey/, "GalaxyView pointermove must sync e.altKey so Alt works even if WebView2 swallows keyup/blur");
   // 2. previewTrack .catch must clear previewingId and surface non-DAC errors via toast (no silent swallow).
-  const previewCatch = gv.slice(gv.indexOf("api.previewTrack("), gv.indexOf("private stopPreviewNow"));
+  const previewCatch = sliceBetween(gv, "api.previewTrack(", "private stopPreviewNow");
   assert.match(previewCatch, /this\.previewingId\s*=\s*null/, "previewTrack catch must clear stale previewingId so retries work");
   assert.match(previewCatch, /toast\([^)]*"error"/, "previewTrack catch must toast actionable error when non-DAC failure occurs");
   // 3. Generous hit radius in pickStar (>= 18px).
   const radMatch = renderer.match(/let\s+bestScore\s*=\s*(\d+)\s*\*\s*\1/);
   assert.ok(radMatch && Number(radMatch[1]) >= 18, `Expected pickStar hit radius >= 18px, got ${radMatch?.[1]}`);
   // 4. Rust engine mixes preview audio during DJ Mode (radio_bus.is_some()) instead of silently dropping it.
-  const radioRender = engine.slice(
-    engine.indexOf("if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat)"),
-    engine.indexOf("let produced = if self.tail_cycles > 0"),
-  );
+  const radioRender = sliceBetween(engine, "if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat)", "let produced = if self.tail_cycles > 0");
   assert.match(radioRender, /next_preview_frame/, "DJ Mode render path must mix Galaxy preview voice instead of dropping it");
 });
 
 test("Bug 3: Galaxy tracks lastPannedId and smoothly auto-pans on setActive(true) when track changed off-tab", () => {
   const gv = read("src/views/GalaxyView.ts");
   assert.match(gv, /\blastPannedId\b/, "GalaxyView must track lastPannedId");
-  const setActiveBlock = gv.slice(gv.indexOf("setActive(on: boolean)"), gv.indexOf("setSearchMatches("));
+  const setActiveBlock = sliceBetween(gv, "setActive(on: boolean)", "setSearchMatches(");
   assert.match(
     setActiveBlock,
     /panToPlayingIfNeeded|focusTrack\(/,
@@ -103,7 +111,7 @@ test("Bug 6: Broad sweep — no silent catches on SampleJar/Radio interactive ac
   const sj = read("src/views/SampleJarView.ts");
   const rv = read("src/views/RadioView.ts");
   const engine = read("src-tauri/src/audio/engine.rs");
-  const cmds = read("src-tauri/src/commands.rs");
+  const cmds = read("src-tauri/src/commands/events.rs");
 
   // SampleJarView: updateStagedLane & auto-play preview must not silently swallow errors
   assert.doesNotMatch(sj, /updateStagedLane\([^)]*\)\.catch\(\(\)\s*=>\s*\{\}\)/, "updateStagedLane must not silently swallow errors");
@@ -113,20 +121,29 @@ test("Bug 6: Broad sweep — no silent catches on SampleJar/Radio interactive ac
     "SampleJarView playLocalPackAudio must surface errors via toast",
   );
 
-  // RadioView: radioStop and radioDeckControl calls must attach error handlers
-  const unguardedRadioCalls = rv.match(/void\s+api\.(?:radioStop|radioDeckControl)\([^;]*\);/g) ?? [];
-  for (const call of unguardedRadioCalls) {
-    assert.match(call, /\.catch\(/, `Unguarded RadioView IPC call without .catch: ${call}`);
+  // RadioView: every radioStop / radioDeckControl call (with or without `void`) must surface
+  // failures through a toast, not an empty or missing .catch.
+  const radioCalls = [...rv.matchAll(/(?<!typeof )api\.(?:radioStop|radioDeckControl)\(/g)].map((m) =>
+    rv.slice(m.index, rv.indexOf("\n", m.index)),
+  );
+  assert.ok(radioCalls.length >= 2, "expected RadioView radioStop/radioDeckControl call sites");
+  for (const call of radioCalls) {
+    assert.match(call, /\.catch\(\(?\w*\)?\s*=>\s*toast\(/, `RadioView IPC call must .catch into a toast: ${call}`);
   }
 
   // Rust engine: stop_radio invalidates radio_gen so stale in-flight loads/replenishes drop cleanly
-  const stopRadio = engine.slice(engine.indexOf("fn stop_radio(&mut self)"), engine.indexOf("fn handle_radio_action"));
+  const stopRadio = sliceBetween(engine, "fn stop_radio(&mut self)", "fn handle_radio_action");
   assert.match(stopRadio, /radio_gen\s*=\s*self\.radio_gen\.wrapping_add\(1\)/, "stop_radio must bump radio_gen");
   assert.match(stopRadio, /radio_replenishing\s*=\s*false/, "stop_radio must reset radio_replenishing");
 
   // Rust commands: RadioNeedReplenish failure must not strand radio_replenishing=true forever
-  const replenishBlock = cmds.slice(cmds.indexOf("EngineEvent::RadioNeedReplenish"), cmds.indexOf("EngineEvent::MediaKey"));
+  const replenishBlock = sliceBetween(cmds, "EngineEvent::RadioNeedReplenish", "EngineEvent::MediaKey");
   assert.match(replenishBlock, /Err\(/, "RadioNeedReplenish must handle planner errors instead of stranding radio_replenishing");
+  assert.match(
+    replenishBlock,
+    /EngineCmd::RadioReplenishFailed\s*\{\s*gen\s*\}/,
+    "a failed replenish must tell the engine (RadioReplenishFailed) so radio_replenishing is cleared",
+  );
 });
 
 test("Track B: Cross-platform Cargo gating, standalone onboarding, Tier-2 opt-in gates, and configurable shortcuts", () => {
@@ -254,7 +271,7 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
   assert.match(lv, /buildSelectedAlbumSortOrder/, "LibraryView must sort only highlighted tracks via buildSelectedAlbumSortOrder");
   assert.match(lv, /computeAppendSnapPlan/, "LibraryView must snap appended rows by entry_id via computeAppendSnapPlan");
   assert.doesNotMatch(lv, /Sort Playlist by Album \/ Track #/, "Context menu must not expose full-playlist album sort; only selected tracks");
-  const appendFn = lv.slice(lv.indexOf("async appendToCurrentPlaylist("), lv.indexOf("private async loadRecentPlays("));
+  const appendFn = sliceBetween(lv, "async appendToCurrentPlaylist(", "private async loadRecentPlays(");
   assert.match(appendFn, /capabilities\.can_append/, "appendToCurrentPlaylist must verify capabilities.can_append");
   assert.match(appendFn, /this\.runPlaylistMutation\(/, "appendToCurrentPlaylist must route through serialized runPlaylistMutation");
   assert.doesNotMatch(appendFn, /snapToTrackInView/, "appendToCurrentPlaylist must not snap by track_id (breaks on duplicates)");
@@ -262,18 +279,19 @@ test("Playlist hardening: selected-only album sort, bottom append snap (duplicat
 
 test("Settings target folder picker updates input and persists chosen directory", () => {
   const sd = read("src/views/SettingsDialog.ts");
-  const pickBlock = sd.slice(sd.indexOf('"#set-move-dest-pick"'), sd.indexOf('"#set-move-dest")?.addEventListener'));
+  const pickBlock = sliceBetween(sd, '"#set-move-dest-pick"', '"#set-move-dest")?.addEventListener');
   assert.match(pickBlock, /inp\.value\s*=\s*picked/, "Folder picker must update #set-move-dest input value before refreshing preview");
   assert.match(pickBlock, /refreshMovePreview\(picked\)/, "Folder picker must pass picked folder directly to refreshMovePreview");
 });
 
 test("Explorer lookup uses full catalog path_index (raw + canonical) and omits noisy undo toast", () => {
-  const cmds = read("src-tauri/src/commands.rs");
-  const lookupFn = cmds.slice(cmds.indexOf("fn lookup_catalog_id_by_path("), cmds.indexOf("pub fn resolve_shell_open_inner("));
+  const cmds = read("src-tauri/src/commands/shell.rs");
+  const lookupFn = sliceBetween(cmds, "fn lookup_catalog_id_by_path(", "pub fn resolve_shell_open_inner(");
   assert.match(lookupFn, /c\.path_index\(\)/, "lookup_catalog_id_by_path must use Catalog::path_index() so D:\\Music raw paths match catalog tracks");
-  assert.match(lookupFn, /catalog::normalize_key/, "lookup_catalog_id_by_path must normalize keys identically to Catalog::path_index()");
+  assert.match(lookupFn, /paths::compare_key\(/, "lookup_catalog_id_by_path must key paths like Catalog::path_index()");
+  assert.match(read("src-tauri/src/db/catalog.rs"), /out\.insert\(paths::compare_key\(&path\), id\)/, "Catalog::path_index() keys by paths::compare_key");
   const mainTs = read("src/main.ts");
-  const enqueueBlock = mainTs.slice(mainTs.indexOf('action === "enqueue"'), mainTs.indexOf("const handleShellOpen"));
+  const enqueueBlock = sliceBetween(mainTs, 'action === "enqueue"', "const handleShellOpen");
   assert.doesNotMatch(enqueueBlock, /undoToast:\s*true/, "Explorer enqueue must not pop up the undo toast banner");
   assert.match(mainTs, /semantic\|catalog\|sync/, "main.ts must react to semantic_updated WebSocket events");
   const drawerTs = read("src/views/LibraryDrawer.ts");
@@ -282,7 +300,7 @@ test("Explorer lookup uses full catalog path_index (raw + canonical) and omits n
 
 test("v0.5.7 Bug B: Undo Last Move rescans Incoming and forgets stale move mappings", () => {
   const sd = read("src/views/SettingsDialog.ts");
-  const undo = sd.slice(sd.indexOf("const runUndoLastMove"), sd.indexOf("const refreshMovePreview"));
+  const undo = sliceBetween(sd, "const runUndoLastMove", "const refreshMovePreview");
   assert.match(undo, /store\.emit\("incoming"\)/, "undo success must trigger the same Incoming rescan as a move");
   assert.match(undo, /forgetMovedPaths\(res\.moved_pairs\)/, "undo must drop original->library path mappings");
 });
@@ -337,9 +355,9 @@ test("v0.5.7 session restore: parse rejects junk; plan falls back for missing tr
 
 test("v0.5.7 session restore wiring: Play resumes a primed track via playTrack and boot restores after the catalog", () => {
   const store = read("src/store.ts");
-  const toggle = store.slice(store.indexOf("export async function togglePlay"), store.indexOf("export async function surpriseMe"));
+  const toggle = sliceBetween(store, "export async function togglePlay", "export async function surpriseMe");
   assert.match(toggle, /store\.restorePending[\s\S]*jumpToQueueIndex\(store\.queueIndex\)/);
-  const prime = store.slice(store.indexOf("export function primeRestoredSession"), store.indexOf("export function triggerLastUndo"));
+  const prime = sliceBetween(store, "export function primeRestoredSession", "\n}\n");
   assert.doesNotMatch(prime, /playTrack/, "restore must not start playback");
   const main = read("src/main.ts");
   assert.ok(main.indexOf("await loadLibrary();") < main.indexOf("library.restoreSession("), "restore after catalog load");
@@ -350,18 +368,18 @@ test("v0.5.7 session restore hardening: Auto DJ never saved, playlist ext items 
   assert.match(st, /specialSession: store\.ephemeralSession \|\|/, "Auto DJ / Omakase / stray engine queues are not saved");
   assert.match(st, /if \(s\.mode === "32f DJ"\) store\.ephemeralSession = true;/);
   assert.match(st, /ephemeralSession = true;\n  store\.omakase = \{/, "Surprise Me marks the session ephemeral");
-  const playFrom = st.slice(st.indexOf("export async function playFrom"), st.indexOf("export function enqueueAfterCurrent"));
+  const playFrom = sliceBetween(st, "export async function playFrom", "export function enqueueAfterCurrent");
   assert.match(playFrom, /store\.ephemeralSession = false;/, "a real queue makes the session savable again");
-  const next = st.slice(st.indexOf("export async function next"), st.indexOf("export async function prev"));
+  const next = sliceBetween(st, "export async function next", "export async function prev");
   assert.match(next, /store\.restorePending = false;/, "Next clears the restore state");
-  const toggle = st.slice(st.indexOf("export async function togglePlay"), st.indexOf("export async function surpriseMe"));
+  const toggle = sliceBetween(st, "export async function togglePlay", "export async function surpriseMe");
   assert.match(toggle, /!store\.status\.track_id/, "Play retries the queue entry when the engine has nothing loaded");
   assert.match(st, /export async function seekTo/);
   const main = read("src/main.ts");
   assert.doesNotMatch(main, /api\.seek\(dragMs\)/, "scrubbing goes through seekTo (kept while a restore is pending)");
   assert.match(main, /seekAndPlay\(clipSelection\.startMs\)/);
   const lib = read("src/views/LibraryView.ts");
-  const rs = lib.slice(lib.indexOf("async restoreSession"), lib.indexOf("private snapToTrackInView"));
+  const rs = sliceBetween(lib, "async restoreSession", "private snapToTrackInView");
   assert.ok(rs.indexOf("loadPlaylistDetail(savedPlaylist)") < rs.indexOf("planSessionRestore("), "playlist detail loads before planning");
   assert.match(rs, /store\.queue\.length > 0/, "an Explorer launch that already queued wins over the restore");
 });
@@ -429,14 +447,17 @@ test("v0.5.7 tagger: per-field checkbox keys survive an HTML attribute round tri
 });
 
 test("v0.5.7 tagger dialog: lengths floor like fmtDuration, playing path compare is case/separator-insensitive, no close mid-write", async () => {
-  const { fmtTrackLength, tagPathKey } = await loadPureModule("src/tagOps.ts");
+  const { fmtTrackLength } = await loadPureModule("src/tagOps.ts");
+  const { samePath } = await loadPureModule("src/pathKey.ts");
   assert.equal(fmtTrackLength(59_999), "0:59", "floored, never 0:60");
   assert.equal(fmtTrackLength(-5), "0:00");
   assert.equal(fmtTrackLength(null), "");
   assert.equal(fmtTrackLength(3_600_000), "60:00");
-  assert.equal(tagPathKey("D:/Music/A.flac"), tagPathKey("d:\\music\\a.FLAC"));
-  assert.equal(tagPathKey("\\\\?\\D:\\Music\\a.flac"), tagPathKey("D:\\Music\\a.flac"));
-  assert.notEqual(tagPathKey("/home/u/A.flac"), tagPathKey("/home/u/a.flac"), "POSIX paths stay case-sensitive");
+  assert.ok(samePath("D:/Music/A.flac", "d:\\music\\a.FLAC"));
+  assert.ok(samePath("\\\\?\\D:\\Music\\a.flac", "D:\\Music\\a.flac"));
+  assert.ok(samePath("\\\\?\\UNC\\NAS\\Share\\A.flac", "\\\\nas\\share\\a.flac"), "extended UNC matches plain UNC (was a bug)");
+  assert.ok(!samePath("/home/u/A.flac", "/home/u/a.flac"), "POSIX paths stay case-sensitive");
+  assert.match(read("src/views/TaggerDialog.ts"), /samePath\(p, path\)/, "playing-file check uses the canonical key");
   const dlg = read("src/views/TaggerDialog.ts");
   assert.match(dlg, /if \(this\.busy === WRITING && !force\) return;/, "close is refused while writing");
   assert.match(dlg, /session === this\.session/, "stale apply results never close a reopened dialog");
@@ -448,7 +469,7 @@ test("v0.5.7 tagger wiring: Find Tags in the context menu and Incoming bar; toke
   assert.match(lib, /"Find Tags…"/);
   assert.match(lib, /incoming-tag-btn/);
   const settings = read("src/views/SettingsDialog.ts");
-  const section = settings.slice(settings.indexOf("private appendTaggingSection"), settings.indexOf("private renderAudio"));
+  const section = sliceBetween(settings, "private appendTaggingSection", "private renderAudio");
   assert.match(section, /type="password"/);
   assert.doesNotMatch(section, /localStorage|saveConfigPatch|uiPrefs/, "token goes only to the OS credential store");
 });
@@ -476,6 +497,126 @@ test("v0.5.7 tag undo banner: Find Tags offers Undo for earlier tag writes on th
   assert.match(dlg, /release\.artist\} – \$\{release\.title\}/, "apply journals the release label");
   const main = read("src-tauri/src/main.rs");
   assert.match(main, /tagger::commands::tagger_undo_candidates/, "command is registered");
+});
+
+test("html.esc escapes markup and quotes; null/undefined become empty", async () => {
+  const { esc } = await loadPureModule("src/html.ts");
+  assert.equal(esc(`<a href="x">Tom & Jerry's</a>`), "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;");
+  assert.equal(esc(null), "");
+  assert.equal(esc(undefined), "");
+  assert.equal(esc(0), "0");
+  assert.equal(esc("&amp;"), "&amp;amp;", "escapes are not idempotent: never double-pass");
+});
+
+test("format: fmtTime / fmtRate / codecLabel keep their display contracts", async () => {
+  const { fmtTime, fmtRate, codecLabel } = await loadPureModule("src/format.ts");
+  assert.equal(fmtTime(null), "–:––");
+  assert.equal(fmtTime(Number.NaN), "–:––");
+  assert.equal(fmtTime(-5), "0:00");
+  assert.equal(fmtTime(61_999), "1:01", "seconds are floored");
+  assert.equal(fmtTime(3_725_000), "1:02:05");
+  assert.equal(fmtRate(0), "–");
+  assert.equal(fmtRate(44_100), "44.1 kHz");
+  assert.equal(fmtRate(96_000), "96 kHz");
+  assert.equal(codecLabel("pcm_s24le"), "WAV");
+  assert.equal(codecLabel(null, "D:\\x\\song.flac"), "FLAC");
+  assert.equal(codecLabel(undefined), "—");
+});
+
+test("libraryColumns: projected rows render missing entries, formats and playlist locators", async () => {
+  const { COLS, formatOf, toPlaylistItemInput } = await loadPureModule("src/views/libraryColumns.ts");
+  const col = (k) => COLS.find((c) => c.key === k);
+  const track = { id: "flac_1", path: "D:\\M\\a.flac", codec: "flac", bit_depth: 24, sample_rate: 96000,
+    title: "T", artist: "A", album: "B", track_no: 3, duration_ms: 61_000, cue_start_sample: null };
+  assert.equal(formatOf(track), "FLAC 24/96");
+  assert.equal(formatOf({ ...track, codec: null, bit_depth: null, sample_rate: 44100, path: "x.wav" }), "WAV 44.1");
+  const missing = { key: "e1", trackId: null, track: null, entry: { resolution: "missing", display_name: "Gone", locator: "D:\\gone.flac", cue_locator: null }, ordinal: 4 };
+  assert.equal(col("title").text(missing), "Gone");
+  assert.equal(col("album").text(missing), "[Missing]");
+  assert.equal(col("format").text(missing), "MISSING");
+  assert.equal(col("track_no").text(missing), "5", "falls back to the playlist ordinal");
+  assert.equal(col("duration").text({ key: "k", trackId: "flac_1", track }), "1:01");
+  assert.deepEqual(toPlaylistItemInput(missing), { locator: "D:\\gone.flac", cue_locator: null, track_id_hint: null });
+  assert.deepEqual(toPlaylistItemInput({ key: "k", trackId: "flac_1", track: { ...track, cue_start_sample: 0 } }),
+    { locator: "D:\\M\\a.flac", cue_locator: "0", track_id_hint: "flac_1" });
+  assert.equal(toPlaylistItemInput({ key: "k", trackId: null, track: null }), null);
+});
+
+test("pathKey mirrors Rust paths::compare_key on every shared fixture row", async () => {
+  const { pathKey, parentKey, samePath } = await loadPureModule("src/pathKey.ts");
+  const { rows } = JSON.parse(read("src-tauri/fixtures/path-keys.json"));
+  assert.ok(rows.length >= 15);
+  for (const { input, key } of rows) assert.equal(pathKey(input), key, `pathKey(${JSON.stringify(input)})`);
+  assert.equal(parentKey("D:\\Music\\Album\\01.flac"), "d:/music/album");
+  assert.equal(parentKey("/home/u/A/01.flac"), "/home/u/A");
+  assert.ok(samePath("D:\\Music\\Étoile", "d:/MUSIC/ÉTOILE/"), "Unicode case + trailing separator");
+  // Every TS path comparison goes through pathKey.ts: no hand-rolled lowercase path keys.
+  for (const rel of ["src/store.ts", "src/moveOps.ts", "src/tagOps.ts", "src/views/LibraryView.ts", "src/views/SettingsDialog.ts"]) {
+    assert.doesNotMatch(read(rel), /normalizePathKey|tagPathKey|parentDir\s*=/, `${rel} must use src/pathKey.ts`);
+  }
+});
+
+test("moveOps.heldCompanions groups by canonical parent folder (case, separators, \\\\?\\)", async () => {
+  const { heldCompanions } = await loadPureModule("src/moveOps.ts");
+  const items = [
+    { source: "D:\\In\\Alb\\01.flac", is_companion: false, status: "ready" },
+    { source: "D:\\In\\Alb\\02.flac", is_companion: false, status: "ready" },
+    { source: "\\\\?\\D:\\IN\\alb\\cover.jpg", is_companion: true, status: "ready" },
+    { source: "D:/In/Other/x.cue", is_companion: true, status: "ready" },
+  ];
+  const held = heldCompanions(items, new Set(["D:\\In\\Alb\\02.flac"]));
+  assert.deepEqual([...held], ["\\\\?\\D:\\IN\\alb\\cover.jpg"]);
+});
+
+test("Find Tags: written tags show on loaded tracks at once, and Undo puts the old values back", async () => {
+  const { landedEdits, previousValues, reflectTagEdits, patchTrackFromTags } = await loadPureModule("src/tagOps.ts");
+  const track = (path) => ({ id: path, path, title: "t", artist: "a", album: "x", album_artist: null, track_no: null, year: null, genre: null, label: null, catalog_number: null, discogs_release_id: null });
+  const a = track("D:\\Music\\Ylia\\01.flac");
+  const b = track("D:\\Music\\Ylia\\02.flac");
+  const edits = [
+    { path: "d:/music/ylia/01.flac", set: { date: "2023-05-12", track_number: "1/8", label: "Balmat", title: "Ame" } },
+    { path: "D:\\Music\\Ylia\\02.flac", set: { date: "2023" } },
+  ];
+  const ok = { applied: 2, failed: 0, skipped: 0, changed_paths: [] };
+  assert.equal(reflectTagEdits([a, b], landedEdits(edits, ok)), 2);
+  assert.deepEqual([a.year, a.track_no, a.label, a.title, b.year], [2023, 1, "Balmat", "Ame", 2023]);
+  assert.equal(reflectTagEdits([a, b], landedEdits(edits, ok)), 0, "already shown: no change, no re-render");
+
+  // Partial run: only files listed in changed_paths are patched.
+  const c = track("D:\\Music\\Ylia\\02.flac");
+  const partial = { applied: 1, failed: 1, skipped: 0, changed_paths: ["D:\\Music\\Ylia\\01.flac"] };
+  assert.deepEqual(landedEdits(edits, partial).map((e) => e.path), ["d:/music/ylia/01.flac"]);
+  assert.equal(reflectTagEdits([c], landedEdits(edits, partial)), 0);
+  assert.deepEqual(landedEdits(edits, { applied: 0, failed: 2, skipped: 0, changed_paths: [] }), []);
+
+  // Undo: back to the preview's current values; a tag that was absent is cleared.
+  const files = [{ path: "D:\\Music\\Ylia\\01.flac", changes: [
+    { field: "date", current: null, proposed: "2023-05-12" },
+    { field: "track_number", current: "1", proposed: "1/8" },
+    { field: "label", current: null, proposed: "Balmat" },
+    { field: "title", current: "Old", proposed: "Ame" },
+  ] }];
+  const undo = previousValues([edits[0]], files);
+  reflectTagEdits([a], undo);
+  assert.deepEqual([a.year, a.track_no, a.label, a.title], [null, 1, null, "Old"]);
+  assert.equal(patchTrackFromTags(a, { style: "Ambient" }), false, "fields rows don't show are left to the rescan");
+
+  // Undo on an untagged file: rows fall back like the scanner does, never to blank cells.
+  const u = track("D:\\Music\\Broken\\no tags at all.wav");
+  reflectTagEdits([u], [{ path: u.path, set: { title: null, artist: null, album: "" } }]);
+  assert.deepEqual([u.title, u.artist, u.album], ["no tags at all", "Unknown Artist", "Broken"]);
+
+  // CUE sub-tracks share one file: a file-level title / track number is not copied onto each of them.
+  const cue1 = { ...track("D:\\Incoming\\Cue\\img.flac"), title: "Part One", track_no: 1, cue_start_sample: 0 };
+  const cue2 = { ...track("D:\\Incoming\\Cue\\img.flac"), title: "Part Two", track_no: 2, cue_start_sample: 882000 };
+  reflectTagEdits([cue1, cue2], [{ path: cue1.path, set: { title: "Whole", track_number: "1", album: "Cue LP" } }]);
+  assert.deepEqual([cue1.title, cue2.title, cue1.track_no, cue2.track_no, cue2.album], ["Part One", "Part Two", 1, 2, "Cue LP"]);
+
+  // Cached non-catalog (ext:) tracks are re-read after Apply and Undo, in place (ids stay valid).
+  const cmds = read("src-tauri/src/tagger/commands.rs");
+  assert.equal((cmds.match(/state\.reprobe_external_tracks\(&res\.changed_paths\);/g) || []).length, 2, "apply and undo re-read ext: tracks");
+  const reprobe = read("src-tauri/src/commands/mod.rs").match(/pub fn reprobe_external_tracks[\s\S]*?\n    \}/)[0];
+  assert.match(reprobe, /if fresh\.id == t\.id \{\s*\*t = fresh;/, "replaced in place, never removed");
 });
 
 // ---------------------------------------------------------------- v0.6.0 Library browser rework
@@ -621,8 +762,74 @@ test("v0.6.0 red-team wiring: paste anchor resolved at run time, Ctrl+X removes 
   assert.match(lib, /if \(this\.suppressNextClick\) \{\s*this\.suppressNextClick = false;\s*return;\s*\}\s*const item = itemAt\(e\);/, "browser click after a drag is eaten");
   const store = read("src/store.ts");
   assert.match(store, /store\.restorePending = false;\s*store\.pendingSeek = null;\s*store\.queueIndex--;/, "prev() leaves the restored track");
-  const cmds = read("src-tauri/src/commands.rs");
+  const cmds = read("src-tauri/src/commands/settings.rs") + read("src-tauri/src/commands/moves.rs");
   assert.match(cmds, /RESCAN_AGAIN\.store\(true, Ordering::SeqCst\);/, "a rescan asked for mid-scan is queued");
   assert.match(cmds, /Files left the library again[\s\S]{0,400}spawn_standalone_rescan\(app\.clone\(\)\);/, "Undo Last Move rescans");
+  const scan = read("src-tauri/src/commands/settings.rs").match(/pub fn start_library_scan[\s\S]*?\n\}/)[0];
+  assert.match(scan, /if crate::db::indexer::is_running\(\) \{[\s\S]{0,300}spawn_standalone_rescan\(app\);\s*return Ok\(\(\)\);/,
+    "Scan during a running scan queues one more pass (a just-added folder is not missed)");
+  assert.match(scan, /e\.contains\("already running"\)[\s\S]{0,300}spawn_standalone_rescan\(app\.clone\(\)\);\s*return;/,
+    "losing the race to a background rescan is not reported as an error");
+  assert.match(cmds, /impl Drop for WorkerGuard[\s\S]{0,200}RESCAN_WORKER\.store\(false/, "a panicking rescan never blocks later rescans");
   assert.match(read("src-tauri/src/file_ops.rs"), /let dir = fs::canonicalize\(&dir\)\.unwrap_or\(dir\);/, "junctions resolve before GetVolumePathNameW");
+});
+
+test("Smart Crates are library-wide saved filters: picks always saved, no playlist link, no status-bar duplicates", () => {
+  const lib = read("src/views/LibraryView.ts");
+  const iface = lib.match(/interface SmartCrate \{[\s\S]*?\n\}/)[0];
+  assert.doesNotMatch(iface, /playlistId/, "a crate never records the open playlist");
+  assert.match(lib, /private smartCrates: SmartCrate\[\] = loadSmartCrates\(\);/, "legacy crates are normalized on load");
+  const loader = lib.match(/function loadSmartCrates[\s\S]*?\n\}/)[0];
+  assert.doesNotMatch(loader, /playlistId/, "the v0.6.0 playlist link is dropped");
+  assert.match(loader, /Array\.isArray\(stored\)[\s\S]*filter\(keepStoredCrate\)/, "malformed storage and empty legacy crates are skipped");
+  const apply = lib.match(/private applySmartCrate\(crate: SmartCrate\) \{[\s\S]*?\n  \}/)[0];
+  assert.match(apply, /this\.playlistSel = null;/, "opening a crate shows the Library");
+  assert.doesNotMatch(apply, /loadPlaylistDetail/, "opening a crate never loads a playlist (the NOT_FOUND toast)");
+  assert.match(lib, /facetSel: this\.facetSel,\s*artistMode: this\.artistMode,\s*artistSel: this\.artistSel,\s*albumMode: this\.albumMode,\s*albumSel: this\.albumSel,/,
+    "browser picks are saved even while a playlist is open");
+  assert.match(lib, /saveBtn\.disabled = !parts\.length;/, "Save needs a pick or a rule");
+  assert.doesNotMatch(lib, /status-save-crate|status-browser-add|tracks in browser/, "status bar has no Save Crate button or browser pill");
+});
+
+test("engine mode never flips on a stray click; Standalone-with-music-core shows a way back", async () => {
+  const dlg = read("src/views/SettingsDialog.ts");
+  const toggle = dlg.match(/querySelectorAll<HTMLButtonElement>\("\[data-mode\]"\)\.forEach\(\(btn\) => \{[\s\S]*?\n    \}\);/)[0];
+  assert.doesNotMatch(toggle, /saveConfigPatch/, "clicking a mode only previews it");
+  assert.match(dlg, /#set-mode-confirm[\s\S]{0,600}this\.saveConfigPatch\(\{ mode \}\)/, "switching takes the explicit Use button");
+  const save = dlg.match(/private async saveConfigPatch[\s\S]*?\n  \}/)[0];
+  assert.doesNotMatch(save, /mode: "standalone"/, "a save never falls back to default settings");
+  assert.match(save, /saveConfigPatchToDisk\(patch\)/, "Settings saves through the shared fresh-read helper");
+  const helper = read("src/store.ts").match(/export async function saveConfigPatch[\s\S]*?\n\}/)[0];
+  assert.match(helper, /const current = await api\.getAppConfig\(\);\s*const next = await api\.saveAppConfig\(\{ \.\.\.current\.config, \.\.\.patch \}\);/,
+    "every save starts from the config as it is now, so backend-side edits are not reverted");
+  for (const f of ["src/modeMismatch.ts", "src/views/OnboardingModal.ts"]) {
+    const src = read(f);
+    assert.doesNotMatch(src, /api\.saveAppConfig\(/, `${f} saves through the helper`);
+    assert.doesNotMatch(src, /global_hotkeys: \{ previous: "F9"/, `${f} has no guessed-default config`);
+  }
+
+  const { isModeMismatch } = await loadPureModule("src/modeMismatchRule.ts");
+  const cfg = (o) => ({ mode: "standalone", external_index_root: null, core_dir: null, core_url: null, ...o });
+  assert.equal(isModeMismatch({ config: cfg({ external_index_root: "D:\\Idx" }), catalog_exists: false }), true);
+  assert.equal(isModeMismatch({ config: cfg({ core_url: "http://x" }), catalog_exists: false }), true);
+  assert.equal(isModeMismatch({ config: cfg({ external_index_root: "D:\\Idx" }), catalog_exists: true }), false, "a real local catalog is fine");
+  assert.equal(isModeMismatch({ config: cfg({}), catalog_exists: false }), false, "plain Standalone (first run) is fine");
+  assert.equal(isModeMismatch({ config: cfg({ mode: "external_core", core_dir: "C:\\core" }), catalog_exists: false }), false);
+  assert.equal(isModeMismatch(null), false);
+  assert.match(read("src/main.ts"), /mountModeMismatchNotice\(\);/, "notice is mounted at startup");
+  assert.match(dlg, /if \(mode === "standalone"\) acknowledgeStandalone\(\);\s*const ok = await this\.saveConfigPatch/,
+    "a deliberate Use Standalone does not pop the switch-back notice");
+  assert.match(read("src/main.ts"), /prog\.phase === "done"[\s\S]{0,200}loadAppConfig\(\)/, "a finished scan refreshes catalog_exists");
+});
+
+test("legacy Smart Crates: empty playlist-linked v0.6.0 crates are dropped, others kept", async () => {
+  const { keepStoredCrate } = await loadPureModule("src/smartCrateRule.ts");
+  const base = { facetSel: null, artistSel: null, albumMode: "all", albumSel: null, bpmMin: null, bpmMax: null, camelotKey: null, unplayedOnly: false };
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1" }), false, "playlist link and nothing else: would show the whole library");
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1", bpmMin: 85 }), true, "a rule survives as a library filter");
+  assert.equal(keepStoredCrate({ ...base, playlistId: "pl1", albumMode: "gems" }), true, "Unheard Gems counts");
+  assert.equal(keepStoredCrate({ ...base, playlistId: null, facetSel: "Hip Hop" }), true);
+  assert.equal(keepStoredCrate({ ...base }), true, "no link: kept as before");
+  assert.equal(keepStoredCrate(null), false);
+  assert.equal(keepStoredCrate("x"), false);
 });

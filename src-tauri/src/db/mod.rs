@@ -16,7 +16,13 @@ pub(crate) fn v_str(v: ValueRef<'_>) -> Option<String> {
     }
 }
 
+/// A stored number, or `None` when absent, unparseable or non-finite (a corrupt `inf`/`NaN`
+/// would otherwise go out as `null` inside a non-null field; ipc-types-plan W4).
 pub(crate) fn v_f64(v: ValueRef<'_>) -> Option<f64> {
+    v_f64_raw(v).filter(|f| f.is_finite())
+}
+
+fn v_f64_raw(v: ValueRef<'_>) -> Option<f64> {
     match v {
         ValueRef::Integer(i) => Some(i as f64),
         ValueRef::Real(f) => Some(f),
@@ -35,7 +41,11 @@ pub(crate) fn v_f64(v: ValueRef<'_>) -> Option<f64> {
 }
 
 pub(crate) fn v_i64(v: ValueRef<'_>) -> Option<i64> {
-    v_f64(v).map(|f| f as i64)
+    match v {
+        // exact: going through f64 would round integers past 2^53
+        ValueRef::Integer(i) => Some(i),
+        _ => v_f64(v).map(|f| f as i64),
+    }
 }
 
 pub(crate) fn v_json(v: ValueRef<'_>) -> Value {

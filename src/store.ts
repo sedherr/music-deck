@@ -3,6 +3,7 @@
 import {
   api,
   on,
+  type AppConfig,
   type AppConfigPayload,
   type CoreEnrichStatus,
   type CoreStatus,
@@ -23,6 +24,8 @@ import {
   type SessionSnapshot,
   type SessionSource,
 } from "./session";
+import { pathKey } from "./pathKey";
+import { toast, toastAction } from "./toast";
 
 export type DaemonState =
   | { status: "disconnected"; retryInMs: number; lastError: string | null }
@@ -142,11 +145,17 @@ export async function loadAppConfig(): Promise<AppConfigPayload | null> {
   }
 }
 
-function normalizePathKey(raw: string): string {
-  let s = raw.trim().replace(/\\/g, "/");
-  if (s.startsWith("//?/UNC/")) s = "//" + s.slice(8);
-  else if (s.startsWith("//?/")) s = s.slice(4);
-  return s.toLowerCase();
+/**
+ * Saves `patch` on top of the config as it is on disk right now. The backend changes some fields
+ * on its own (OS context menu, the move template), so `store.appConfig` can be stale; and a save
+ * must never fall back to guessed defaults. Throws when the current config can't be read.
+ */
+export async function saveConfigPatch(patch: Partial<AppConfig>): Promise<AppConfigPayload> {
+  const current = await api.getAppConfig();
+  const next = await api.saveAppConfig({ ...current.config, ...patch });
+  store.appConfig = next;
+  store.emit("config");
+  return next;
 }
 
 const movedPathMap = new Map<string, string>();
@@ -154,8 +163,8 @@ const movedPathMap = new Map<string, string>();
 /** Records recently moved `from -> to` file pairs so active `ext:` rows auto-promote once indexed. */
 export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
   for (const p of pairs) {
-    const fromKey = normalizePathKey(p.from);
-    const toKey = normalizePathKey(p.to);
+    const fromKey = pathKey(p.from);
+    const toKey = pathKey(p.to);
     if (fromKey && toKey) {
       movedPathMap.set(fromKey, toKey);
     }
@@ -165,7 +174,7 @@ export function recordMovedPaths(pairs: { from: string; to: string }[]): void {
 /** Forgets `original -> library` mappings for files an Undo restored (pairs in restore direction). */
 export function forgetMovedPaths(restored: { from: string; to: string }[]): void {
   for (const p of restored) {
-    const originalKey = normalizePathKey(p.to);
+    const originalKey = pathKey(p.to);
     if (originalKey) movedPathMap.delete(originalKey);
   }
 }
@@ -173,10 +182,10 @@ export function forgetMovedPaths(restored: { from: string; to: string }[]): void
 /** Removes trashed external paths from `store.byId` and `store.queue` cleanly. */
 export function removeTracksByPath(paths: string[]): void {
   if (!paths.length) return;
-  const keys = new Set(paths.map(normalizePathKey));
+  const keys = new Set(paths.map(pathKey));
   const removedIds = new Set<string>();
   for (const [id, t] of store.byId.entries()) {
-    if (keys.has(normalizePathKey(t.path))) {
+    if (keys.has(pathKey(t.path))) {
       removedIds.add(id);
       store.byId.delete(id);
     }
@@ -212,7 +221,7 @@ export async function loadLibrary(): Promise<void> {
   // Build normalized path index for seamless `ext:` -> catalog auto-promotion.
   const catalogByPath = new Map<string, Track>();
   for (const t of tracks) {
-    catalogByPath.set(normalizePathKey(t.path), t);
+    catalogByPath.set(pathKey(t.path), t);
   }
 
   // P1-7 + v0.6.0 Post-Move Loop: Preserve active ephemeral `ext:` tracks in `byId`,
@@ -222,7 +231,7 @@ export async function loadLibrary(): Promise<void> {
   const promotedIds = new Map<string, string>();
   for (const [id, t] of store.byId.entries()) {
     if (!id.startsWith("ext:")) continue;
-    const key = normalizePathKey(t.path);
+    const key = pathKey(t.path);
     const mappedDest = movedPathMap.get(key);
     const cat = catalogByPath.get(key) ?? (mappedDest ? catalogByPath.get(mappedDest) : undefined);
     if (cat) {
@@ -893,19 +902,6 @@ export function initStoreEvents(): void {
     });
 }
 
-// ---------------------------------------------------------------------------- toast
-
-export interface ActionToastOptions {
-  message: string;
-  kind?: "info" | "error";
-  undoLabel?: string;
-  onUndo?: () => void | Promise<void>;
-  durationMs?: number;
-}
-
-let toastHost: HTMLElement | null = null;
-let activeUndo: { run: () => void; expiresAt: number } | null = null;
-
 // ---------------------------------------------------------------------------- session restore
 
 const SESSION_KEY = "music-deck:session:v1";
@@ -972,86 +968,4 @@ export function primeRestoredSession(plan: SessionRestorePlan): void {
   store.emit("queue");
   store.emit("nowplaying");
   store.emit("position");
-}
-
-export function triggerLastUndo(): boolean {
-  if (!activeUndo || performance.now() > activeUndo.expiresAt) {
-    activeUndo = null;
-    return false;
-  }
-  const fn = activeUndo.run;
-  activeUndo = null;
-  fn();
-  return true;
-}
-
-export function toastAction(opts: ActionToastOptions): void {
-  if (!toastHost) {
-    toastHost = document.createElement("div");
-    toastHost.className = "toasts";
-    toastHost.setAttribute("role", "status");
-    toastHost.setAttribute("aria-live", "polite");
-    document.body.append(toastHost);
-  }
-  const kind = opts.kind ?? "info";
-  const dwell = opts.durationMs ?? (opts.onUndo ? 5000 : 3600);
-  const el = document.createElement("div");
-  el.className = `toast toast-${kind}${opts.onUndo ? " toast-actionable" : ""}`;
-  const msg = document.createElement("span");
-  msg.textContent = opts.message;
-  el.append(msg);
-
-  let dismissed = false;
-  const dismiss = () => {
-    if (dismissed) return;
-    dismissed = true;
-    el.classList.add("out");
-    setTimeout(() => el.remove(), 350);
-  };
-
-  if (opts.onUndo) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "toast-undo";
-    btn.textContent = opts.undoLabel ?? "Undo";
-    const runUndo = () => {
-      if (dismissed) return;
-      dismiss();
-      void Promise.resolve(opts.onUndo?.()).catch((e) => toast(String(e), "error"));
-    };
-    btn.addEventListener("click", runUndo);
-    el.append(btn);
-    activeUndo = { run: runUndo, expiresAt: performance.now() + dwell };
-  }
-
-  toastHost.append(el);
-  setTimeout(dismiss, dwell);
-}
-
-export function toast(message: string, kind: "info" | "error" = "info"): void {
-  toastAction({ message, kind });
-}
-
-// ---------------------------------------------------------------------------- formatting
-
-export function fmtTime(ms: number | null | undefined): string {
-  if (ms == null || !isFinite(ms)) return "–:––";
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const ss = String(s % 60).padStart(2, "0");
-  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
-}
-
-export function fmtRate(hz: number | null | undefined): string {
-  if (!hz) return "–";
-  const k = hz / 1000;
-  return `${Number.isInteger(k) ? k : k.toFixed(1)} kHz`;
-}
-
-export function codecLabel(codec: string | null | undefined, path?: string): string {
-  const c = (codec ?? path?.split(".").pop() ?? "").toLowerCase();
-  if (!c) return "—";
-  if (c.startsWith("pcm") || c === "wav") return "WAV";
-  return c.toUpperCase();
 }

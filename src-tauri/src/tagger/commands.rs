@@ -46,7 +46,7 @@ fn most_common(values: impl Iterator<Item = Option<String>>) -> String {
     counts.into_iter().max_by_key(|(k, n)| (*n, std::cmp::Reverse(k.clone()))).map(|(k, _)| k).unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TagSearchResponse {
     pub artist: String,
     pub album: String,
@@ -156,6 +156,7 @@ pub async fn tagger_apply(
         .await
         .map_err(|e| e.to_string())??;
     if res.applied > 0 {
+        state.reprobe_external_tracks(&res.changed_paths);
         trigger_resync(&app, &state);
     }
     Ok(res)
@@ -187,6 +188,7 @@ pub async fn tagger_undo(
     .await
     .map_err(|e| e.to_string())??;
     if res.applied > 0 {
+        state.reprobe_external_tracks(&res.changed_paths);
         trigger_resync(&app, &state);
     }
     Ok(res)

@@ -1,0 +1,64 @@
+{
+  "full": {
+    "avoided_artists": [
+      "Nobody ✗"
+    ],
+    "signal_source": "telemetry",
+    "top_artists": [
+      {
+        "avg_completion": 0.875,
+        "likes": 3,
+        "name": "Björk",
+        "plays": 42,
+        "score": 12.5,
+        "track_count": 12
+      }
+    ],
+    "top_genres": [
+      {
+        "avg_completion": 0.875,
+        "likes": 3,
+        "name": "Trip Hop",
+        "plays": 42,
+        "score": 1.0,
+        "track_count": 12
+      }
+    ],
+    "top_labels": [
+      {
+        "avg_completion": 0.875,
+        "likes": 3,
+        "name": "OLI",
+        "plays": 42,
+        "score": 3.0,
+        "track_count": 12
+      }
+    ],
+    "total_play_events": 18087
+  },
+  "min": {
+    "avoided_artists": [],
+    "signal_source": "",
+    "top_artists": [],
+    "top_genres": [],
+    "top_labels": [],
+    "total_play_events": 0
+  },
+  "nonfinite": {
+    "avoided_artists": [],
+    "signal_source": "",
+    "top_artists": [
+      {
+        "avg_completion": 0.875,
+        "likes": 3,
+        "name": "X",
+        "plays": 42,
+        "score": null,
+        "track_count": 12
+      }
+    ],
+    "top_genres": [],
+    "top_labels": [],
+    "total_play_events": 0
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "full": {
+    "added_at": "2026-12-11T10:00:00.5+01:00",
+    "cue_locator": "cue://album.cue#3",
+    "display_name": "Ça 漢字 🎧",
+    "entry_id": "e2",
+    "locator": "\\\\?\\D:\\Music\\Étoile\\album.cue",
+    "ordinal": 17,
+    "resolution": "catalog",
+    "track_id": "sha256:ab12"
+  },
+  "min": {
+    "added_at": "2026-12-11T10:00:00Z",
+    "cue_locator": null,
+    "display_name": "",
+    "entry_id": "e1",
+    "locator": "D:\\Music\\a.flac",
+    "ordinal": 0,
+    "resolution": "missing",
+    "track_id": null
+  }
+}

@@ -52,7 +52,7 @@ pub fn is_stable_track_id(id: &str) -> bool {
     STABLE_ID_PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TagField {
     Artist,
@@ -450,14 +450,14 @@ pub fn read_local_info(path: &str) -> LocalTrackInfo {
 
 // ---------------------------------------------------------------------------------- preview
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct FieldChange {
     pub field: TagField,
     pub current: Option<String>,
     pub proposed: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MatchedTrack {
     pub disc: u32,
     pub position: u32,
@@ -465,7 +465,7 @@ pub struct MatchedTrack {
     pub length_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagPreviewFile {
     pub path: String,
     pub taggable: bool,
@@ -475,7 +475,7 @@ pub struct TagPreviewFile {
     pub changes: Vec<FieldChange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagPreview {
     pub release: ReleaseDetail,
     pub files: Vec<TagPreviewFile>,
@@ -586,7 +586,7 @@ where
 
 // ---------------------------------------------------------------------------- apply / undo
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct TagApplyFile {
     pub path: String,
     /// Fields to set (the user's checked subset of the preview).
@@ -635,7 +635,7 @@ pub struct JournalMeta {
 }
 
 /// One earlier tag operation that can still be undone on some of the selected files.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct TagUndoCandidate {
     pub operation_id: String,
     pub created_at: String,
@@ -647,13 +647,15 @@ pub struct TagUndoCandidate {
     pub total_pending: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, ts_rs::TS)]
 pub struct TagApplyResult {
     pub operation_id: String,
     pub applied: usize,
     pub skipped: usize,
     pub failed: usize,
     pub undo_available: bool,
+    /// Files written: each resolved target, plus the caller's path for it when that differs
+    /// (a canonical hardlink name), so the UI can match the paths it sent.
     pub changed_paths: Vec<String>,
     pub errors: Vec<String>,
     /// The batch stopped early because a file could not be restored after a failed write.
@@ -754,6 +756,35 @@ fn audio_hash(file: &mut File, fmt: Fmt) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Audio bytes checked around an in-place FLAC write, from each end of the audio frames.
+const BOUNDARY_CHECK: u64 = 1 << 20;
+
+/// What proves a write left the audio alone. Whole-file writes (rebuilds, other formats) hash
+/// every audio byte. An in-place FLAC write is one contiguous write of exactly the metadata
+/// region at offset 0, so the only audio it could ever reach is what directly follows that
+/// region: hashing the first (and last) [`BOUNDARY_CHECK`] bytes of audio plus the file length
+/// catches any overrun without reading hundreds of MB from disk.
+fn audio_check(file: &mut File, fmt: Fmt, header_only: bool) -> Result<String, String> {
+    if !header_only {
+        return audio_hash(file, fmt);
+    }
+    use std::io::Read;
+    let start = flac_meta::read_meta(file)?.audio_offset;
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&start.to_le_bytes());
+    hasher.update(&end.to_le_bytes());
+    let head_end = end.min(start.saturating_add(BOUNDARY_CHECK));
+    let tail_start = end.saturating_sub(BOUNDARY_CHECK).max(head_end);
+    for (a, b) in [(start, head_end), (tail_start, end)] {
+        if b > a {
+            file.seek(SeekFrom::Start(a)).map_err(|e| e.to_string())?;
+            std::io::copy(&mut (&mut *file).take(b - a), &mut hasher).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn whole_hash(file: &mut File) -> Result<String, String> {
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut hasher = blake3::Hasher::new();
@@ -761,10 +792,11 @@ fn whole_hash(file: &mut File) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Copies the whole file aside before any write. The copy is a **new** file in the journal
+/// Copies the file aside before any write: all of it, or only its first `limit` bytes (the
+/// FLAC metadata region, for an in-place tag write). The copy is a **new** file in the journal
 /// folder (`create_new`: an existing copy, e.g. left by a failed restore or a crash, is never
 /// truncated or reused). Returns the blake3 of the bytes copied.
-fn backup_to(file: &mut File, backup: &Path) -> Result<String, String> {
+fn backup_to(file: &mut File, backup: &Path, limit: Option<u64>) -> Result<String, String> {
     if let Some(parent) = backup.parent() {
         prepare_journal_dir(parent)?;
     }
@@ -782,7 +814,15 @@ fn backup_to(file: &mut File, backup: &Path) -> Result<String, String> {
     })?;
     let mut hasher = blake3::Hasher::new();
     let mut tee = TeeWriter { out: &mut out, hasher: &mut hasher };
-    std::io::copy(file, &mut tee).map_err(|e| format!("write safety copy: {e}"))?;
+    use std::io::Read;
+    let copied = std::io::copy(&mut (&mut *file).take(limit.unwrap_or(u64::MAX)), &mut tee)
+        .map_err(|e| format!("write safety copy: {e}"))?;
+    if limit.is_some_and(|n| n != copied) {
+        // Nothing was written to the file yet, so this partial copy holds nothing worth keeping.
+        drop(out);
+        let _ = fs::remove_file(backup);
+        return Err("safety copy came out short of the metadata region".into());
+    }
     out.sync_all().map_err(|e| format!("flush safety copy: {e}"))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -818,6 +858,86 @@ fn restore_from(file: &mut File, backup: &Path, original_hash: &str) -> Result<(
     file.sync_all().map_err(|e| e.to_string())?;
     if whole_hash(file)? != original_hash {
         return Err("restored bytes do not match the safety copy".into());
+    }
+    Ok(())
+}
+
+/// What was copied aside before a write, and how a restore is proven.
+enum SafetyCopy {
+    /// The whole file: needed whenever audio frames are rewritten or moved (MP3, Ogg, MP4, and
+    /// FLAC files whose new tags do not fit the existing metadata region).
+    Whole { hash: String },
+    /// Only the FLAC metadata region `[0, len)`. Used when the new tags fit that region exactly
+    /// (absorbing padding): the write then covers `[0, len)` and nothing after it, so the audio
+    /// frames are never written. Copying a few KB instead of the whole file is what makes these
+    /// writes fast on long tracks.
+    Header { len: u64, hash: String, file_len: u64 },
+}
+
+/// The in-place FLAC metadata bytes for `changes`, if they fit the current metadata region
+/// exactly; `None` when the file needs a rebuild (or is not a plain `fLaC` stream).
+fn flac_in_place_plan(file: &mut File, changes: &FieldMap) -> Result<Option<Vec<u8>>, String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let meta = flac_meta::read_meta(file)?;
+    let mut vc = meta.comments()?;
+    for (f, v) in changes {
+        vc.set_all(f.vorbis_key(), &v.0);
+    }
+    Ok(match flac_meta::plan_write(&meta, &vc)? {
+        flac_meta::FlacWritePlan::InPlace(bytes) if bytes.len() as u64 == meta.audio_offset && bytes.starts_with(b"fLaC") => {
+            Some(bytes)
+        }
+        _ => None,
+    })
+}
+
+/// Writes the in-place metadata region. Refuses anything but exactly `region_len` bytes, so it
+/// can never reach the audio frames that follow.
+fn write_flac_header_in_place(file: &mut File, bytes: &[u8], region_len: u64) -> Result<(), String> {
+    use std::io::Write;
+    if bytes.len() as u64 != region_len {
+        return Err("refusing in-place write: new metadata does not match the region size".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| format!("write metadata: {e}"))?;
+    file.flush().map_err(|e| e.to_string())
+}
+
+/// Restores a [`SafetyCopy::Header`] through the same handle, then proves it: the copy is
+/// intact, the file has its original length, its first `len` bytes are the copy, and the audio
+/// frames hash as before the write.
+fn restore_header_from(
+    file: &mut File,
+    backup: &Path,
+    (len, hash, file_len): (u64, &str, u64),
+    fmt: Fmt,
+    audio_before: &str,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let data = fs::read(backup).map_err(|e| format!("open safety copy: {e}"))?;
+    if data.len() as u64 != len || blake3::hash(&data).to_hex().as_str() != hash {
+        return Err("safety copy does not match what was copied aside".into());
+    }
+    #[cfg(test)]
+    if faults::hit(backup, faults::Fault::FailRestore) {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        file.write_all(&vec![0u8; data.len()]).map_err(|e| e.to_string())?;
+        return Err("simulated I/O error during restore".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(&data).map_err(|e| format!("restore from safety copy: {e}"))?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != file_len {
+        return Err("file length changed".into());
+    }
+    let mut back = vec![0u8; data.len()];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut back).map_err(|e| e.to_string())?;
+    if back != data {
+        return Err("restored metadata does not match the safety copy".into());
+    }
+    if audio_check(file, fmt, true)? != audio_before {
+        return Err("audio frames differ from before the write".into());
     }
     Ok(())
 }
@@ -891,17 +1011,44 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
     ensure_writable_format(fmt).map_err(fail)?;
     let fields: Vec<TagField> = changes.keys().copied().collect();
     let before = read_fields_from(&mut file, fmt, &fields, true).map_err(fail)?;
-    let audio_before = audio_hash(&mut file, fmt).map_err(fail)?;
-    let original_hash = backup_to(&mut file, backup).map_err(fail)?;
+    let in_place = if matches!(fmt, Fmt::Flac) { flac_in_place_plan(&mut file, changes).map_err(fail)? } else { None };
+    let header_only = in_place.is_some();
+    let audio_before = audio_check(&mut file, fmt, header_only).map_err(fail)?;
+    let safety = match &in_place {
+        Some(bytes) => {
+            let len = bytes.len() as u64;
+            let file_len = file.metadata().map_err(|e| fail(e.to_string()))?.len();
+            SafetyCopy::Header { len, hash: backup_to(&mut file, backup, Some(len)).map_err(fail)?, file_len }
+        }
+        None => SafetyCopy::Whole { hash: backup_to(&mut file, backup, None).map_err(fail)? },
+    };
 
     let outcome = (|| -> Result<Vec<TagField>, String> {
-        let unsupported = write_fields_to(&mut file, fmt, changes, backup)?;
+        let unsupported = match (&in_place, &safety) {
+            (Some(bytes), SafetyCopy::Header { len, file_len, .. }) => {
+                write_flac_header_in_place(&mut file, bytes, *len)?;
+                file.sync_all().map_err(|e| format!("flush: {e}"))?;
+                // The region reads back exactly as planned and the file did not grow or shrink.
+                use std::io::Read;
+                let mut back = vec![0u8; bytes.len()];
+                file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                file.read_exact(&mut back).map_err(|e| e.to_string())?;
+                if back != *bytes {
+                    return Err("metadata read back differs from what was written".into());
+                }
+                if file.metadata().map_err(|e| e.to_string())?.len() != *file_len {
+                    return Err("file length changed during an in-place tag write".into());
+                }
+                Vec::new()
+            }
+            _ => write_fields_to(&mut file, fmt, changes, backup)?,
+        };
         file.sync_all().map_err(|e| format!("flush: {e}"))?;
         #[cfg(test)]
         if faults::hit(&unc, faults::Fault::FailVerify) {
             return Err("simulated verification failure".into());
         }
-        if audio_hash(&mut file, fmt)? != audio_before {
+        if audio_check(&mut file, fmt, header_only)? != audio_before {
             return Err("audio frames changed during the tag write".into());
         }
         let after = read_fields_from(&mut file, fmt, &fields, false)?;
@@ -921,16 +1068,30 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
             let _ = fs::remove_file(backup);
             Ok((before, unsupported))
         }
-        Err(e) => match restore_from(&mut file, backup, &original_hash) {
-            Ok(()) => {
-                let _ = fs::remove_file(backup);
-                Err(WriteError::Failed(format!("{e}; original restored")))
+        Err(e) => {
+            let restored = match &safety {
+                SafetyCopy::Whole { hash } => restore_from(&mut file, backup, hash),
+                SafetyCopy::Header { len, hash, file_len } => {
+                    restore_header_from(&mut file, backup, (*len, hash, *file_len), fmt, &audio_before)
+                }
+            };
+            let kept = match &safety {
+                SafetyCopy::Whole { .. } => "original kept at".to_string(),
+                SafetyCopy::Header { len, .. } => {
+                    format!("original metadata (first {len} bytes; the audio frames were not written) kept at")
+                }
+            };
+            match restored {
+                Ok(()) => {
+                    let _ = fs::remove_file(backup);
+                    Err(WriteError::Failed(format!("{e}; original restored")))
+                }
+                Err(re) => Err(WriteError::RestoreFailed(format!(
+                    "{e}; RESTORE FAILED ({re}): {kept} {}",
+                    paths::display_path(&backup.to_string_lossy())
+                ))),
             }
-            Err(re) => Err(WriteError::RestoreFailed(format!(
-                "{e}; RESTORE FAILED ({re}): original kept at {}",
-                paths::display_path(&backup.to_string_lossy())
-            ))),
-        },
+        }
     }
 }
 
@@ -1039,6 +1200,9 @@ where
                     }
                     res.applied += 1;
                     res.changed_paths.push(target.clone());
+                    if paths::compare_key(&f.path) != paths::compare_key(&target) {
+                        res.changed_paths.push(f.path.clone());
+                    }
                 }
             }
             Err(err) => {
@@ -1103,8 +1267,16 @@ where
 {
     let mut journal = load_journal(journal_dir, op_id)?;
     prepare_journal_dir(journal_dir)?;
-    let scope: Option<std::collections::HashSet<String>> = only.map(|ps| {
-        ps.iter().filter_map(|p| resolve(p).ok()).map(|t| paths::compare_key(&t)).collect()
+    // Target key → the caller's names for it (e.g. a canonical hardlink path), reported back in
+    // `changed_paths` so the UI can match what it sent.
+    let scope: Option<std::collections::HashMap<String, Vec<String>>> = only.map(|ps| {
+        let mut m: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for p in ps {
+            if let Ok(t) = resolve(p) {
+                m.entry(paths::compare_key(&t)).or_default().push(p.clone());
+            }
+        }
+        m
     });
     let mut res = TagApplyResult { operation_id: op_id.to_string(), ..Default::default() };
     for i in 0..journal.entries.len() {
@@ -1112,7 +1284,7 @@ where
             continue;
         }
         if let Some(s) = &scope {
-            if !s.contains(&paths::compare_key(&journal.entries[i].path)) {
+            if !s.contains_key(&paths::compare_key(&journal.entries[i].path)) {
                 continue;
             }
         }
@@ -1154,6 +1326,10 @@ where
                 journal.entries[i].phase = TagEntryPhase::Undone;
                 res.applied += 1;
                 res.changed_paths.push(entry.path.clone());
+                let key = paths::compare_key(&entry.path);
+                if let Some(names) = scope.as_ref().and_then(|s| s.get(&key)) {
+                    res.changed_paths.extend(names.iter().filter(|n| paths::compare_key(n) != key).cloned());
+                }
             }
             Err(err) => {
                 let msg = err.message().to_string();

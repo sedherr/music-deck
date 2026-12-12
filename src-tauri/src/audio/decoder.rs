@@ -146,11 +146,6 @@ impl TrackDecoder {
         Ok(d)
     }
 
-    #[allow(dead_code)]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     /// Frames in the slice, if known.
     pub fn total_frames(&self) -> Option<u64> {
         let end = self.end.or(self.n_frames)?;
@@ -160,11 +155,6 @@ impl TrackDecoder {
     /// Slice-relative position of the next frame to be emitted.
     pub fn position_frames(&self) -> u64 {
         self.pos.saturating_sub(self.start)
-    }
-
-    #[allow(dead_code)]
-    pub fn slice_bounds(&self) -> (u64, Option<u64>) {
-        (self.start, self.end)
     }
 
     fn ts_to_frame(&self, ts: u64) -> u64 {

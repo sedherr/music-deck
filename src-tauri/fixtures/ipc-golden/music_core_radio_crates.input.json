@@ -1,0 +1,173 @@
+{
+  "cohort_without_unheard_count_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "cohorts": [
+        {
+          "cohort": "2026-11-30",
+          "count": 40,
+          "id": "2026-11-30",
+          "label": "2026-11-30",
+          "total": 40,
+          "unheard": 12
+        }
+      ],
+      "labels": [
+        {
+          "count": 88,
+          "id": "Hyperdub",
+          "label": "Hyperdub",
+          "label_id": 17,
+          "name": "Hyperdub",
+          "total": 88,
+          "unheard": 3,
+          "unheard_count": 3
+        }
+      ],
+      "scenes": [
+        {
+          "count": 412,
+          "display_name": "UK Bass",
+          "id": "uk-bass",
+          "label": "UK Bass",
+          "scene_id": "uk-bass",
+          "total": 412,
+          "unheard": 97,
+          "unheard_count": 97
+        }
+      ]
+    }
+  },
+  "core_response": {
+    "parsed": {
+      "cohorts": [
+        {
+          "cohort": "2026-11-30",
+          "count": 40,
+          "id": "2026-11-30",
+          "label": "2026-11-30",
+          "total": 40,
+          "unheard": 12,
+          "unheard_count": 12
+        }
+      ],
+      "labels": [
+        {
+          "count": 88,
+          "id": "Hyperdub",
+          "label": "Hyperdub",
+          "label_id": 17,
+          "name": "Hyperdub",
+          "total": 88,
+          "unheard": 3,
+          "unheard_count": 3
+        }
+      ],
+      "scenes": [
+        {
+          "count": 412,
+          "display_name": "UK Bass",
+          "id": "uk-bass",
+          "label": "UK Bass",
+          "scene_id": "uk-bass",
+          "total": 412,
+          "unheard": 97,
+          "unheard_count": 97
+        }
+      ]
+    },
+    "send": {
+      "cohorts": [
+        {
+          "cohort": "2026-11-30",
+          "count": 40,
+          "id": "2026-11-30",
+          "label": "2026-11-30",
+          "total": 40,
+          "unheard": 12,
+          "unheard_count": 12
+        }
+      ],
+      "labels": [
+        {
+          "count": 88,
+          "id": "Hyperdub",
+          "label": "Hyperdub",
+          "label_id": 17,
+          "name": "Hyperdub",
+          "total": 88,
+          "unheard": 3,
+          "unheard_count": 3
+        }
+      ],
+      "scenes": [
+        {
+          "count": 412,
+          "display_name": "UK Bass",
+          "id": "uk-bass",
+          "label": "UK Bass",
+          "scene_id": "uk-bass",
+          "total": 412,
+          "unheard": 97,
+          "unheard_count": 97
+        }
+      ]
+    }
+  },
+  "empty": {
+    "parsed": {
+      "cohorts": [],
+      "labels": [],
+      "scenes": []
+    },
+    "send": {
+      "cohorts": [],
+      "labels": [],
+      "scenes": []
+    }
+  },
+  "numeric_id_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "cohorts": [
+        {
+          "cohort": "2026-11-30",
+          "count": 40,
+          "id": "2026-11-30",
+          "label": "2026-11-30",
+          "total": 40,
+          "unheard": 12,
+          "unheard_count": 12
+        }
+      ],
+      "labels": [
+        {
+          "count": 88,
+          "id": "Hyperdub",
+          "label": "Hyperdub",
+          "label_id": 17,
+          "name": "Hyperdub",
+          "total": 88,
+          "unheard": 3,
+          "unheard_count": 3
+        }
+      ],
+      "scenes": [
+        {
+          "count": 412,
+          "display_name": "UK Bass",
+          "id": 7,
+          "label": "UK Bass",
+          "scene_id": "uk-bass",
+          "total": 412,
+          "unheard": 97,
+          "unheard_count": 97
+        }
+      ]
+    }
+  }
+}

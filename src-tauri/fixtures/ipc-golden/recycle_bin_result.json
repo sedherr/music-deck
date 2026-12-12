@@ -1,0 +1,18 @@
+{
+  "full": {
+    "errors": [
+      "in use ✗"
+    ],
+    "skipped": [
+      "D:\\Music\\b.flac"
+    ],
+    "trashed": [
+      "D:\\Incoming\\a.flac"
+    ]
+  },
+  "min": {
+    "errors": [],
+    "skipped": [],
+    "trashed": []
+  }
+}

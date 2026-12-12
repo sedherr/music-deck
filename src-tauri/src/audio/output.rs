@@ -6,15 +6,24 @@
 
 #[cfg(windows)]
 pub use super::wasapi_out::{
-    list_render_devices, pack_int, select_endpoint, select_endpoint_named, unpack_int,
-    AudioDeviceInfo, AudioOutput, Endpoint, OutKind,
+    list_render_devices, pack_int, select_endpoint, select_endpoint_named, unpack_int, AudioOutput,
+    Endpoint, OutKind,
 };
 
 #[cfg(not(windows))]
 pub use super::cpal_out::{
-    list_render_devices, pack_int, select_endpoint, select_endpoint_named, unpack_int,
-    AudioDeviceInfo, AudioOutput, Endpoint, OutKind,
+    list_render_devices, pack_int, select_endpoint, select_endpoint_named, unpack_int, AudioOutput,
+    Endpoint, OutKind,
 };
+
+/// One render device, as `list_audio_devices` reports it. Defined once here (not per backend) so
+/// every OS serialises (and, later, exports to TS) the same shape.
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub is_virtual: bool,
+}
 
 pub fn init_thread() {
     #[cfg(windows)]

@@ -1,0 +1,16 @@
+{
+  "full": {
+    "completed": true,
+    "durationMs": 36000000,
+    "listenedMs": 35999999,
+    "playbackSeq": 9007,
+    "trackId": "sha256:ab12"
+  },
+  "min": {
+    "completed": false,
+    "durationMs": 0,
+    "listenedMs": 0,
+    "playbackSeq": 0,
+    "trackId": "t1"
+  }
+}

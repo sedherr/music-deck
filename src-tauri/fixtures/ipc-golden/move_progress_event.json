@@ -1,0 +1,28 @@
+{
+  "full": {
+    "bytes_done": 4000000000,
+    "bytes_total": 8000000000,
+    "current": 3,
+    "current_file": "D:\\Incoming\\Ça.flac",
+    "failed": 0,
+    "message": "Copying ✓",
+    "moved": 2,
+    "operation_id": "op-1",
+    "phase": "copying",
+    "skipped": 1,
+    "total": 10
+  },
+  "min": {
+    "bytes_done": 0,
+    "bytes_total": 0,
+    "current": 0,
+    "current_file": null,
+    "failed": 0,
+    "message": "",
+    "moved": 0,
+    "operation_id": null,
+    "phase": "scanning",
+    "skipped": 0,
+    "total": 0
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "about": "Shared expectations for the canonical lexical path key: Rust paths::compare_key and TS src/pathKey.ts. cargo test runs the rows for its own OS; node --test runs every row. Add a row here whenever either side changes.",
+  "rows": [
+    { "os": "windows", "input": "D:\\Music\\Artist\\01 Track.flac", "key": "d:/music/artist/01 track.flac" },
+    { "os": "windows", "input": "d:/Music/Artist/01 Track.FLAC", "key": "d:/music/artist/01 track.flac" },
+    { "os": "windows", "input": "\\\\?\\D:\\Music\\a.flac", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "  D:\\Music\\a.flac  ", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "D:\\Music\\.\\x\\..\\a.flac", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "D:\\Music\\\\a.flac", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "D:\\Music\\", "key": "d:/music" },
+    { "os": "windows", "input": "D:\\", "key": "d:" },
+    { "os": "windows", "input": "\\\\NAS\\Share\\A.flac", "key": "//nas/share/a.flac" },
+    { "os": "windows", "input": "\\\\?\\UNC\\NAS\\Share\\A.flac", "key": "//nas/share/a.flac" },
+    { "os": "windows", "input": "//NAS/Share/sub/../A.flac", "key": "//nas/share/a.flac" },
+    { "os": "windows", "input": "file:///D:/Music/a%20b.flac", "key": "d:/music/a b.flac" },
+    { "os": "windows", "input": "file:///D:/%C3%89toile/x.flac", "key": "d:/étoile/x.flac" },
+    { "os": "windows", "input": "D:\\Music\\Étoile\\Ça.flac", "key": "d:/music/étoile/ça.flac" },
+    { "os": "windows", "input": "D:\\MUSIC\\ÄÖÜ ÑANDÚ.flac", "key": "d:/music/äöü ñandú.flac" },
+    { "os": "windows", "input": "\\\\?\\D:\\Music\\Sub\\..\\a.flac", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "\\\\?\\d:\\Music\\\\.\\a.flac", "key": "d:/music/a.flac" },
+    { "os": "windows", "input": "\\\\?\\UNC\\NAS\\Share\\x\\..\\A.flac", "key": "//nas/share/a.flac" },
+    { "os": "windows", "input": "file://NAS/Share/Track.flac", "key": "//nas/share/track.flac" },
+    { "os": "windows", "input": "file://localhost/D:/Music/a.flac", "key": "d:/music/a.flac" },
+    { "os": "posix", "input": "file://localhost/home/u/A.flac", "key": "/home/u/A.flac" },
+    { "os": "posix", "input": "/home/u/Music/A.flac", "key": "/home/u/Music/A.flac" },
+    { "os": "posix", "input": "/home/u/Music/", "key": "/home/u/Music" },
+    { "os": "posix", "input": "/home/u/./x/../A.flac", "key": "/home/u/A.flac" },
+    { "os": "posix", "input": "file:///home/u/a%20b.flac", "key": "/home/u/a b.flac" },
+    { "os": "posix", "input": "/home/u/Étoile.flac", "key": "/home/u/Étoile.flac" }
+  ]
+}

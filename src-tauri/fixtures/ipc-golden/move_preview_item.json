@@ -1,0 +1,24 @@
+{
+  "full": {
+    "catalog_match": "sha256:ab12",
+    "catalog_match_detail": "same audio",
+    "destination": "D:\\Music\\Björk\\Début\\cover.jpg",
+    "existing_codec": "flac",
+    "existing_path": "D:\\Music\\Björk\\Début\\cover.jpg",
+    "is_companion": true,
+    "reason": "Ça ✓",
+    "same_volume": true,
+    "size_bytes": 4000000000,
+    "source": "\\\\?\\D:\\Incoming\\Étoile\\cover.jpg",
+    "status": "duplicate"
+  },
+  "min": {
+    "destination": "D:\\Music\\A\\a.flac",
+    "is_companion": false,
+    "reason": null,
+    "same_volume": false,
+    "size_bytes": 0,
+    "source": "D:\\Incoming\\a.flac",
+    "status": "ready"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "full": {
+    "can_auto_install": true,
+    "current_version": "0.5.7",
+    "latest_version": "0.6.0",
+    "note": "portable build",
+    "release_notes": "* Ça ✓\n* 漢字",
+    "release_url": "https://github.com/x/releases/tag/v0.6.0",
+    "update_available": true
+  },
+  "min": {
+    "can_auto_install": false,
+    "current_version": "0.5.7",
+    "latest_version": null,
+    "note": null,
+    "release_notes": null,
+    "release_url": null,
+    "update_available": false
+  }
+}

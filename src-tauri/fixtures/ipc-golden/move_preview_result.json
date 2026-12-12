@@ -1,0 +1,67 @@
+{
+  "free_bytes_u64_max": {
+    "blocked_count": 0,
+    "conflict_count": 0,
+    "destination_root": "D:\\Music",
+    "duplicate_count": 0,
+    "free_bytes": 9007199254740991,
+    "items": [],
+    "ready_count": 1,
+    "required_bytes": 0,
+    "same_volume": false,
+    "template": "{artist}/{album}/{track_num} - {title}",
+    "total_bytes": 0,
+    "upgrade_count": 0
+  },
+  "full": {
+    "blocked_count": 0,
+    "conflict_count": 0,
+    "destination_root": "D:\\Music",
+    "duplicate_count": 1,
+    "free_bytes": 500000000000,
+    "items": [
+      {
+        "destination": "D:\\Music\\A\\a.flac",
+        "is_companion": false,
+        "reason": null,
+        "same_volume": false,
+        "size_bytes": 0,
+        "source": "D:\\Incoming\\a.flac",
+        "status": "ready"
+      },
+      {
+        "catalog_match": "sha256:ab12",
+        "catalog_match_detail": "same audio",
+        "destination": "D:\\Music\\Björk\\Début\\cover.jpg",
+        "existing_codec": "flac",
+        "existing_path": "D:\\Music\\Björk\\Début\\cover.jpg",
+        "is_companion": true,
+        "reason": "Ça ✓",
+        "same_volume": true,
+        "size_bytes": 4000000000,
+        "source": "\\\\?\\D:\\Incoming\\Étoile\\cover.jpg",
+        "status": "duplicate"
+      }
+    ],
+    "ready_count": 1,
+    "required_bytes": 8000000000,
+    "same_volume": true,
+    "space_warning": "Only 500 GB free",
+    "template": "{artist}/{album}/{track_num} - {title}",
+    "total_bytes": 8000000000,
+    "upgrade_count": 2
+  },
+  "min": {
+    "blocked_count": 0,
+    "conflict_count": 0,
+    "destination_root": "D:\\Music",
+    "duplicate_count": 0,
+    "items": [],
+    "ready_count": 1,
+    "required_bytes": 0,
+    "same_volume": false,
+    "template": "{artist}/{album}/{track_num} - {title}",
+    "total_bytes": 0,
+    "upgrade_count": 0
+  }
+}

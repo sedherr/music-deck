@@ -13,14 +13,14 @@ pub struct Telemetry {
     pub journal_mode: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct OmakasePick {
     pub session_id: String,
     pub track_id: String,
     pub prior_score: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct StagedRouletteItem {
     pub item_id: String,
     pub track_id: String,
@@ -32,7 +32,7 @@ pub struct StagedRouletteItem {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct RecentPlayItem {
     pub track_id: String,
     pub started_at: String,
@@ -49,7 +49,7 @@ pub struct PlayBehaviorStat {
     pub completion_sum: f64,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct ScoutItem {
     pub item_id: String,
     pub source: String,
@@ -67,7 +67,7 @@ pub struct ScoutItem {
     pub dismissed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct WantlistItem {
     pub want_id: String,
     pub artist: String,
@@ -83,7 +83,7 @@ pub struct WantlistItem {
     pub acquired_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct ScoutMute {
     pub kind: String,
     pub name_norm: String,
@@ -298,11 +298,6 @@ impl Telemetry {
         &mut self.conn
     }
 
-    #[allow(dead_code)]
-    pub fn begin_play(&self, track_id: &str, listen_mode: &str, omakase: Option<&str>) -> Result<String, String> {
-        self.begin_play_with_ratio(track_id, listen_mode, 1.0, omakase)
-    }
-
     pub fn begin_play_with_ratio(
         &self,
         track_id: &str,
@@ -372,7 +367,7 @@ impl Telemetry {
                     started_at: r.get(1)?,
                     listen_mode: r.get(2)?,
                     listened_ms: r.get(3)?,
-                    completion_ratio: r.get(4)?,
+                    completion_ratio: crate::db::v_f64(r.get_ref(4)?).unwrap_or(0.0),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -679,7 +674,7 @@ impl Telemetry {
                     external_url: r.get(8)?,
                     preview_url: r.get(9)?,
                     seed_reason: r.get(10)?,
-                    score: r.get(11)?,
+                    score: crate::db::v_f64(r.get_ref(11)?).unwrap_or(0.0),
                     fetched_at: r.get(12)?,
                     dismissed_at: r.get(13)?,
                 })
@@ -825,6 +820,7 @@ impl Telemetry {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn append_playlist_tracks(
         &self,
         playlist_id: &str,
@@ -855,6 +851,7 @@ impl Telemetry {
         Ok(inserted)
     }
 
+    #[cfg(test)]
     pub fn list_playlist_additions(&self) -> Result<HashMap<String, Vec<(String, String)>>, String> {
         let mut st = self
             .conn

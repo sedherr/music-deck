@@ -1,0 +1,26 @@
+{
+  "full": {
+    "applied": 10,
+    "changed_paths": [
+      "D:\\Incoming\\Ça.flac"
+    ],
+    "errors": [
+      "verify failed ✗"
+    ],
+    "failed": 1,
+    "halted": true,
+    "operation_id": "op-1",
+    "skipped": 1,
+    "undo_available": true
+  },
+  "min": {
+    "applied": 0,
+    "changed_paths": [],
+    "errors": [],
+    "failed": 0,
+    "halted": false,
+    "operation_id": "",
+    "skipped": 0,
+    "undo_available": false
+  }
+}

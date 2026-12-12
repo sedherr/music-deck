@@ -16,7 +16,7 @@ pub const RADIO_PITCH_MAX: f32 = 16.0;
 pub const TARGET_LUFS: f32 = -14.0;
 pub const LIMITER_CEILING_LINEAR: f32 = 0.865; // -1.26 dBTP
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct RadioParams {
     pub station: String,
@@ -30,6 +30,19 @@ pub struct RadioParams {
     pub unheard_ratio: f32,
     pub bumper_mode: String, // "off" | "cuts" | "occasional"
     pub auto_chop: bool,
+}
+
+impl RadioParams {
+    /// Non-finite tuning values (JSON can carry `1e40`, which is `inf` as an `f32`) fall back to
+    /// the defaults, so they never reach the planner, the engine or the echoed radio state.
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        self.screw_bias_pct = super::finite_or(self.screw_bias_pct, d.screw_bias_pct);
+        self.arc_drift = super::finite_or(self.arc_drift, d.arc_drift);
+        self.anchor_gravity = super::finite_or(self.anchor_gravity, d.anchor_gravity);
+        self.unheard_ratio = super::finite_or(self.unheard_ratio, d.unheard_ratio);
+        self
+    }
 }
 
 impl Default for RadioParams {
@@ -54,11 +67,66 @@ fn default_blend() -> String {
     "blend".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A radio deck. On the wire `"A"` / `"B"`; anything else is rejected (it used to mean deck A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub enum DeckId {
+    #[default]
+    A,
+    B,
+}
+
+impl DeckId {
+    /// The engine's internal slot (`'A'` / `'B'`); anything but `'B'` is A, as before.
+    pub fn from_slot(slot: char) -> Self {
+        if slot == 'B' { DeckId::B } else { DeckId::A }
+    }
+}
+
+/// Loudness assumed for a track with no measurement (same fallback as the Rust planner).
+const UNMEASURED_LUFS: f32 = -14.0;
+
+/// `music-core` fills some arc-item fields with `row.get(...)`, so they can be `null`. A `null`
+/// reads as the field's fallback instead of failing the item, which used to drop the whole core arc.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn null_as_unmeasured_lufs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(UNMEASURED_LUFS))
+}
+
+/// A usable tempo: finite and positive, at most 1000 BPM. Anything else (0, negative, corrupt
+/// huge values) would divide by zero in the planner or overflow `effective_bpm` to `null` on the
+/// wire, so such rows are left out of planning.
+pub(crate) fn sane_bpm(bpm: f64) -> bool {
+    (1.0..=1000.0).contains(&bpm) // false for NaN and ±inf
+}
+
+/// Reads a `music-core` plan-arc response. `Ok(None)` when it has no usable arc (absent or empty);
+/// `Err` when items are there but don't match `RadioArcItem` (a contract break worth logging).
+pub fn parse_core_arc(v: &serde_json::Value) -> Result<Option<(String, Vec<RadioArcItem>)>, String> {
+    let Some(arc) = v.get("arc") else { return Ok(None) };
+    let mut items: Vec<RadioArcItem> = serde_json::from_value(arc.clone()).map_err(|e| format!("music-core arc rejected: {e}"))?;
+    // A tempo outside sane_bpm can't be mixed; drop the item rather than guess at its beat grid.
+    items.retain(|it| sane_bpm(it.bpm) && sane_bpm(it.effective_bpm));
+    for it in &mut items {
+        // f32 fields: a large number from core is `inf` here (W4).
+        it.pitch_pct = super::finite_or(it.pitch_pct, 0.0).clamp(RADIO_PITCH_MIN, RADIO_PITCH_MAX);
+        it.lufs_integrated = super::finite_or(it.lufs_integrated, UNMEASURED_LUFS);
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let planner = v.get("planner").and_then(|x| x.as_str()).unwrap_or("clap_beam").to_string();
+    Ok(Some((planner, items)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct RadioArcItem {
     pub track_id: String,
     pub title: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub artist: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub album: String,
     pub bpm: f64,
     pub pitch_pct: f32,
@@ -70,6 +138,7 @@ pub struct RadioArcItem {
     pub fold_mode: String,
     pub cue_in_ms: u64,
     pub cue_out_ms: u64,
+    #[serde(deserialize_with = "null_as_unmeasured_lufs")]
     pub lufs_integrated: f32,
     pub is_5star: bool,
     pub is_unheard: bool,
@@ -78,7 +147,7 @@ pub struct RadioArcItem {
     pub transition_style: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct RadioPlayedItem {
     pub track_id: String,
     pub title: String,
@@ -90,7 +159,7 @@ pub struct RadioPlayedItem {
     pub is_5star: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct RadioDeckSnapshot {
     pub track_id: Option<String>,
     pub title: String,
@@ -113,7 +182,7 @@ pub struct RadioDeckSnapshot {
     pub next_chop_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ts_rs::TS)]
 pub struct RadioStatePayload {
     pub active: bool,
     pub playing: bool,
@@ -121,7 +190,7 @@ pub struct RadioStatePayload {
     pub params: RadioParams,
     pub deck_a: RadioDeckSnapshot,
     pub deck_b: RadioDeckSnapshot,
-    pub active_deck: String, // "A" | "B"
+    pub active_deck: DeckId,
     pub auto_mix: bool,
     pub chop_active: bool,
     pub chop_pattern: Option<String>,
@@ -137,23 +206,29 @@ pub struct RadioStatePayload {
     pub played: Vec<RadioPlayedItem>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ts_rs::TS)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RadioDeckAction {
-    SetPitch { deck: String, pitch_pct: f32 },
-    ToggleHalfTime { deck: String },
+    SetPitch { deck: DeckId, pitch_pct: f32 },
+    ToggleHalfTime { deck: DeckId },
     ToggleHoldA,
-    ToggleHold { deck: String },
+    ToggleHold { deck: DeckId },
     SetCrossfader { value: f32 },
     SetAutoMix { enabled: bool },
     SetAutoChop { enabled: bool },
-    SeekDeck { deck: String, position_ms: u64 },
-    SetBassOwner { deck: String },
-    TriggerChop { beats: Option<f32> },
+    SeekDeck { deck: DeckId, position_ms: u64 },
+    SetBassOwner { deck: DeckId },
+    TriggerChop {
+        #[ts(optional = nullable)]
+        beats: Option<f32>,
+    },
     DropNext,
     RerollB,
     RerollCued,
-    DislikeCut { track_id: Option<String> },
+    DislikeCut {
+        #[ts(optional = nullable)]
+        track_id: Option<String>,
+    },
     EjectQueue { index: usize },
 }
 
@@ -309,7 +384,7 @@ pub fn plan_arc_sqlite(
         .filter(|r| {
             !banned_ids.contains(&r.id)
                 && r.nearest_neg_pole_sim.unwrap_or(0.0) <= 0.78
-                && r.bpm.is_some()
+                && r.bpm.is_some_and(sane_bpm)
                 && r.camelot_key.is_some()
                 && r.duration_ms >= 45_000
         })

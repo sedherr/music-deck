@@ -923,24 +923,6 @@ kbd {
   border-color: var(--accent);
 }
 
-.status-save-crate {
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--hairline);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 11px;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.status-save-crate:hover {
-  background: var(--control);
-  color: var(--text);
-  border-color: var(--active-border);
-}
-
 .crate-popover {
   position: fixed;
   z-index: 70;
@@ -968,6 +950,21 @@ kbd {
   color: var(--text);
 }
 
+.crate-criteria {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.crate-criteria-empty {
+  color: var(--text-3);
+}
+
+.crate-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .crate-field {
   display: flex;
   flex-direction: column;
@@ -977,6 +974,9 @@ kbd {
 }
 
 .crate-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--hairline);
@@ -993,7 +993,7 @@ kbd {
 
 .crate-rule-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -1184,12 +1184,6 @@ kbd {
   outline-offset: -1px;
 }
 
-.lib-status-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .status-sort-reset {
   border-color: var(--accent, #60a5fa);
   color: var(--text-1);
@@ -1197,14 +1191,6 @@ kbd {
 
 .status-sort-save {
   border-color: var(--active-border);
-}
-
-/* "11 tracks in browser · Add to …" while browsing beside a playlist */
-.status-browser-add {
-  border-color: var(--accent);
-  max-width: 420px;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* read-only Properties modal */
@@ -4966,6 +4952,69 @@ input[type="range"].rd-slider:focus-visible {
   color: var(--text);
 }
 
+.settings-seg-btn.is-pending {
+  border-style: dashed;
+  border-color: var(--gold);
+  color: var(--text);
+}
+
+.settings-mode-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--hairline));
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.settings-mode-switch-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Standalone mode with a music-core library configured (src/modeMismatch.ts). */
+.mode-mismatch {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 80vw;
+  padding: 8px 10px 8px 14px;
+  background: #0f0f0f;
+  border: 1px solid var(--gold);
+  border-radius: 4px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.5);
+  font-size: 12px;
+}
+
+.mode-mismatch-switch {
+  color: var(--gold);
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.mode-mismatch-switch:hover,
+.mode-mismatch-close:hover {
+  background: rgb(255 255 255 / 0.08);
+}
+
+.mode-mismatch-close {
+  color: var(--text-2);
+  padding: 0 6px;
+  font-size: 15px;
+  line-height: 1;
+}
+
 .settings-kv-row {
   display: flex;
   justify-content: space-between;
@@ -5908,7 +5957,7 @@ input[type="range"].rd-slider:focus-visible {
 }
 .tagger-cand {
   display: grid;
-  grid-template-columns: 34px 62px 1fr;
+  grid-template-columns: 44px 84px 1fr;
   grid-template-rows: auto auto;
   column-gap: 8px;
   align-items: center;
@@ -5928,6 +5977,16 @@ input[type="range"].rd-slider:focus-visible {
   grid-row: span 2;
   font-weight: 600;
   text-align: right;
+  line-height: 1.1;
+}
+.tagger-score small {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 400;
+  opacity: 0.6;
+}
+.tagger-legend {
+  margin: 2px 0 6px;
 }
 .tagger-src {
   grid-row: span 2;

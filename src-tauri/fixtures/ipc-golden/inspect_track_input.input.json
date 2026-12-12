@@ -1,0 +1,36 @@
+{
+  "empty": {
+    "parsed": "InspectTrackInput { track_id: None, locator: None, cue_locator: None }",
+    "send": {}
+  },
+  "full": {
+    "parsed": "InspectTrackInput { track_id: Some(\"t1\"), locator: Some(\"a.cue\"), cue_locator: Some(\"cue://a.cue#2\") }",
+    "send": {
+      "cue_locator": "cue://a.cue#2",
+      "locator": "a.cue",
+      "track_id": "t1"
+    }
+  },
+  "locator_nulls": {
+    "parsed": "InspectTrackInput { track_id: None, locator: Some(\"D:\\\\Music\\\\a.flac\"), cue_locator: None }",
+    "send": {
+      "cue_locator": null,
+      "locator": "D:\\Music\\a.flac",
+      "track_id": null
+    }
+  },
+  "track_id_only": {
+    "parsed": "InspectTrackInput { track_id: Some(\"sha256:ab12\"), locator: None, cue_locator: None }",
+    "send": {
+      "track_id": "sha256:ab12"
+    }
+  },
+  "wrong_type_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "track_id": 7
+    }
+  }
+}

@@ -8,6 +8,7 @@ mod core_client;
 mod db;
 mod file_ops;
 mod hotkeys;
+mod ipc_events;
 mod os_shell;
 mod paths;
 mod scout;
@@ -16,10 +17,15 @@ mod tagger;
 mod verify;
 #[cfg(test)]
 mod invariants_test;
+#[cfg(test)]
+mod ipc_bindings;
+#[cfg(test)]
+mod ipc_golden;
 
 use std::sync::{mpsc, Arc};
 
-use tauri::{Emitter, Manager};
+use ipc_events::EmitEvent;
+use tauri::Manager;
 
 use commands::AppState;
 
@@ -83,7 +89,7 @@ fn main() {
             }
             if let Some(payload) = shell_menu::parse_cli_open_args_with_cwd(&args, Some(cwd.as_str())) {
                 let seq = ingress_cb.push(payload);
-                let _ = app.emit("shell://inbox-updated", seq);
+                app.emit_event(crate::ipc_events::SHELL_INBOX_UPDATED, &seq);
             }
         }))
         .plugin(tauri_plugin_dialog::init())

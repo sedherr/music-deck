@@ -1,0 +1,100 @@
+{
+  "full": {
+    "entries": [
+      {
+        "added_at": "2026-12-11T10:00:00.5+01:00",
+        "cue_locator": "cue://album.cue#3",
+        "display_name": "Ça 漢字 🎧",
+        "entry_id": "e2",
+        "locator": "\\\\?\\D:\\Music\\Étoile\\album.cue",
+        "ordinal": 17,
+        "resolution": "catalog",
+        "track_id": "sha256:ab12"
+      }
+    ],
+    "extra_tracks": [
+      {
+        "album": "",
+        "album_artist": null,
+        "artist": "",
+        "atlas_id": null,
+        "atlas_uv": null,
+        "bit_depth": null,
+        "bpm": null,
+        "catalog_number": null,
+        "channels": null,
+        "codec": null,
+        "creator": null,
+        "cue_end_sample": null,
+        "cue_start_sample": null,
+        "discogs_release_id": null,
+        "dr": null,
+        "duration_ms": null,
+        "genre": null,
+        "id": "t1",
+        "label": null,
+        "moniker": null,
+        "musical_key": null,
+        "nearest_neg_pole_sim": null,
+        "path": "D:\\Music\\a.flac",
+        "play_count": 0,
+        "rating": null,
+        "release_id": null,
+        "rg_track_gain": null,
+        "rg_track_peak": null,
+        "sample_rate": null,
+        "scene": null,
+        "script_variants_json": null,
+        "taste_prior": null,
+        "title": "",
+        "track_no": null,
+        "year": null
+      }
+    ],
+    "inserted_count": 3,
+    "inserted_entry_ids": [
+      "e-7",
+      "e-8",
+      "e-9"
+    ],
+    "moved_count": 4,
+    "operation_id": "op-1",
+    "playlist_id": "p1",
+    "removed_count": 2,
+    "revision": 12,
+    "skipped_count": 1,
+    "summary": {
+      "capabilities": {
+        "can_append": true,
+        "can_delete": true,
+        "can_hide": true,
+        "can_remove": true,
+        "can_rename": true,
+        "can_reorder": true,
+        "can_reset": true
+      },
+      "hidden": true,
+      "id": "fb2k:Late Night Screw",
+      "item_count": 18087,
+      "mode": "live_import",
+      "name": "Late Night Screw ✓",
+      "revision": 9007,
+      "source_kind": "fb2k",
+      "source_status": "source_changed",
+      "unresolved_count": 3
+    }
+  },
+  "min": {
+    "entries": [],
+    "extra_tracks": [],
+    "inserted_count": 0,
+    "inserted_entry_ids": [],
+    "moved_count": 0,
+    "operation_id": null,
+    "playlist_id": "p1",
+    "removed_count": 0,
+    "revision": 0,
+    "skipped_count": 0,
+    "summary": null
+  }
+}

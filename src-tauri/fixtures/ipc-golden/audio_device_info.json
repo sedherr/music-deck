@@ -1,0 +1,12 @@
+{
+  "full": {
+    "is_default": true,
+    "is_virtual": true,
+    "name": "Speakers (Realtek®)"
+  },
+  "min": {
+    "is_default": false,
+    "is_virtual": false,
+    "name": ""
+  }
+}

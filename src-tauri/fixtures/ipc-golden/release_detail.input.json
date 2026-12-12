@@ -1,0 +1,96 @@
+{
+  "roundtrip_full": {
+    "parsed": {
+      "artist": "Björk",
+      "catalog_no": "TPLP 31",
+      "date": "1993-07-05",
+      "disc_total": 2,
+      "genre": "Electronic",
+      "id": "mbid-1",
+      "label": "One Little Indian",
+      "release_group_id": "rg-1",
+      "source": "musicbrainz",
+      "style": "Trip Hop",
+      "title": "Début",
+      "tracks": [
+        {
+          "artist": null,
+          "disc": 1,
+          "length_ms": null,
+          "position": 1,
+          "recording_id": null,
+          "title": "Human Behaviour"
+        },
+        {
+          "artist": "Björk",
+          "disc": 2,
+          "length_ms": 36000000,
+          "position": 12,
+          "recording_id": "rec-1",
+          "title": "Ça 🎧"
+        }
+      ]
+    },
+    "send": {
+      "artist": "Björk",
+      "catalog_no": "TPLP 31",
+      "date": "1993-07-05",
+      "disc_total": 2,
+      "genre": "Electronic",
+      "id": "mbid-1",
+      "label": "One Little Indian",
+      "release_group_id": "rg-1",
+      "source": "musicbrainz",
+      "style": "Trip Hop",
+      "title": "Début",
+      "tracks": [
+        {
+          "artist": null,
+          "disc": 1,
+          "length_ms": null,
+          "position": 1,
+          "recording_id": null,
+          "title": "Human Behaviour"
+        },
+        {
+          "artist": "Björk",
+          "disc": 2,
+          "length_ms": 36000000,
+          "position": 12,
+          "recording_id": "rec-1",
+          "title": "Ça 🎧"
+        }
+      ]
+    }
+  },
+  "roundtrip_min": {
+    "parsed": {
+      "artist": "",
+      "catalog_no": null,
+      "date": null,
+      "disc_total": 0,
+      "genre": null,
+      "id": "1",
+      "label": null,
+      "release_group_id": null,
+      "source": "discogs",
+      "style": null,
+      "title": "",
+      "tracks": []
+    },
+    "send": {
+      "artist": "",
+      "catalog_no": null,
+      "date": null,
+      "disc_total": 0,
+      "genre": null,
+      "id": "1",
+      "label": null,
+      "release_group_id": null,
+      "source": "discogs",
+      "style": null,
+      "title": "",
+      "tracks": []
+    }
+  }
+}

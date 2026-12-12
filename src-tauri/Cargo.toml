@@ -41,6 +41,7 @@ url = "2"
 # OS credential store for the Discogs token (Windows Credential Manager / macOS Keychain /
 # Secret Service). Never stored in config.json.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"
@@ -64,6 +65,10 @@ windows = { version = "0.58", features = [
 cpal = "0.15"
 libc = "0.2"
 souvlaki = "0.7"
+
+# Dependencies build without debug info to keep target/ small; our own crate keeps full debug info.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3

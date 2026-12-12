@@ -28,9 +28,7 @@ import {
   type ActionId,
 } from "../keymap";
 import {
-  codecLabel,
   enqueueAfterCurrent,
-  fmtRate,
   installAvailableUpdate,
   loadLibrary,
   playFrom,
@@ -42,14 +40,15 @@ import {
   setRowHeight,
   setSurpriseScope,
   store,
-  toast,
-  toastAction,
+  saveConfigPatch as saveConfigPatchToDisk,
 } from "../store";
+import { toast, toastAction } from "../toast";
+import { acknowledgeStandalone } from "../modeMismatch";
+import { codecLabel, fmtRate } from "../format";
+import { esc } from "../html";
+import { pathKey, samePath } from "../pathKey";
 
 export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -67,6 +66,8 @@ export class SettingsController {
   private dialog: HTMLDialogElement;
   private hotkeyDialog: HTMLDialogElement;
   private activeTab: SettingsTab = "audio";
+  /** Mode the user clicked but hasn't confirmed yet: a stray click on the toggle only previews. */
+  private pendingMode: AppConfig["mode"] | null = null;
   private lastDiag: Diagnostics | null = null;
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
@@ -381,16 +382,17 @@ export class SettingsController {
     selectedBytes: number;
   }> {
     const rootNorm = mp.destination_root.replace(/[\\/]+$/, "");
-    const rootLower = rootNorm.toLowerCase();
+    const rootKey = pathKey(rootNorm);
     const map = new Map<string, { label: string; items: MovePreviewItem[] }>();
     for (const it of mp.items) {
       const lastSep = Math.max(it.destination.lastIndexOf("\\"), it.destination.lastIndexOf("/"));
       const dir = lastSep >= 0 ? it.destination.slice(0, lastSep) : mp.destination_root;
-      const key = dir.toLowerCase();
+      const key = pathKey(dir);
       let grp = map.get(key);
       if (!grp) {
         let rel = dir;
-        if (dir.toLowerCase().startsWith(rootLower)) {
+        // Slice the raw string only when its own prefix is the root (same raw form on both sides).
+        if (key.startsWith(`${rootKey}/`) && pathKey(dir.slice(0, rootNorm.length)) === rootKey) {
           rel = dir.slice(rootNorm.length).replace(/^[\\/]+/, "");
         }
         grp = { label: rel || dir, items: [] };
@@ -440,24 +442,9 @@ export class SettingsController {
   }
 
   private async saveConfigPatch(patch: Partial<AppConfig>): Promise<boolean> {
-    const base: AppConfig = store.appConfig?.config ?? {
-      version: 1,
-      mode: "standalone",
-      library_folders: [],
-      external_index_root: null,
-      core_url: null,
-      core_dir: null,
-      stems_root: null,
-      packs_root: null,
-      ableton_path: null,
-      global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
-      check_updates: true,
-      onboarding_completed: true,
-    };
+    // Saves on top of the config as it is now (never stale, never guessed defaults); see store.ts.
     try {
-      const next = await api.saveAppConfig({ ...base, ...patch });
-      store.appConfig = next;
-      store.emit("config");
+      await saveConfigPatchToDisk(patch);
       return true;
     } catch (e) {
       toast(`Could not save settings: ${e}`, "error");
@@ -475,6 +462,7 @@ export class SettingsController {
 
   async open(tab: SettingsTab = this.activeTab, trigger?: HTMLElement | null) {
     this.activeTab = tab;
+    this.pendingMode = null;
     this.syncTabs();
     this.renderBody();
     if (!this.dialog.open) {
@@ -524,6 +512,7 @@ export class SettingsController {
   private selectTab(tab: SettingsTab) {
     this.stopRecording();
     this.activeTab = tab;
+    this.pendingMode = null;
     this.syncTabs();
     this.renderBody();
     void this.loadTabData(tab);
@@ -1091,7 +1080,7 @@ export class SettingsController {
       try {
         const picked = await api.pickMusicFolder();
         if (!picked) return;
-        const nextFolders = folders.some((f) => f.toLowerCase() === picked.toLowerCase())
+        const nextFolders = folders.some((f) => samePath(f, picked))
           ? folders
           : [...folders, picked];
         const ok = await this.saveConfigPatch({ library_folders: nextFolders, onboarding_completed: true });
@@ -1566,6 +1555,25 @@ export class SettingsController {
     });
   }
 
+  /** Inline step shown after clicking the inactive mode: says what changes, then switches on request. */
+  private modeSwitchCard(): string {
+    const target = this.pendingMode;
+    if (!target || target === (store.appConfig?.config.mode ?? "standalone")) return "";
+    const label = target === "standalone" ? "Standalone" : "AI Engine";
+    const what =
+      target === "standalone"
+        ? "Plays folders you add here directly. Your music-core library, history and AI features won't show."
+        : "Uses music-core's library, history and AI features. Folders added for Standalone won't show.";
+    return `
+        <div class="settings-mode-switch" role="group" aria-label="Switch mode">
+          <span>${esc(what)}</span>
+          <div class="settings-mode-switch-actions">
+            <button type="button" class="settings-btn" id="set-mode-cancel">Cancel</button>
+            <button type="button" class="settings-btn settings-btn-primary" id="set-mode-confirm">Use ${esc(label)}</button>
+          </div>
+        </div>`;
+  }
+
   private renderCore(body: HTMLElement) {
     const cfg = store.appConfig?.config;
     const isExt = cfg?.mode === "external_core";
@@ -1635,9 +1643,10 @@ export class SettingsController {
       <div class="settings-section">
         <h3>Library &amp; AI Mode</h3>
         <div class="settings-seg">
-          <button type="button" class="settings-seg-btn${!isExt ? " is-active" : ""}" data-mode="standalone">Standalone Player (No Python)</button>
-          <button type="button" class="settings-seg-btn${isExt ? " is-active" : ""}" data-mode="external_core">AI Engine (music-core)</button>
+          <button type="button" class="settings-seg-btn${!isExt ? " is-active" : ""}${this.pendingMode === "standalone" ? " is-pending" : ""}" data-mode="standalone">Standalone Player (No Python)</button>
+          <button type="button" class="settings-seg-btn${isExt ? " is-active" : ""}${this.pendingMode === "external_core" ? " is-pending" : ""}" data-mode="external_core">AI Engine (music-core)</button>
         </div>
+        ${this.modeSwitchCard()}
 
         <div class="settings-info-card">
           <div class="settings-kv-row"><span class="muted">AI Engine Status</span><span>${esc(statusText)}</span></div>
@@ -1781,18 +1790,38 @@ export class SettingsController {
     });
 
     body.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const mode = btn.dataset.mode === "external_core" ? "external_core" : "standalone";
-        const ok = await this.saveConfigPatch({ mode });
-        if (ok) {
-          toast(mode === "external_core" ? "Switched to AI Engine (music-core) mode" : "Switched to Standalone mode");
-          try {
-            await loadLibrary();
-          } catch {
-            /* catalog may not be scanned yet */
-          }
-        }
+        const current = store.appConfig?.config.mode ?? "standalone";
+        // The toggle only previews; switching takes the explicit button in the card below.
+        this.pendingMode = mode === current ? null : mode;
+        this.renderBody();
       });
+    });
+
+    body.querySelector("#set-mode-cancel")?.addEventListener("click", () => {
+      this.pendingMode = null;
+      this.renderBody();
+    });
+
+    body.querySelector<HTMLButtonElement>("#set-mode-confirm")?.addEventListener("click", async (ev) => {
+      const mode = this.pendingMode;
+      if (!mode) return;
+      (ev.currentTarget as HTMLButtonElement).disabled = true;
+      // A deliberate switch to Standalone must not trigger the "switch back" notice (no local
+      // catalog exists until the first scan).
+      if (mode === "standalone") acknowledgeStandalone();
+      const ok = await this.saveConfigPatch({ mode });
+      this.pendingMode = null;
+      this.renderBody();
+      if (ok) {
+        toast(mode === "external_core" ? "Switched to AI Engine (music-core) mode" : "Switched to Standalone mode");
+        try {
+          await loadLibrary();
+        } catch {
+          /* catalog may not be scanned yet */
+        }
+      }
     });
 
     body.querySelector("#set-pick-ext")?.addEventListener("click", async () => {

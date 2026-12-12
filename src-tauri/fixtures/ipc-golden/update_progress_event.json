@@ -1,0 +1,12 @@
+{
+  "full": {
+    "downloaded": 120000000,
+    "stage": "installing",
+    "total": 120000000
+  },
+  "min": {
+    "downloaded": 0,
+    "stage": "downloading",
+    "total": null
+  }
+}

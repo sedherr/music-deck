@@ -9,11 +9,8 @@ import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom"
 import { icons } from "./icons";
 import { formatChord, keymap } from "./keymap";
 import {
-  codecLabel,
   dispatchMediaKey,
   enqueueAfterCurrent,
-  fmtRate,
-  fmtTime,
   initStoreEvents,
   initSessionPersistence,
   loadSavedSession,
@@ -30,12 +27,11 @@ import {
   seekTo,
   store,
   surpriseMe,
-  toast,
-  toastAction,
   togglePlay,
-  triggerLastUndo,
   refreshCoreHealth,
 } from "./store";
+import { toast, toastAction, triggerLastUndo } from "./toast";
+import { codecLabel, fmtRate, fmtTime } from "./format";
 import { GalaxyView } from "./views/GalaxyView";
 import { LibraryView } from "./views/LibraryView";
 import { OnboardingModal } from "./views/OnboardingModal";
@@ -44,10 +40,10 @@ import { SampleJarView } from "./views/SampleJarView";
 import { ScoutView } from "./views/ScoutView";
 import { SettingsController } from "./views/SettingsDialog";
 import { mountTier2Gate } from "./views/Tier2Gate";
+import { esc } from "./html";
+import { isModeMismatch, mountModeMismatchNotice } from "./modeMismatch";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 // ---------------------------------------------------------------------------- markup
 
@@ -1435,6 +1431,7 @@ async function boot() {
   document.documentElement.style.setProperty("--row-h", `${store.rowHeight}px`);
   initStoreEvents();
   const cfgPayload = await loadAppConfig();
+  mountModeMismatchNotice();
 
   // Boot-time WebView cache hygiene: clear transient caches when app version upgrades.
   if (cfgPayload?.app_version) {
@@ -1497,6 +1494,8 @@ async function boot() {
     store.emit("scan");
     if (prog.phase === "done") {
       toast(prog.message);
+      // The scan may have just created the local catalog: refresh catalog_exists (mode notice).
+      void loadAppConfig();
     } else if (prog.phase === "error") {
       toast(`Library scan error: ${prog.message}`, "error");
     }
@@ -1541,7 +1540,7 @@ async function boot() {
     } catch (e) {
       if (cfgPayload?.config.mode === "standalone" && cfgPayload.config.library_folders.length > 0) {
         void api.startLibraryScan().catch(() => {});
-      } else {
+      } else if (!isModeMismatch(cfgPayload)) {
         toast(`Catalog unavailable: ${e}`, "error");
       }
     }

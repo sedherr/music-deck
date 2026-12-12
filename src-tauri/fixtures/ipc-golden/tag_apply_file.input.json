@@ -1,0 +1,41 @@
+{
+  "empty_set": {
+    "parsed": {
+      "path": "a.flac",
+      "set": {}
+    },
+    "send": {
+      "path": "a.flac",
+      "set": {}
+    }
+  },
+  "fields": {
+    "parsed": {
+      "path": "D:\\Incoming\\Ça.flac",
+      "set": {
+        "album_artist": "Björk",
+        "musicbrainz_release_id": "mbid-1",
+        "track_number": "12"
+      }
+    },
+    "send": {
+      "path": "D:\\Incoming\\Ça.flac",
+      "set": {
+        "album_artist": "Björk",
+        "musicbrainz_release_id": "mbid-1",
+        "track_number": "12"
+      }
+    }
+  },
+  "unknown_field_rejected": {
+    "parsed": {
+      "rejected": true
+    },
+    "send": {
+      "path": "a.flac",
+      "set": {
+        "albumArtist": "x"
+      }
+    }
+  }
+}

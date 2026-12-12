@@ -1,0 +1,18 @@
+{
+  "full": {
+    "artist": "Björk",
+    "omakaseSession": "om-1",
+    "outputMode": "32f DJ",
+    "playbackSeq": 9007,
+    "title": "Ça 🎧",
+    "trackId": "sha256:ab12"
+  },
+  "min": {
+    "artist": null,
+    "omakaseSession": null,
+    "outputMode": "Shared",
+    "playbackSeq": 0,
+    "title": null,
+    "trackId": "t1"
+  }
+}

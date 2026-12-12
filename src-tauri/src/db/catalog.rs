@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{quote_ident, v_f64, v_i64, v_json, v_str};
 use crate::paths;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Track {
     pub id: String,
     pub path: String,
@@ -82,7 +82,43 @@ pub struct RadioCatalogRow {
     pub binge_cohort: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One radio crate (a scene or label). Built here as the offline fallback, and also parsed from
+/// `music-core` `GET /v1/radio/crates`, whose extra fields (`scene_id`, `total`, `unheard`, …) pass
+/// through unchanged in `extra` but stay out of the TS type: the UI reads only the typed fields.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCrate {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    /// Sent by `music-core` for every crate; the offline fallback has it only for cohorts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unheard_count: Option<i64>,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// A binge-cohort crate: both producers always send `unheard_count`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCohortCrate {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    pub unheard_count: i64,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// `list_radio_crates`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct RadioCrates {
+    pub scenes: Vec<RadioCrate>,
+    pub labels: Vec<RadioCrate>,
+    pub cohorts: Vec<RadioCohortCrate>,
+}
+
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct UmapPoint {
     pub id: String,
     pub x: f32,
@@ -474,7 +510,7 @@ impl Catalog {
             let path = v_str(r.get_ref(0).map_err(|e| e.to_string())?);
             let id = v_str(r.get_ref(1).map_err(|e| e.to_string())?);
             if let (Some(path), Some(id)) = (path, id) {
-                out.insert(normalize_key(&path), id);
+                out.insert(paths::compare_key(&path), id);
             }
         }
         Ok(out)
@@ -525,10 +561,6 @@ pub fn tagger_index_rows(conn: &Connection, schema: &Schema) -> Result<Vec<Tagge
     Ok(out)
 }
 
-pub fn normalize_key(p: &str) -> String {
-    let stripped = p.trim().strip_prefix("file://").unwrap_or(p.trim());
-    paths::display_path(&paths::to_unc_path(stripped).to_string_lossy()).to_lowercase()
-}
 
 fn rows_json(conn: &Connection, sql: &str) -> Result<Vec<Value>, String> {
     let mut st = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -545,6 +577,11 @@ fn rows_json(conn: &Connection, sql: &str) -> Result<Vec<Value>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// Linear peak from true-peak dBTP; `None` when a corrupt value overflows (W4).
+pub(crate) fn peak_from_dbtp(dbtp: f64) -> Option<f64> {
+    Some(10_f64.powf(dbtp / 20.0)).filter(|p| p.is_finite())
+}
+
 fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let s = |i: usize| -> rusqlite::Result<Option<String>> { Ok(v_str(r.get_ref(i)?)) };
     let n = |i: usize| -> rusqlite::Result<Option<i64>> { Ok(v_i64(r.get_ref(i)?)) };
@@ -557,9 +594,9 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     });
     let artist = s(3)?.unwrap_or_default();
     let uv = s(28)?.and_then(|j| serde_json::from_str::<Vec<f64>>(&j).ok()).and_then(|v| {
-        (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+        (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| [v[0], v[1], v[2], v[3]])
     });
-        let rg_track_peak = f(22)?.map(|dbtp| 10_f64.powf(dbtp / 20.0));
+        let rg_track_peak = f(22)?.and_then(peak_from_dbtp);
         Ok(Track {
             id: s(0)?.unwrap_or_default(),
             path,
@@ -730,7 +767,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
             Ok(Some(ids))
         }
 
-        pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<Value, String> {
+        pub fn list_radio_crates(&self, play_counts: &HashMap<String, i64>) -> Result<RadioCrates, String> {
             let mut scenes = Vec::new();
             if self.schema.tables.contains_key("track_scenes") {
                 let mut st = self.conn.prepare(
@@ -738,11 +775,13 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                      FROM scenes sc JOIN track_scenes ts ON ts.scene_id = sc.scene_id
                      GROUP BY sc.scene_id HAVING c >= 15 ORDER BY c DESC"
                 ).map_err(|e| e.to_string())?;
-                for row in st.query_map([], |r| Ok(serde_json::json!({
-                    "id": r.get::<_, String>(0)?,
-                    "label": r.get::<_, String>(1)?,
-                    "count": r.get::<_, i64>(2)?,
-                }))).map_err(|e| e.to_string())?.flatten() {
+                for row in st.query_map([], |r| Ok(RadioCrate {
+                    id: r.get::<_, String>(0)?,
+                    label: r.get::<_, String>(1)?,
+                    count: r.get::<_, i64>(2)?,
+                    unheard_count: None,
+                    extra: Default::default(),
+                })).map_err(|e| e.to_string())?.flatten() {
                     scenes.push(row);
                 }
             }
@@ -756,7 +795,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                 ).map_err(|e| e.to_string())?;
                 for row in st.query_map([], |r| {
                     let name: String = r.get(0)?;
-                    Ok(serde_json::json!({ "id": name, "label": name, "count": r.get::<_, i64>(1)? }))
+                    Ok(RadioCrate { id: name.clone(), label: name, count: r.get::<_, i64>(1)?, unheard_count: None, extra: Default::default() })
                 }).map_err(|e| e.to_string())?.flatten() {
                     labels.push(row);
                 }
@@ -777,10 +816,10 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
                 let mut list: Vec<_> = counts.into_iter().collect();
                 list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
                 for (c, (tot, unh)) in list.into_iter().take(24) {
-                    cohorts.push(serde_json::json!({ "id": c, "label": c, "count": tot, "unheard_count": unh }));
+                    cohorts.push(RadioCohortCrate { id: c.clone(), label: c, count: tot, unheard_count: unh, extra: Default::default() });
                 }
             }
-            Ok(serde_json::json!({ "scenes": scenes, "labels": labels, "cohorts": cohorts }))
+            Ok(RadioCrates { scenes, labels, cohorts })
         }
 
         pub fn bar_window_for_position(&self, track_id: &str, pos_ms: u64, bars: u32) -> (i64, i64) {

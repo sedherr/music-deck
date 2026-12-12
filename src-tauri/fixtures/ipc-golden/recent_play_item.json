@@ -1,0 +1,16 @@
+{
+  "full": {
+    "completion_ratio": 0.875,
+    "listen_mode": "radio",
+    "listened_ms": 36000000,
+    "started_at": "2026-12-11T10:00:00.123+01:00",
+    "track_id": "ext:9f86d081"
+  },
+  "min": {
+    "completion_ratio": 0.0,
+    "listen_mode": "",
+    "listened_ms": 0,
+    "started_at": "2026-12-11T10:00:00Z",
+    "track_id": "t1"
+  }
+}

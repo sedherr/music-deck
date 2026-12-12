@@ -136,7 +136,7 @@ fn open_target_native(target: &str) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 pub struct RecycleBinResult {
     pub trashed: Vec<String>,
     pub skipped: Vec<String>,
@@ -150,6 +150,7 @@ pub struct RecycleBinResult {
 ///   all configured `library_folders`, device namespaces, and symlinks/junctions into read-only roots).
 /// - Refuses root drives or filesystem roots.
 /// - Never invokes `cmd /C` or permanent deletion (`rm`).
+/// `catalog_paths` holds `paths::compare_key`s.
 pub fn move_to_recycle_bin(paths: &[String], catalog_paths: &std::collections::HashSet<String>) -> Result<RecycleBinResult, String> {
     let mut trashed = Vec::new();
     let mut skipped = Vec::new();
@@ -162,7 +163,7 @@ pub fn move_to_recycle_bin(paths: &[String], catalog_paths: &std::collections::H
         }
         let verified = match crate::paths::assert_writable(trimmed) {
             Ok(p) => p,
-            Err(_) if catalog_paths.contains(trimmed) => crate::paths::to_unc_path(trimmed),
+            Err(_) if catalog_paths.contains(&crate::paths::compare_key(trimmed)) => crate::paths::to_unc_path(trimmed),
             Err(e) => {
                 errors.push(format!("{trimmed}: {e}"));
                 continue;

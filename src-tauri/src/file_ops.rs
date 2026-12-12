@@ -35,13 +35,14 @@ const AUDIO_EXTS: &[&str] = &[
 
 const COMPANION_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "cue", "log", "lrc", "txt", "nfo"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovePreviewItem {
     pub source: String,
     pub destination: String,
     pub is_companion: bool,
     pub size_bytes: u64,
     /// `"ready"` | `"conflict"` | `"blocked"` | `"error"`
+    #[ts(type = "\"ready\" | \"conflict\" | \"blocked\" | \"error\"")]
     pub status: String,
     pub reason: Option<String>,
     /// Advisory-only catalog match (`"duplicate"` | `"upgrade"`). Never auto-skips on metadata.
@@ -58,7 +59,16 @@ pub struct MovePreviewItem {
     pub same_volume: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Largest integer a JS `number` holds exactly (`Number.MAX_SAFE_INTEGER`).
+pub const JS_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Some mounts (no quota) report `u64::MAX` free bytes, which JS rounds to a different number.
+/// Clamp on the wire only; Rust keeps the real value for its own checks (ipc-types-plan W3).
+fn js_safe_bytes<S: serde::Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&v.map(|b| b.min(JS_MAX_SAFE_INTEGER)), s)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovePreviewResult {
     pub destination_root: String,
     pub template: String,
@@ -72,7 +82,7 @@ pub struct MovePreviewResult {
     pub upgrade_count: usize,
     pub total_bytes: u64,
     /// Free bytes available to this user on the destination volume (`None` if unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "js_safe_bytes")]
     pub free_bytes: Option<u64>,
     /// True when every ready source sits on the destination volume. Moves stage-copy one file
     /// at a time and delete the source after verifying, so only the largest file needs headroom.
@@ -348,23 +358,26 @@ impl CatalogDuplicateIndex {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MovedPair {
     pub from: String,
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct ApprovedMovePair {
     pub source: String,
     pub destination: String,
     #[serde(default)]
+    // Input-only: the UI may omit it (serde defaults to false).
+    #[ts(as = "Option<bool>", optional)]
     pub is_companion: bool,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub expected_size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MoveExecuteResult {
     pub undo_available: bool,
     pub operation_id: String,
@@ -379,7 +392,7 @@ pub struct MoveExecuteResult {
     pub recovery_needed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct MoveProgress {
     /// `"planning"` | `"moving"` | `"pruning"` | `"undoing"` | `"done"` | `"cancelled"` | `"error"`
     pub phase: String,
@@ -706,7 +719,10 @@ fn collect_input_files_promoting(
             continue;
         }
         if unc.is_file() {
-            let key = paths::display_path(&unc.to_string_lossy()).to_lowercase();
+            // Inputs dedup by compare_key: case-distinct files on a case-sensitive POSIX volume
+            // are both kept. Destination sets below stay case-folded (fail safe on case-insensitive
+            // volumes: a false "duplicate target" refuses, a missed one could overwrite).
+            let key = paths::compare_key(&unc.to_string_lossy());
             if seen.insert(key) {
                 if is_ext_in(&unc, AUDIO_EXTS) {
                     if let (Some(parent), Some(name)) =
@@ -730,7 +746,7 @@ fn collect_input_files_promoting(
                     continue;
                 }
                 let p = entry.into_path();
-                let key = paths::display_path(&p.to_string_lossy()).to_lowercase();
+                let key = paths::compare_key(&p.to_string_lossy());
                 if !seen.insert(key) {
                     continue;
                 }
@@ -777,7 +793,7 @@ fn collect_input_files_promoting(
             continue;
         }
         for p in folder_companions {
-            let key = paths::display_path(&p.to_string_lossy()).to_lowercase();
+            let key = paths::compare_key(&p.to_string_lossy());
             if seen.insert(key) {
                 companions.push(p);
             }
@@ -849,7 +865,9 @@ fn parse_cue_same_folder_files(cue_path: &Path) -> CueParseOutcome {
     }
 }
 
-/// Computes a dry-run preview of moving `sources` into a validated `ingest_root` using `template`.
+/// Computes a dry-run preview of moving `sources` into a validated `ingest_root` using `template`
+/// (no catalog badges). Test-only: the app always previews with the catalog.
+#[cfg(test)]
 pub fn preview_move(
     sources: &[String],
     ingest_root: &str,
@@ -1259,6 +1277,7 @@ fn publish_no_replace(stage_unc: &Path, dst_unc: &Path) -> Result<(), String> {
 /// Copies `src_unc` to an operation-owned exclusive staging file in `dst_unc.parent()`,
 /// verifies byte length + `blake3`, `sync_all`s, and publishes atomically without replace.
 /// On any failure before publish, removes ONLY the owned staging file.
+#[cfg(test)]
 fn stage_verify_and_publish(
     src_unc: &Path,
     dst_unc: &Path,
@@ -1417,31 +1436,9 @@ fn short_file_label(path: &str) -> String {
         .to_string()
 }
 
-/// Executes a failsafe, journaled move into the validated `ingest_root`.
-#[allow(dead_code)]
-pub fn execute_move(
-    sources: &[String],
-    ingest_root: &str,
-    template: &str,
-) -> Result<MoveExecuteResult, String> {
-    let journal_dir = paths::move_journals_dir();
-    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, |_| {})
-}
-
-#[allow(dead_code)]
-pub fn execute_move_with_progress<F>(
-    sources: &[String],
-    ingest_root: &str,
-    template: &str,
-    on_progress: F,
-) -> Result<MoveExecuteResult, String>
-where
-    F: FnMut(MoveProgress),
-{
-    let journal_dir = paths::move_journals_dir();
-    execute_move_with_journal_dir_progress(sources, ingest_root, template, &journal_dir, on_progress)
-}
-
+/// Test fixture: preview + execute every `ready` item in one call. Production goes through
+/// `execute_approved_move_with_progress` with the pairs the user approved in the preview.
+#[cfg(test)]
 pub fn execute_move_with_journal_dir(
     sources: &[String],
     ingest_root: &str,
@@ -1451,6 +1448,7 @@ pub fn execute_move_with_journal_dir(
     execute_move_with_journal_dir_progress(sources, ingest_root, template, journal_dir, |_| {})
 }
 
+#[cfg(test)]
 pub fn execute_move_with_journal_dir_progress<F>(
     sources: &[String],
     ingest_root: &str,
@@ -1563,8 +1561,8 @@ where
     for pair in approved_pairs {
         let from_disp = paths::display_path(&pair.source);
         let to_disp = paths::display_path(&pair.destination);
-        let src_key = from_disp.to_lowercase();
-        let dst_key = to_disp.to_lowercase();
+        let src_key = paths::compare_key(&from_disp);
+        let dst_key = to_disp.to_lowercase(); // case-folded on every OS: see collect_input_files_promoting
         let src_unc = paths::to_unc_path(&from_disp);
         let dst_unc = paths::to_unc_path(&to_disp);
 
@@ -1971,15 +1969,9 @@ where
     })
 }
 
-/// Reverses a previous `execute_move` operation strictly by its server-issued `operation_id`.
+/// Reverses a previous move operation strictly by its server-issued `operation_id`.
 /// Verifies recorded `blake3` + byte length before restoring each file and prunes only
 /// verified operation-created directories.
-#[allow(dead_code)]
-pub fn undo_move_by_id(operation_id: &str) -> Result<MoveExecuteResult, String> {
-    let journal_dir = paths::move_journals_dir();
-    undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, |_| {})
-}
-
 pub fn undo_move_by_id_with_progress<F>(
     operation_id: &str,
     on_progress: F,
@@ -1991,6 +1983,7 @@ where
     undo_move_by_id_with_journal_dir_progress(operation_id, &journal_dir, on_progress)
 }
 
+#[cfg(test)]
 pub fn undo_move_by_id_with_journal_dir(
     operation_id: &str,
     journal_dir: &Path,

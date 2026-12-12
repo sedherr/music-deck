@@ -226,3 +226,11 @@ export const uiPrefs = persistJson<UiPrefs>("music-deck:ui:v1", {
   galaxyAudition: true,
   restoreSession: true,
 });
+
+/** Creates an element with an optional class and attributes. */
+export const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", attrs: Record<string, string> = {}) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+};

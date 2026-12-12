@@ -1,0 +1,165 @@
+{
+  "empty": {
+    "parsed": {
+      "ableton_path": null,
+      "check_updates": true,
+      "context_menu_enabled": false,
+      "core_bearer_token": null,
+      "core_dir": null,
+      "core_tailscale_enabled": false,
+      "core_tailscale_ip": null,
+      "core_url": null,
+      "external_index_root": null,
+      "global_hotkeys": {
+        "next": "F11",
+        "previous": "F9",
+        "toggle": "F10"
+      },
+      "incoming_folders": [],
+      "ingest_root": null,
+      "library_folders": [],
+      "mode": "standalone",
+      "move_template": "{artist}/{album}/{track_num} - {title}",
+      "move_to_library_enabled": false,
+      "onboarding_completed": false,
+      "packs_root": null,
+      "stems_root": null,
+      "version": 1
+    },
+    "send": {}
+  },
+  "full_roundtrip": {
+    "parsed": {
+      "ableton_path": "C:\\Ableton\\Live.exe",
+      "check_updates": false,
+      "context_menu_enabled": true,
+      "core_bearer_token": "tok",
+      "core_dir": "C:\\core",
+      "core_tailscale_enabled": true,
+      "core_tailscale_ip": "100.64.0.1",
+      "core_url": "http://127.0.0.1:8765",
+      "external_index_root": "D:\\Music_Index",
+      "global_hotkeys": {
+        "next": "F11",
+        "previous": "F9",
+        "radio": "Ctrl+Alt+R",
+        "toggle": "F10"
+      },
+      "incoming_folders": [
+        "D:\\Incoming"
+      ],
+      "ingest_root": "D:\\Ingest",
+      "library_folders": [
+        "D:\\Music",
+        "\\\\nas\\share\\Música"
+      ],
+      "mode": "external_core",
+      "move_template": "{artist}/{year} - {album}/{track_num} {title}",
+      "move_to_library_enabled": true,
+      "onboarding_completed": true,
+      "packs_root": "D:\\Packs",
+      "stems_root": "D:\\Stems",
+      "version": 1
+    },
+    "send": {
+      "ableton_path": "C:\\Ableton\\Live.exe",
+      "check_updates": false,
+      "context_menu_enabled": true,
+      "core_bearer_token": "tok",
+      "core_dir": "C:\\core",
+      "core_tailscale_enabled": true,
+      "core_tailscale_ip": "100.64.0.1",
+      "core_url": "http://127.0.0.1:8765",
+      "external_index_root": "D:\\Music_Index",
+      "global_hotkeys": {
+        "next": "F11",
+        "previous": "F9",
+        "radio": "Ctrl+Alt+R",
+        "toggle": "F10"
+      },
+      "incoming_folders": [
+        "D:\\Incoming"
+      ],
+      "ingest_root": "D:\\Ingest",
+      "library_folders": [
+        "D:\\Music",
+        "\\\\nas\\share\\Música"
+      ],
+      "mode": "external_core",
+      "move_template": "{artist}/{year} - {album}/{track_num} {title}",
+      "move_to_library_enabled": true,
+      "onboarding_completed": true,
+      "packs_root": "D:\\Packs",
+      "stems_root": "D:\\Stems",
+      "version": 1
+    }
+  },
+  "partial": {
+    "parsed": {
+      "ableton_path": null,
+      "check_updates": true,
+      "context_menu_enabled": false,
+      "core_bearer_token": null,
+      "core_dir": null,
+      "core_tailscale_enabled": false,
+      "core_tailscale_ip": null,
+      "core_url": null,
+      "external_index_root": null,
+      "global_hotkeys": {
+        "next": "F11",
+        "previous": "F9",
+        "toggle": "F10"
+      },
+      "incoming_folders": [],
+      "ingest_root": null,
+      "library_folders": [
+        "D:\\Music"
+      ],
+      "mode": "standalone",
+      "move_template": "{artist}/{album}/{track_num} - {title}",
+      "move_to_library_enabled": false,
+      "onboarding_completed": true,
+      "packs_root": null,
+      "stems_root": null,
+      "version": 1
+    },
+    "send": {
+      "library_folders": [
+        "D:\\Music"
+      ],
+      "onboarding_completed": true
+    }
+  },
+  "unknown_field_ignored": {
+    "parsed": {
+      "ableton_path": null,
+      "check_updates": false,
+      "context_menu_enabled": false,
+      "core_bearer_token": null,
+      "core_dir": null,
+      "core_tailscale_enabled": false,
+      "core_tailscale_ip": null,
+      "core_url": null,
+      "external_index_root": null,
+      "global_hotkeys": {
+        "next": "F11",
+        "previous": "F9",
+        "toggle": "F10"
+      },
+      "incoming_folders": [],
+      "ingest_root": null,
+      "library_folders": [],
+      "mode": "standalone",
+      "move_template": "{artist}/{album}/{track_num} - {title}",
+      "move_to_library_enabled": false,
+      "onboarding_completed": false,
+      "packs_root": null,
+      "stems_root": null,
+      "version": 1
+    },
+    "send": {
+      "check_updates": false,
+      "future_field": 1
+    }
+  }
+}

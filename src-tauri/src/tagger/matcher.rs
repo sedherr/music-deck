@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 /// One release-level search hit from MusicBrainz or Discogs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 pub struct ReleaseCandidate {
     /// `"musicbrainz"` | `"discogs"`
+    #[ts(type = "\"musicbrainz\" | \"discogs\"")]
     pub source: String,
     pub id: String,
     pub title: String,
@@ -21,7 +22,7 @@ pub struct ReleaseCandidate {
 }
 
 /// One track of a fetched release.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 pub struct ReleaseTrack {
     pub disc: u32,
     pub position: u32,
@@ -33,8 +34,9 @@ pub struct ReleaseTrack {
 }
 
 /// A full release with its tracklist.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 pub struct ReleaseDetail {
+    #[ts(type = "\"musicbrainz\" | \"discogs\"")]
     pub source: String,
     pub id: String,
     pub title: String,

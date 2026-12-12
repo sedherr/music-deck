@@ -3,13 +3,12 @@
 import { api, type Track } from "../api";
 import { drawCover } from "../covers";
 import { createLatestRunner, escapeStack, uiPrefs } from "../dom";
-import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store, toast } from "../store";
+import { enqueueAfterCurrent, playFrom, startRadioFromTrack, startRadioWithCrate, store } from "../store";
+import { toast } from "../toast";
 import { buildGalaxyDataset, type GalaxyDataset, type GalaxyPalette, type StarNode } from "../galaxy/data";
 import { buildLandmarks, projectLandmarks, type Landmark, type LandmarkMode } from "../galaxy/landmarks";
 import { GalaxyRenderer } from "../galaxy/renderer";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { esc } from "../html";
 
 export class GalaxyView {
   readonly el = document.createElement("section");

@@ -3,10 +3,9 @@
 import { api, type RadioCrates, type RadioDeckSnapshot, type RadioParams, type RadioStatePayload } from "../api";
 import { drawCover } from "../covers";
 import { bindPointerScrub, isEditableTarget } from "../dom";
-import { store, toast } from "../store";
-
-const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+import { store } from "../store";
+import { toast } from "../toast";
+import { esc } from "../html";
 
 const PRESETS: { id: string; label: string; screw: number; drift: number; gravity: number; unheard: number; autoChop: boolean }[] = [
   { id: "blend", label: "Blend", screw: 0, drift: 0.35, gravity: 0.70, unheard: 0.25, autoChop: false },
@@ -363,7 +362,7 @@ export class RadioView {
     const known = new Set<string>(["none"]);
     const groups: string[] = [];
     if (c) {
-      const grp = (label: string, type: string, items: { id: string; label: string; count: number; unheard_count?: number }[]) => {
+      const grp = (label: string, type: string, items: { id: string; label: string; count: number; unheard_count?: number | null }[]) => {
         if (!items.length) return;
         groups.push(
           `<optgroup label="${esc(label)}">${items

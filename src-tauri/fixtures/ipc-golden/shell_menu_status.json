@@ -1,0 +1,14 @@
+{
+  "full": {
+    "detail": "HKCU ✓",
+    "enabled": true,
+    "platform": "windows",
+    "supported": true
+  },
+  "min": {
+    "detail": "",
+    "enabled": false,
+    "platform": "linux",
+    "supported": false
+  }
+}

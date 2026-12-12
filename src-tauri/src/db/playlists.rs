@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{normalize_key, Track};
+use super::catalog::Track;
+use crate::paths::compare_key;
 use super::telemetry::Telemetry;
 
 pub fn fb2k_playlist_dir() -> Option<PathBuf> {
@@ -50,7 +51,7 @@ pub struct SourcePlaylist {
     pub entries: Vec<RawImportEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistCapabilities {
     pub can_reorder: bool,
     pub can_append: bool,
@@ -61,7 +62,7 @@ pub struct PlaylistCapabilities {
     pub can_reset: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistSummary {
     pub id: String,
     pub name: String,
@@ -75,7 +76,7 @@ pub struct PlaylistSummary {
     pub capabilities: PlaylistCapabilities,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistEntry {
     pub entry_id: String,
     pub ordinal: i64,
@@ -87,31 +88,35 @@ pub struct PlaylistEntry {
     pub added_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct PlaylistDetail {
     pub summary: PlaylistSummary,
     pub entries: Vec<PlaylistEntry>,
     pub extra_tracks: Vec<Track>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlaylistItemInput {
     pub locator: String,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub cue_locator: Option<String>,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub track_id_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PlaylistMutationOp {
     Append {
         items: Vec<PlaylistItemInput>,
         #[serde(default)]
+        #[ts(optional = nullable)]
         skip_existing: Option<bool>,
         /// Insert the new entries before this entry (a paste at the focused row); `None` appends.
         #[serde(default)]
+        #[ts(optional = nullable)]
         before_entry_id: Option<String>,
     },
     Remove {
@@ -152,7 +157,7 @@ struct StoredMutationReceipt {
     inserted_entry_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct PlaylistMutationResult {
     pub playlist_id: String,
     pub revision: i64,
@@ -408,7 +413,7 @@ pub fn discover_sources_from(fb2k_dir: Option<&Path>, library_folders: &[String]
             if entries.is_empty() {
                 continue;
             }
-            let source_key = normalize_key(&p.to_string_lossy());
+            let source_key = compare_key(&p.to_string_lossy());
             if !seen_keys.insert(("m3u".to_string(), source_key.clone())) {
                 continue;
             }
@@ -635,7 +640,7 @@ fn resolve_stored_items(
     let mut unresolved = 0usize;
 
     for row in items {
-        let norm = normalize_key(&row.locator);
+        let norm = compare_key(&row.locator);
         let (track_id, resolution) = if row.cue_locator.is_some() {
             // For CUE splits, prefer explicit catalog hint if present so distinct CUE tracks
             // sharing one audio file don't collapse to the same track_id.
@@ -780,7 +785,7 @@ fn count_unresolved_fast(items: &[StoredItemRow], path_index: &HashMap<String, S
             {
                 return false;
             }
-            if path_index.contains_key(&normalize_key(&row.locator)) {
+            if path_index.contains_key(&compare_key(&row.locator)) {
                 return false;
             }
             let stripped = row.locator.trim().strip_prefix("file://").unwrap_or(row.locator.trim());
@@ -1256,7 +1261,7 @@ pub fn mutate_playlist(
                     let mut existing_keys: HashSet<(String, Option<String>)> = if skip_dup {
                         cur_items
                             .iter()
-                            .map(|r| (normalize_key(&r.locator), r.cue_locator.clone()))
+                            .map(|r| (compare_key(&r.locator), r.cue_locator.clone()))
                             .collect()
                     } else {
                         HashSet::new()
@@ -1268,7 +1273,7 @@ pub fn mutate_playlist(
                             skipped_count += 1;
                             continue;
                         }
-                        let key = (normalize_key(loc), item.cue_locator.clone());
+                        let key = (compare_key(loc), item.cue_locator.clone());
                         if skip_dup && !existing_keys.insert(key) {
                             skipped_count += 1;
                             continue;
@@ -1688,7 +1693,7 @@ pub fn relink_moved_locators(
     }
     let mut map: HashMap<String, String> = HashMap::with_capacity(moved_pairs.len());
     for (from, to) in moved_pairs {
-        let key = normalize_key(from);
+        let key = compare_key(from);
         let dest = crate::paths::display_path(to);
         if !key.is_empty() && !dest.is_empty() {
             map.insert(key, dest);
@@ -1722,7 +1727,7 @@ pub fn relink_moved_locators(
             .prepare("UPDATE playlist_items SET locator = ?1, track_id_hint = ?2 WHERE entry_id = ?3")
             .map_err(|e| e.to_string())?;
         for (entry_id, playlist_id, locator, hint) in rows {
-            let key = normalize_key(&locator);
+            let key = compare_key(&locator);
             if let Some(new_loc) = map.get(&key) {
                 let next_hint: Option<String> = match hint {
                     Some(h) if h.starts_with("ext:") => None,

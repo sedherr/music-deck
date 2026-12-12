@@ -23,10 +23,6 @@ export function atlasBitmapMip(atlasId: number, mip: 0 | 1 | 2 = 0): Promise<Ima
   return p;
 }
 
-export function atlasBitmap(atlasId: number): Promise<ImageBitmap | null> {
-  return atlasBitmapMip(atlasId, 0);
-}
-
 function placeholder(ctx: CanvasRenderingContext2D, w: number, h: number, t: Track | null, hidden: boolean) {
   ctx.fillStyle = "#2b2b2b";
   ctx.fillRect(0, 0, w, h);
