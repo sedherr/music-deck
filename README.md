@@ -39,6 +39,16 @@ Connect `music-core` any time in **Settings → AI Engine & Studio** (CUDA, Appl
 5. **Confirm.** Files are copied, verified (BLAKE3), published without ever overwriting an existing file, and only then removed from the downloads folder; emptied download folders are cleaned up. Playlists that pointed at the old locations are relinked.
 6. **Undo Last Move** is offered right after a move (in the toast and in the Move panel) until you start another move. It puts every moved file back under its original name and folder — but only if the file is unchanged since the move — reverts relinked playlist entries, and refreshes Incoming. Journals live in `<index_root>/move_journals`.
 
+## Building playlists: browser, search & clipboard
+
+The **Genre → Artist → Album** browser above the track list always shows your **whole library**, whatever the list below is showing.
+
+- **Library open:** picking in the browser filters the track list, as before.
+- **A playlist open:** the playlist stays put while you browse. Pick an artist or album, then press **Enter** (or double-click, or use the *Add to "…"* chip in the status bar), right-click → **Add to "…"**, or drag it onto the playlist (dropped at a row, or onto any playlist in the rail).
+- **Type to jump:** with a browser column focused, type a name ("tel", "dlm") to jump to it; one letter pressed repeatedly cycles through that letter. Spacing, symbols, accents and full-width letters are ignored, so "telepath" finds `t e l e p a t h テレパシー能力者`.
+- **Clipboard:** **Ctrl+C** copies the selected tracks (or the browser's picks), **Ctrl+X** cuts them from the open playlist, **Ctrl+V** pastes after the focused row of the open playlist. Each paste is one Undo.
+- **Ctrl+K search** lists **Artists** and **Albums** before tracks; choosing one shows it in the browser without leaving your playlist. Type a description instead of a name ("warm dub techno with vinyl crackle") and, with `music-core` connected, the sound matches are listed first.
+
 ## Find Tags (auto-tagger)
 
 Right-click tracks → **Find Tags…** (or **Incoming → Find Tags…**). Pick a release, review the per-file *current → proposed* diff, untick anything you disagree with, **Apply**. Undo restores the previous tags (unless a file was retagged elsewhere since).

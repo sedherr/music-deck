@@ -2,6 +2,7 @@
 // view host, and the bottom player bar. All audio is owned by the Rust engine.
 
 import { api, on, type ResolvedShellOpen, type SearchHit, type Track } from "./api";
+import { buildSearchIndex, prefersSoundSearch, searchLibrary, type AlbumHit, type ArtistHit, type SearchIndex } from "./browse";
 import { explorerOrder } from "./playlistOps";
 import { drawCover } from "./covers";
 import { bindPointerScrub, escapeStack, isEditableTarget, uiPrefs } from "./dom";
@@ -63,7 +64,7 @@ app.innerHTML = `
   <div class="search" role="search">
     <span class="search-icon">${icons.search}</span>
     <input id="search-input" type="search" autocomplete="off" spellcheck="false"
-      placeholder="Search tracks, artists, albums — or describe a sound…"
+      placeholder="Find an artist, album or track — or describe a sound…"
       role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list" aria-label="Unified search" />
     <kbd class="search-kbd">Ctrl K</kbd>
     <div id="search-results" class="search-results" role="listbox" aria-label="Search results" hidden></div>
@@ -324,58 +325,37 @@ tabs.forEach((t, i) => {
 
 const searchInput = $<HTMLInputElement>("#search-input");
 const searchResults = $("#search-results");
-let haystack: string[] = [];
+let searchIndex: SearchIndex | null = null;
 let semanticTimer = 0;
 let semanticSeq = 0;
+let artistHits: ArtistHit[] = [];
+let albumHits: AlbumHit[] = [];
 let localHits: Track[] = [];
+/** The query reads as a description ("dusty jazz loops"): Sounds Similar is listed first. */
+let soundFirst = false;
 let semanticHits: { t: Track; score: number | null }[] = [];
 let semanticState: "idle" | "loading" | "retrying" | "error" = "idle";
 let activeIdx = -1;
 let searchReturnFocus: HTMLElement | null = null;
 
-const norm = (s: string) =>
-  s
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase();
+/** One row of the dropdown, in display order: artists, albums, tracks, then sounds-similar tracks. */
+type SearchEntry = { kind: "artist"; hit: ArtistHit } | { kind: "album"; hit: AlbumHit } | { kind: "track"; t: Track };
 
-function flattenStrings(v: unknown, out: string[]) {
-  if (typeof v === "string") out.push(v);
-  else if (Array.isArray(v)) v.forEach((x) => flattenStrings(x, out));
-  else if (v && typeof v === "object") Object.values(v).forEach((x) => flattenStrings(x, out));
+function rebuildSearchIndex() {
+  searchIndex = buildSearchIndex(store.tracks);
 }
 
-function buildHaystack() {
-  haystack = store.tracks.map((t) => {
-    const parts = [t.title, t.artist, t.album, t.album_artist ?? "", t.moniker ?? "", t.creator ?? "", t.label ?? "", t.genre ?? "", t.scene ?? ""];
-    if (t.script_variants_json) {
-      try {
-        flattenStrings(JSON.parse(t.script_variants_json), parts);
-      } catch {
-        parts.push(t.script_variants_json);
-      }
-    }
-    return norm(parts.join("\u0001"));
-  });
+function resultEntries(): SearchEntry[] {
+  const names: SearchEntry[] = [
+    ...artistHits.map((hit) => ({ kind: "artist" as const, hit })),
+    ...albumHits.map((hit) => ({ kind: "album" as const, hit })),
+  ];
+  const local = localHits.map((t) => ({ kind: "track" as const, t }));
+  const similar = semanticHits.map((s) => ({ kind: "track" as const, t: s.t }));
+  return soundFirst ? [...similar, ...names, ...local] : [...names, ...local, ...similar];
 }
 
-function localSearch(q: string): Track[] {
-  const tokens = norm(q).split(/\s+/).filter(Boolean);
-  if (!tokens.length) return [];
-  const exact: Track[] = [];
-  const rest: Track[] = [];
-  const first = tokens[0];
-  for (let i = 0; i < haystack.length && exact.length + rest.length < 400; i++) {
-    const hs = haystack[i];
-    if (tokens.every((tk) => hs.includes(tk))) {
-      const t = store.tracks[i];
-      (norm(t.title).startsWith(first) || norm(t.artist).startsWith(first) ? exact : rest).push(t);
-    }
-  }
-  return [...exact, ...rest].slice(0, 40);
-}
-
-function resultItems(): Track[] {
+function resultTracks(): Track[] {
   return [...localHits, ...semanticHits.map((s) => s.t)];
 }
 
@@ -388,29 +368,60 @@ function renderResults() {
     return;
   }
   let i = 0;
-  const row = (t: Track, extra = "") => {
-    const blind = t.id === store.nowPlayingId && store.blind;
+  const item = (title: string, sub: string, extra: string, cls = "") => {
     const id = `sr-${i}`;
-    const html = `<div class="sr-item${i === activeIdx ? " active" : ""}" role="option" id="${id}" data-i="${i}" aria-selected="${i === activeIdx}">
-      <span class="sr-title">${blind ? "▒▒▒▒▒▒" : esc(t.title)}</span>
-      <span class="sr-sub">${blind ? "Surprise Me" : esc([t.artist, t.album, t.year].filter(Boolean).join(" · "))}</span>
+    const html = `<div class="sr-item${cls}${i === activeIdx ? " active" : ""}" role="option" id="${id}" data-i="${i}" aria-selected="${i === activeIdx}">
+      <span class="sr-title">${esc(title)}</span>
+      <span class="sr-sub">${esc(sub)}</span>
       <span class="sr-extra">${extra}</span></div>`;
     i++;
     return html;
   };
-  let html = `<div class="sr-section">Library matches <span class="sr-count">${localHits.length}</span></div>`;
-  html += localHits.length ? localHits.map((t) => row(t, fmtTime(t.duration_ms))).join("") : `<div class="sr-empty">No exact matches</div>`;
-  html += `<div class="sr-section">Sounds Similar ${
-    semanticState === "loading"
-      ? '<span class="sr-count">searching…</span>'
-      : semanticState === "retrying"
-        ? '<span class="sr-count">reconnecting…</span>'
-        : `<span class="sr-count">${semanticHits.length}</span>`
-  }</div>`;
-  if (semanticState === "error") html += `<div class="sr-empty">music-core semantic search unavailable</div>`;
-  else if (semanticHits.length) html += semanticHits.map((s) => row(s.t, s.score != null ? s.score.toFixed(3) : "")).join("");
-  else if (semanticState !== "loading" && semanticState !== "retrying") html += `<div class="sr-empty">Type 3+ characters for semantic matches</div>`;
-  html += `<div class="sr-foot"><kbd>Enter</kbd> play · <kbd>Shift</kbd>+<kbd>Enter</kbd> reveal in library · <kbd>Esc</kbd> close</div>`;
+  const row = (t: Track, extra = "") => {
+    const blind = t.id === store.nowPlayingId && store.blind;
+    return item(
+      blind ? "▒▒▒▒▒▒" : t.title,
+      blind ? "Surprise Me" : [t.artist, t.album, t.year].filter(Boolean).join(" · "),
+      extra,
+    );
+  };
+  const plural = (n: number, w: string) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
+  // Render order must match resultEntries(): row ids (sr-N) are handed out as sections render.
+  const sections: (() => string)[] = [];
+  const names = () => {
+    let html = "";
+    if (artistHits.length) {
+      html += `<div class="sr-section">Artists <span class="sr-count">${artistHits.length}</span></div>`;
+      html += artistHits.map((a) => item(a.label, `${plural(a.albums, "album")} · ${plural(a.tracks, "track")}`, "browse", " sr-artist")).join("");
+    }
+    if (albumHits.length) {
+      html += `<div class="sr-section">Albums <span class="sr-count">${albumHits.length}</span></div>`;
+      html += albumHits
+        .map((a) => item(a.label, [a.artist, a.year].filter(Boolean).join(" · "), plural(a.tracks, "track"), " sr-album"))
+        .join("");
+    }
+    html += `<div class="sr-section">Tracks <span class="sr-count">${localHits.length}</span></div>`;
+    html += localHits.length ? localHits.map((t) => row(t, fmtTime(t.duration_ms))).join("") : `<div class="sr-empty">No matching tracks</div>`;
+    return html;
+  };
+  const similar = () => {
+    let html = "";
+    html += `<div class="sr-section">${soundFirst ? "Sounds Like Your Description" : "Sounds Similar"} ${
+      semanticState === "loading"
+        ? '<span class="sr-count">searching…</span>'
+        : semanticState === "retrying"
+          ? '<span class="sr-count">reconnecting…</span>'
+          : `<span class="sr-count">${semanticHits.length}</span>`
+    }</div>`;
+    if (semanticState === "error") html += `<div class="sr-empty">music-core semantic search unavailable</div>`;
+    else if (semanticHits.length) html += semanticHits.map((s) => row(s.t, s.score != null ? s.score.toFixed(3) : "")).join("");
+    else if (semanticState !== "loading" && semanticState !== "retrying") html += `<div class="sr-empty">Type 3+ characters for semantic matches</div>`;
+    return html;
+  };
+  if (soundFirst) sections.push(similar, names);
+  else sections.push(names, similar);
+  let html = sections.map((f) => f()).join("");
+  html += `<div class="sr-foot"><kbd>Enter</kbd> play track · show artist/album in browser · <kbd>Shift</kbd>+<kbd>Enter</kbd> reveal track · <kbd>Esc</kbd> close</div>`;
   searchResults.innerHTML = html;
   searchResults.hidden = false;
   searchInput.setAttribute("aria-expanded", "true");
@@ -430,8 +441,13 @@ function applySemanticHits(hits: SearchHit[]) {
 
 function runSearch() {
   const q = searchInput.value.trim();
-  localHits = localSearch(q);
-  activeIdx = resultItems().length ? 0 : -1;
+  if (!searchIndex) rebuildSearchIndex();
+  const res = searchLibrary(searchIndex!, q);
+  artistHits = res.artists;
+  albumHits = res.albums;
+  localHits = res.tracks;
+  soundFirst = prefersSoundSearch(q, res);
+  activeIdx = resultEntries().length ? 0 : -1;
   clearTimeout(semanticTimer);
   semanticHits = [];
   semanticState = "idle";
@@ -463,21 +479,29 @@ function runSearch() {
           semanticState = "error";
         }
       }
-      if (activeIdx < 0 && resultItems().length) activeIdx = 0;
+      // Sound-first: semantic rows were just prepended, so point the highlight at the best one.
+      if ((activeIdx < 0 || soundFirst) && resultEntries().length) activeIdx = 0;
       renderResults();
     }, 220);
   }
   renderResults();
   if (tabs[1].getAttribute("aria-selected") === "true") {
-    galaxy.setSearchMatches(resultItems().map((t) => t.id), q);
+    galaxy.setSearchMatches(resultTracks().map((t) => t.id), q);
   }
 }
 
 function activate(i: number, reveal: boolean) {
-  const items = resultItems();
-  const t = items[i];
-  if (!t) return;
+  const entry = resultEntries()[i];
+  if (!entry) return;
   closeSearch();
+  if (entry.kind !== "track") {
+    // Artist / album: show it in the Library browser; an open playlist stays on screen.
+    selectTab(tabs[0]);
+    if (entry.kind === "artist") library.browseTo("artist", entry.hit.key);
+    else library.browseTo("album", entry.hit.artistKey, entry.hit.key);
+    return;
+  }
+  const t = entry.t;
   if (reveal) {
     if (tabs[1].getAttribute("aria-selected") === "true") {
       galaxy.focusTrack(t.id, true);
@@ -485,7 +509,10 @@ function activate(i: number, reveal: boolean) {
       selectTab(tabs[0]);
       library.revealTrack(t.id);
     }
-  } else void playFrom(items.map((x) => x.id), i);
+  } else {
+    const tracks = resultTracks();
+    void playFrom(tracks.map((x) => x.id), Math.max(0, tracks.findIndex((x) => x.id === t.id)));
+  }
 }
 
 function focusSearch(trigger?: HTMLElement | null) {
@@ -511,7 +538,7 @@ searchInput.addEventListener("focus", (e) => {
   if (searchInput.value.trim()) renderResults();
 });
 searchInput.addEventListener("keydown", (e) => {
-  const n = resultItems().length;
+  const n = resultEntries().length;
   if (e.key === "ArrowDown" && n) activeIdx = (activeIdx + 1) % n;
   else if (e.key === "ArrowUp" && n) activeIdx = (activeIdx - 1 + n) % n;
   else if (e.key === "Enter") return activate(activeIdx, e.shiftKey);
@@ -1381,7 +1408,7 @@ function scheduleLibraryReload(reason: string) {
 
 store.sub("tracks", () => {
   $("#track-count").textContent = `${store.tracks.length.toLocaleString()} tracks`;
-  buildHaystack();
+  searchIndex = null; // rebuilt lazily on the next search
 });
 
 const shellLifetime = new AbortController();

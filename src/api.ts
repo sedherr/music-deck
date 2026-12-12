@@ -759,7 +759,7 @@ export interface PlaylistItemInput {
 }
 
 export type PlaylistMutationOp =
-  | { op: "append"; items: PlaylistItemInput[]; skip_existing?: boolean }
+  | { op: "append"; items: PlaylistItemInput[]; skip_existing?: boolean; before_entry_id?: string | null }
   | { op: "remove"; entry_ids: string[] }
   | { op: "move"; entry_ids: string[]; before_entry_id: string | null }
   | { op: "permanent_sort"; ordered_entry_ids: string[] }

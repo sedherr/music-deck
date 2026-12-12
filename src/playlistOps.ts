@@ -104,6 +104,8 @@ export function computeAppendSnapPlan(
   rows: readonly { key: string }[],
   resEntries: readonly { entry_id: string }[],
   insertedCount: number,
+  /** Entry ids before the append. Given for an insert mid-list (paste), where the new entries are not the last ones. */
+  priorEntryIds?: ReadonlySet<string>,
 ): AppendSnapPlan {
   if (insertedCount <= 0 || resEntries.length === 0) {
     return {
@@ -114,8 +116,9 @@ export function computeAppendSnapPlan(
       hiddenByFilter: false,
     };
   }
-  const start = Math.max(0, resEntries.length - insertedCount);
-  const newEntryIds = resEntries.slice(start).map((e) => e.entry_id);
+  const newEntryIds = priorEntryIds
+    ? resEntries.filter((e) => !priorEntryIds.has(e.entry_id)).map((e) => e.entry_id)
+    : resEntries.slice(Math.max(0, resEntries.length - insertedCount)).map((e) => e.entry_id);
   const newIdSet = new Set(newEntryIds);
   const visibleIndices: number[] = [];
   for (let i = 0; i < rows.length; i++) {

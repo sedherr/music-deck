@@ -1199,6 +1199,14 @@ kbd {
   border-color: var(--active-border);
 }
 
+/* "11 tracks in browser · Add to …" while browsing beside a playlist */
+.status-browser-add {
+  border-color: var(--accent);
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* read-only Properties modal */
 
 .prop-backdrop {

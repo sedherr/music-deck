@@ -110,6 +110,9 @@ pub enum PlaylistMutationOp {
         items: Vec<PlaylistItemInput>,
         #[serde(default)]
         skip_existing: Option<bool>,
+        /// Insert the new entries before this entry (a paste at the focused row); `None` appends.
+        #[serde(default)]
+        before_entry_id: Option<String>,
     },
     Remove {
         entry_ids: Vec<String>,
@@ -1234,8 +1237,15 @@ pub fn mutate_playlist(
                 };
 
             match op {
-                PlaylistMutationOp::Append { items, skip_existing } => {
-                    let (cur_items, _live_map, prior_items) = materialize_if_live(&tx)?;
+                PlaylistMutationOp::Append { items, skip_existing, before_entry_id } => {
+                    let (cur_items, live_map, prior_items) = materialize_if_live(&tx)?;
+                    let mapped_anchor = before_entry_id.map(|a| live_map.get(&a).cloned().unwrap_or(a));
+                    if let Some(ref anchor) = mapped_anchor {
+                        if !cur_items.iter().any(|r| &r.entry_id == anchor) {
+                            return Err(format!("INVALID: anchor entry_id '{anchor}' not in playlist '{id}'"));
+                        }
+                    }
+                    let mut new_ids: Vec<String> = Vec::new();
                     let skip_dup = skip_existing.unwrap_or(false);
                     let mut existing_keys: HashSet<(String, Option<String>)> = if skip_dup {
                         cur_items
@@ -1266,6 +1276,17 @@ pub fn mutate_playlist(
                         .map_err(|e| e.to_string())?;
                         next_ord += 1;
                         inserted_count += 1;
+                        new_ids.push(entry_id);
+                    }
+                    if let (Some(anchor), false) = (mapped_anchor.as_deref(), new_ids.is_empty()) {
+                        let mut order: Vec<String> = Vec::with_capacity(cur_items.len() + new_ids.len());
+                        for item in &cur_items {
+                            if item.entry_id == anchor {
+                                order.extend(new_ids.iter().cloned());
+                            }
+                            order.push(item.entry_id.clone());
+                        }
+                        reindex_ordinals_staged(&tx, id, &order)?;
                     }
                     tx.execute(
                         "UPDATE playlists SET revision = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1771,6 +1792,49 @@ mod tests {
     }
 
     #[test]
+    fn append_before_entry_inserts_at_anchor_and_undoes_in_one_step() {
+        let (mut tel, dir) = temp_telemetry();
+        let path_index = HashMap::new();
+        let mut no_ext = |_: &str| None;
+        let created = create_playlist(&mut tel, "Paste").unwrap();
+        let item = |l: &str| PlaylistItemInput { locator: l.into(), cue_locator: None, track_id_hint: None };
+        let base = mutate_playlist(
+            &mut tel, &created.id, 1, "req-base",
+            PlaylistMutationOp::Append { items: vec![item("Z:\\a.flac"), item("Z:\\b.flac")], skip_existing: None, before_entry_id: None },
+            &[], &path_index, &mut no_ext,
+        )
+        .unwrap();
+        let b_id = base.entries[1].entry_id.clone();
+        let pasted = mutate_playlist(
+            &mut tel, &created.id, 2, "req-paste",
+            PlaylistMutationOp::Append { items: vec![item("Z:\\x.flac"), item("Z:\\y.flac")], skip_existing: None, before_entry_id: Some(b_id.clone()) },
+            &[], &path_index, &mut no_ext,
+        )
+        .unwrap();
+        let locs: Vec<&str> = pasted.entries.iter().map(|e| e.locator.as_str()).collect();
+        assert_eq!(locs, vec!["Z:\\a.flac", "Z:\\x.flac", "Z:\\y.flac", "Z:\\b.flac"]);
+        assert_eq!(pasted.inserted_count, 2);
+
+        // An anchor from another playlist is refused and nothing changes.
+        let bad = mutate_playlist(
+            &mut tel, &created.id, 3, "req-bad",
+            PlaylistMutationOp::Append { items: vec![item("Z:\\z.flac")], skip_existing: None, before_entry_id: Some("nope".into()) },
+            &[], &path_index, &mut no_ext,
+        );
+        assert!(bad.is_err());
+
+        let undone = mutate_playlist(
+            &mut tel, &created.id, 3, "req-undo",
+            PlaylistMutationOp::Undo { operation_id: pasted.operation_id.clone().unwrap() },
+            &[], &path_index, &mut no_ext,
+        )
+        .unwrap();
+        let locs: Vec<&str> = undone.entries.iter().map(|e| e.locator.as_str()).collect();
+        assert_eq!(locs, vec!["Z:\\a.flac", "Z:\\b.flac"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn overlay_mutate_idempotency_reorder_and_revision_checked_undo() {
         let (mut tel, dir) = temp_telemetry();
         let path_index = HashMap::new();
@@ -1792,6 +1856,7 @@ mod tests {
                     PlaylistItemInput { locator: "Z:\\a.flac".into(), cue_locator: None, track_id_hint: None },
                 ],
                 skip_existing: None,
+                before_entry_id: None,
             },
             &[],
             &path_index,
@@ -1815,6 +1880,7 @@ mod tests {
                     PlaylistItemInput { locator: "Z:\\a.flac".into(), cue_locator: None, track_id_hint: None },
                 ],
                 skip_existing: None,
+                before_entry_id: None,
             },
             &[],
             &path_index,
@@ -2040,6 +2106,7 @@ mod tests {
                     },
                 ],
                 skip_existing: Some(false),
+                before_entry_id: None,
             },
             &[],
             &path_index,

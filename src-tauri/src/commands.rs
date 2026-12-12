@@ -3256,6 +3256,7 @@ mod external_metadata_tests {
                     track_id_hint: None,
                 }).collect(),
                 skip_existing: None,
+                before_entry_id: None,
             },
             &[],
             &index,

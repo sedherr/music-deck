@@ -159,7 +159,10 @@ test("Phase 3: playlist overlay, default order, projected-key multi-select, poin
   assert.match(lv, /aria-multiselectable/, "LibraryView viewport must declare aria-multiselectable");
   assert.match(lv, /selectedKeys\s*=\s*new Set/, "LibraryView must track projected selectedKeys");
   assert.match(lv, /DRAG_THRESHOLD_PX\s*=\s*6/, "Drag threshold must be >= 6px");
-  assert.match(lv, /this\.viewport\.setPointerCapture/, "Drag must capture pointer on stable viewport, not recycled row");
+  // The capture element is the track list viewport or a browser column viewport, never a pooled row.
+  assert.match(lv, /d\.captureEl\.setPointerCapture/, "Drag must capture pointer on a stable viewport, not recycled row");
+  assert.match(lv, /captureEl: this\.viewport,/, "Table drags capture on the track list viewport");
+  assert.match(lv, /this\.beginBrowserDrag\(e, vp,/, "Browser drags capture on the column viewport");
   assert.match(lv, /pointercancel/, "Drag must cancel on pointercancel");
   assert.match(lv, /lostpointercapture/, "Drag must cancel on lostpointercapture");
   assert.match(lv, /Reset to playlist order/, "Temporary playlist sort must offer 1-click reset to stored order");
@@ -472,4 +475,103 @@ test("v0.5.7 tag undo banner: Find Tags offers Undo for earlier tag writes on th
   assert.match(dlg, /release\.artist\} – \$\{release\.title\}/, "apply journals the release label");
   const main = read("src-tauri/src/main.rs");
   assert.match(main, /tagger::commands::tagger_undo_candidates/, "command is registered");
+});
+
+// ---------------------------------------------------------------- v0.6.0 Library browser rework
+
+const mkTrack = (o) => ({
+  id: o.id, path: `Z:\\${o.id}.flac`, title: o.title ?? o.id, artist: o.artist ?? "A", album: o.album ?? "B",
+  album_artist: o.album_artist ?? null, track_no: o.track_no ?? null, year: o.year ?? null, genre: null, scene: null,
+  label: null, moniker: o.moniker ?? null, creator: null, script_variants_json: o.variants ?? null, play_count: 0,
+});
+
+test("v0.6.0 search: letter-spaced, decorated and full-width names match plain typing", async () => {
+  const { compactText, scoreName } = await loadPureModule("src/browse.ts");
+  assert.equal(compactText("t e l e p a t h テレパシー能力者"), "telepathテレパシー能力者");
+  assert.equal(compactText("ＴＥＡＲＤＲＯＰＳ"), "teardrops");
+  assert.equal(compactText("▒disease▒"), "disease");
+  assert.ok(scoreName("t e l e p a t h テレパシー能力者", "telepath") >= 80, "prefix match on the compacted name");
+  assert.equal(scoreName("Crystal Castles", "telepath"), 0);
+  assert.ok(scoreName("Telepath", "telepath") > scoreName("7-Methoxy-β-Carboline: (Telepathine)", "telepath"));
+});
+
+test("v0.6.0 search: artists and their albums come back before loose track matches", async () => {
+  const { buildSearchIndex, searchLibrary } = await loadPureModule("src/browse.ts");
+  const tracks = [
+    mkTrack({ id: "cc", title: "Telepath", artist: "Crystal Castles", album: "(III)" }),
+    mkTrack({ id: "t1", title: "恋愛中", artist: "t e l e p a t h テレパシー能力者", album: "あなたの愛" }),
+    mkTrack({ id: "t2", title: "新しいあなた", artist: "t e l e p a t h テレパシー能力者", album: "アマテラス" }),
+  ];
+  const res = searchLibrary(buildSearchIndex(tracks), "telepath");
+  assert.equal(res.artists[0].key, "t e l e p a t h テレパシー能力者");
+  assert.equal(res.artists[0].albums, 2);
+  assert.deepEqual(new Set(res.albums.map((a) => a.label)), new Set(["あなたの愛", "アマテラス"]));
+  assert.deepEqual(new Set(res.tracks.map((t) => t.id)), new Set(["cc", "t1", "t2"]), "letter-spaced artist tracks now match");
+  assert.equal(searchLibrary(buildSearchIndex(tracks), "   ").artists.length, 0);
+});
+
+test("v0.6.0 browser: type-to-jump skips the All row, ignores decoration and cycles a repeated letter", async () => {
+  const { typeaheadTarget, TypeAhead } = await loadPureModule("src/browse.ts");
+  const labels = ["All artists", "--DLM", "▒disease▒", "Telepath", "t e l e p a t h テレパシー能力者", "Tim Hecker", "Zola"];
+  assert.equal(typeaheadTarget(labels, "d", 0), 1);
+  assert.equal(typeaheadTarget(labels, "di", 0), 2);
+  assert.equal(typeaheadTarget(labels, "telepath", 0), 3);
+  assert.equal(typeaheadTarget(labels, "telepathテ", 0), 4);
+  assert.equal(typeaheadTarget(labels, "a", 0), -1, "the All row is never a target");
+  assert.equal(typeaheadTarget(labels, "tt", 3), 4, "repeated letter moves to the next match");
+  assert.equal(typeaheadTarget(labels, "t", 5), 3, "single letter on a match cycles and wraps");
+  assert.equal(typeaheadTarget(labels, "z", 2), 6);
+  const ta = new TypeAhead(900);
+  assert.equal(ta.push("t", 0), "t");
+  assert.equal(ta.push("e", 300), "te");
+  assert.equal(ta.push("z", 2000), "z", "a pause starts a new query");
+});
+
+test("v0.6.0 paste: a mid-list insert snaps to the new entries, not the last rows", async () => {
+  const { computeAppendSnapPlan } = await loadPlaylistOps();
+  const rows = [{ key: "a" }, { key: "x" }, { key: "y" }, { key: "b" }];
+  const entries = rows.map((r) => ({ entry_id: r.key }));
+  const plan = computeAppendSnapPlan(rows, entries, 2, new Set(["a", "b"]));
+  assert.deepEqual(plan.newEntryIds, ["x", "y"]);
+  assert.deepEqual(plan.visibleIndices, [1, 2]);
+  assert.deepEqual(computeAppendSnapPlan(rows, entries, 2).newEntryIds, ["y", "b"], "plain append unchanged");
+});
+
+test("v0.6.0 browser wiring: library-wide browser, no snap to top, paste and clipboard keys", () => {
+  const lib = read("src/views/LibraryView.ts");
+  assert.match(lib, /private cascadeFiltersMain\(\): boolean \{\s*return this\.playlistSel === null \|\| this\.activeCrateId !== null;/);
+  assert.match(lib, /const base: ProjectedRow\[\] = all\.map/, "browser columns are built from the whole library");
+  assert.match(lib, /const same = keepScroll \|\| scope\[id\] === this\.cascadeScope\[id\];/, "columns keep scroll unless upstream changed");
+  assert.match(lib, /typeaheadTarget\(list\.items\.map/);
+  assert.match(lib, /e\.key\.toLowerCase\(\) === "c" \|\| e\.key\.toLowerCase\(\) === "x"/);
+  assert.match(lib, /before_entry_id: beforeEntryId/);
+  assert.match(lib, /this\.resetForRailSource\(id, true\)/, "rail clicks keep the browser's picks");
+  const main = read("src/main.ts");
+  assert.match(main, /library\.browseTo\("album", entry\.hit\.artistKey, entry\.hit\.key\)/);
+  assert.doesNotMatch(main, /function localSearch/);
+});
+
+test("v0.6.0 folding keeps kana voicing marks but drops Latin accents", async () => {
+  const { foldText, typeaheadTarget } = await loadPureModule("src/browse.ts");
+  assert.equal(foldText("Café Ñandú"), "cafe nandu");
+  assert.notEqual(foldText("パ"), foldText("ハ"));
+  assert.equal(typeaheadTarget(["All", "Burial", "Tim Hecker"], "hecker", 0), 2, "word-start fallback");
+});
+
+test("v0.6.0 search: a description puts Sounds Similar first; a name never does", async () => {
+  const { buildSearchIndex, searchLibrary, prefersSoundSearch } = await loadPureModule("src/browse.ts");
+  const idx = buildSearchIndex([
+    mkTrack({ id: "cc", title: "Telepath", artist: "Crystal Castles", album: "(III)" }),
+    mkTrack({ id: "t1", title: "恋愛中", artist: "t e l e p a t h テレパシー能力者", album: "あなたの愛" }),
+    mkTrack({ id: "dj", title: "Night Drive", artist: "Burial", album: "Untrue" }),
+  ]);
+  const ask = (q) => prefersSoundSearch(q, searchLibrary(idx, q));
+  assert.equal(ask("telepath"), false);
+  assert.equal(ask("burial"), false);
+  assert.equal(ask("warm dub techno with vinyl crackle"), true);
+  assert.equal(ask("dreamy female vocals"), true);
+  assert.equal(ask("ab"), false, "too short to judge");
+  const main = read("src/main.ts");
+  assert.match(main, /return soundFirst \? \[\.\.\.similar, \.\.\.names, \.\.\.local\] : \[\.\.\.names, \.\.\.local, \.\.\.similar\]/);
+  assert.match(main, /if \(soundFirst\) sections\.push\(similar, names\);/, "render order matches entry order");
 });
