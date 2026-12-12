@@ -52,6 +52,12 @@ async function switchBack() {
   }
 }
 
+/** The user chose Standalone on purpose in Settings: don't offer to switch back this session. */
+export function acknowledgeStandalone(): void {
+  dismissedForSession = true;
+  hideNotice();
+}
+
 /** Shows or hides the notice for the current config. */
 export function syncModeMismatchNotice(): void {
   if (isModeMismatch(store.appConfig) && !dismissedForSession) showNotice();

@@ -42,6 +42,7 @@ import {
   store,
 } from "../store";
 import { toast, toastAction } from "../toast";
+import { acknowledgeStandalone } from "../modeMismatch";
 import { codecLabel, fmtRate } from "../format";
 import { esc } from "../html";
 import { pathKey, samePath } from "../pathKey";
@@ -1820,6 +1821,9 @@ export class SettingsController {
       const mode = this.pendingMode;
       if (!mode) return;
       (ev.currentTarget as HTMLButtonElement).disabled = true;
+      // A deliberate switch to Standalone must not trigger the "switch back" notice (no local
+      // catalog exists until the first scan).
+      if (mode === "standalone") acknowledgeStandalone();
       const ok = await this.saveConfigPatch({ mode });
       this.pendingMode = null;
       this.renderBody();

@@ -1494,6 +1494,8 @@ async function boot() {
     store.emit("scan");
     if (prog.phase === "done") {
       toast(prog.message);
+      // The scan may have just created the local catalog: refresh catalog_exists (mode notice).
+      void loadAppConfig();
     } else if (prog.phase === "error") {
       toast(`Library scan error: ${prog.message}`, "error");
     }
