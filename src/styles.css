@@ -974,6 +974,9 @@ kbd {
 }
 
 .crate-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--hairline);
@@ -990,7 +993,7 @@ kbd {
 
 .crate-rule-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
