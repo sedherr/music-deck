@@ -388,6 +388,10 @@ fn query_encode(pairs: &[(&str, &str)]) -> String {
 
 async fn get_json(rb: reqwest::RequestBuilder, secret: Option<&str>) -> Result<(Value, Option<u32>), String> {
     let res = rb.send().await.map_err(|e| redact(&format!("request failed: {e}"), secret))?;
+    read_json(res, secret).await
+}
+
+async fn read_json(res: reqwest::Response, secret: Option<&str>) -> Result<(Value, Option<u32>), String> {
     let status = res.status();
     let remaining = res
         .headers()
@@ -403,14 +407,45 @@ async fn get_json(rb: reqwest::RequestBuilder, secret: Option<&str>) -> Result<(
     Ok((v, remaining))
 }
 
+const MB_ATTEMPTS: u32 = 3;
+
+/// How long to wait before retrying a busy MusicBrainz: its `Retry-After` seconds (1..=8), or
+/// 2 s after the first attempt and 4 s after the second.
+fn mb_retry_wait(retry_after: Option<&str>, attempt: u32) -> Duration {
+    retry_after
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(1, 8)))
+        .unwrap_or_else(|| Duration::from_secs(2u64 << attempt.saturating_sub(1).min(3)))
+}
+
+/// MusicBrainz answers 503 (or 429) when it is overloaded or rate-limiting, and asks clients to
+/// wait and retry. Up to [`MB_ATTEMPTS`] tries, each still paced like any other request.
+async fn mb_get(url: &str) -> Result<Value, String> {
+    let client = http_client()?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        pace(&MB_LAST, MB_PACE).await;
+        let res = client.get(url).send().await.map_err(|e| format!("MusicBrainz: request failed: {e}"))?;
+        let st = res.status();
+        let busy = st == reqwest::StatusCode::SERVICE_UNAVAILABLE || st == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        if busy && attempt < MB_ATTEMPTS {
+            let ra = res.headers().get(reqwest::header::RETRY_AFTER).and_then(|h| h.to_str().ok());
+            tokio::time::sleep(mb_retry_wait(ra, attempt)).await;
+            continue;
+        }
+        let tried = if busy { format!(" (tried {attempt} times)") } else { String::new() };
+        return read_json(res, None).await.map(|(v, _)| v).map_err(|e| format!("MusicBrainz: {e}{tried}"));
+    }
+}
+
 pub async fn mb_search(artist: &str, album: &str) -> Result<Vec<ReleaseCandidate>, String> {
     let mut q = format!("release:\"{}\"", lucene_escape(album.trim()));
     if !artist.trim().is_empty() {
         q.push_str(&format!(" AND artist:\"{}\"", lucene_escape(artist.trim())));
     }
-    pace(&MB_LAST, MB_PACE).await;
     let url = format!("{MB_BASE}/release/?{}", query_encode(&[("query", &q), ("fmt", "json"), ("limit", "15")]));
-    let (v, _) = get_json(http_client()?.get(url), None).await.map_err(|e| format!("MusicBrainz: {e}"))?;
+    let v = mb_get(&url).await?;
     Ok(parse_mb_search(&v))
 }
 
@@ -418,9 +453,8 @@ pub async fn mb_release(id: &str) -> Result<ReleaseDetail, String> {
     if !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Err("invalid MusicBrainz release id".into());
     }
-    pace(&MB_LAST, MB_PACE).await;
     let url = format!("{MB_BASE}/release/{id}?inc=recordings+artist-credits+labels+release-groups+genres&fmt=json");
-    let (v, _) = get_json(http_client()?.get(url), None).await.map_err(|e| format!("MusicBrainz: {e}"))?;
+    let v = mb_get(&url).await?;
     parse_mb_release(&v).ok_or_else(|| "MusicBrainz: unexpected release payload".into())
 }
 
@@ -543,6 +577,11 @@ mod tests {
         assert_eq!(redact("bad token abcd1234 here", Some("abcd1234")), "bad token [redacted] here");
         assert_eq!(redact("short", Some("ab")), "short");
         assert_eq!(parse_discogs_position("CD2-5"), Some((2, 5)));
+        assert_eq!(mb_retry_wait(None, 1), Duration::from_secs(2));
+        assert_eq!(mb_retry_wait(None, 2), Duration::from_secs(4));
+        assert_eq!(mb_retry_wait(Some(" 3 "), 1), Duration::from_secs(3));
+        assert_eq!(mb_retry_wait(Some("120"), 1), Duration::from_secs(8));
+        assert_eq!(mb_retry_wait(Some("Wed, 21 Oct 2015 07:28:00 GMT"), 2), Duration::from_secs(4));
         assert_eq!(parse_discogs_position("1.04"), Some((1, 4)));
         assert_eq!(parse_discogs_position("B2"), None);
         assert_eq!(parse_duration_ms("1:02:03"), Some(3_723_000));
