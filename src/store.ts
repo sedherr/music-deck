@@ -3,6 +3,7 @@
 import {
   api,
   on,
+  type AppConfig,
   type AppConfigPayload,
   type CoreEnrichStatus,
   type CoreStatus,
@@ -142,6 +143,19 @@ export async function loadAppConfig(): Promise<AppConfigPayload | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Saves `patch` on top of the config as it is on disk right now. The backend changes some fields
+ * on its own (OS context menu, the move template), so `store.appConfig` can be stale; and a save
+ * must never fall back to guessed defaults. Throws when the current config can't be read.
+ */
+export async function saveConfigPatch(patch: Partial<AppConfig>): Promise<AppConfigPayload> {
+  const current = await api.getAppConfig();
+  const next = await api.saveAppConfig({ ...current.config, ...patch });
+  store.appConfig = next;
+  store.emit("config");
+  return next;
 }
 
 const movedPathMap = new Map<string, string>();

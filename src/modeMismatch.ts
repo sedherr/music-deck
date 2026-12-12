@@ -5,9 +5,8 @@
 // "catalog open … unable to open database file" error. This notice names the cause and offers
 // a one-click way back instead.
 
-import { api } from "./api";
 import { isModeMismatch } from "./modeMismatchRule";
-import { loadLibrary, store } from "./store";
+import { loadLibrary, saveConfigPatch, store } from "./store";
 import { toast } from "./toast";
 
 let noticeEl: HTMLElement | null = null;
@@ -39,12 +38,8 @@ function showNotice() {
 }
 
 async function switchBack() {
-  const cur = store.appConfig;
-  if (!cur) return;
   try {
-    const next = await api.saveAppConfig({ ...cur.config, mode: "external_core" });
-    store.appConfig = next;
-    store.emit("config");
+    await saveConfigPatch({ mode: "external_core" });
     toast("Switched back to AI Engine (music-core) mode");
     await loadLibrary().catch(() => {});
   } catch (e) {

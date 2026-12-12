@@ -775,7 +775,15 @@ test("engine mode never flips on a stray click; Standalone-with-music-core shows
   assert.match(dlg, /#set-mode-confirm[\s\S]{0,600}this\.saveConfigPatch\(\{ mode \}\)/, "switching takes the explicit Use button");
   const save = dlg.match(/private async saveConfigPatch[\s\S]*?\n  \}/)[0];
   assert.doesNotMatch(save, /mode: "standalone"/, "a save never falls back to default settings");
-  assert.match(save, /api\.getAppConfig\(\)/, "unloaded config is read before saving");
+  assert.match(save, /saveConfigPatchToDisk\(patch\)/, "Settings saves through the shared fresh-read helper");
+  const helper = read("src/store.ts").match(/export async function saveConfigPatch[\s\S]*?\n\}/)[0];
+  assert.match(helper, /const current = await api\.getAppConfig\(\);\s*const next = await api\.saveAppConfig\(\{ \.\.\.current\.config, \.\.\.patch \}\);/,
+    "every save starts from the config as it is now, so backend-side edits are not reverted");
+  for (const f of ["src/modeMismatch.ts", "src/views/OnboardingModal.ts"]) {
+    const src = read(f);
+    assert.doesNotMatch(src, /api\.saveAppConfig\(/, `${f} saves through the helper`);
+    assert.doesNotMatch(src, /global_hotkeys: \{ previous: "F9"/, `${f} has no guessed-default config`);
+  }
 
   const { isModeMismatch } = await loadPureModule("src/modeMismatchRule.ts");
   const cfg = (o) => ({ mode: "standalone", external_index_root: null, core_dir: null, core_url: null, ...o });

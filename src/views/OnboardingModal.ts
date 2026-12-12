@@ -1,9 +1,9 @@
 // First-Run Welcome & Library Setup dialog.
 // Shown cleanly when no library folders and no external music-core catalog are configured.
 
-import { api, type AppConfig } from "../api";
+import { api } from "../api";
 import { escapeStack } from "../dom";
-import { loadLibrary, store } from "../store";
+import { loadLibrary, saveConfigPatch, store } from "../store";
 import { toast } from "../toast";
 import { esc } from "../html";
 import { samePath } from "../pathKey";
@@ -150,28 +150,11 @@ export class OnboardingModal {
       this.busy = true;
       this.render(canDismiss);
       try {
-        const base: Partial<AppConfig> = store.appConfig?.config ?? {
-          version: 1,
-          mode: "standalone",
-          library_folders: [],
-          external_index_root: null,
-          core_url: null,
-          core_dir: null,
-          stems_root: null,
-          packs_root: null,
-          ableton_path: null,
-          global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
-          check_updates: true,
-          onboarding_completed: true,
-        };
-        const updated = await api.saveAppConfig({
-          ...base,
+        await saveConfigPatch({
           mode: "standalone",
           library_folders: this.folders,
           onboarding_completed: true,
         });
-        store.appConfig = updated;
-        store.emit("config");
         await api.startLibraryScan();
         this.close();
         toast("Scanning your music folders in the background…");
@@ -208,25 +191,12 @@ export class OnboardingModal {
       this.busy = true;
       this.render(canDismiss);
       try {
-        const base = store.appConfig?.config;
-        const updated = await api.saveAppConfig({
-          ...(base ?? {
-            version: 1,
-            library_folders: [],
-            core_dir: null,
-            stems_root: null,
-            packs_root: null,
-            ableton_path: null,
-            global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
-            check_updates: true,
-          }),
+        await saveConfigPatch({
           mode: "external_core",
           external_index_root: this.externalIndex.trim(),
           core_url: this.coreUrl.trim() || null,
           onboarding_completed: true,
         });
-        store.appConfig = updated;
-        store.emit("config");
         await loadLibrary();
         this.close();
         toast("Attached external music-core index");

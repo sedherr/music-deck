@@ -40,6 +40,7 @@ import {
   setRowHeight,
   setSurpriseScope,
   store,
+  saveConfigPatch as saveConfigPatchToDisk,
 } from "../store";
 import { toast, toastAction } from "../toast";
 import { acknowledgeStandalone } from "../modeMismatch";
@@ -441,23 +442,9 @@ export class SettingsController {
   }
 
   private async saveConfigPatch(patch: Partial<AppConfig>): Promise<boolean> {
-    // Never save on top of guessed defaults: that would silently reset mode, folders and engine
-    // paths. If the config isn't loaded yet, read it from the backend first; if that fails, refuse.
-    let base: AppConfig | undefined = store.appConfig?.config;
-    if (!base) {
-      try {
-        const payload = await api.getAppConfig();
-        store.appConfig = payload;
-        base = payload.config;
-      } catch (e) {
-        toast(`Could not save settings: current settings not loaded (${e})`, "error");
-        return false;
-      }
-    }
+    // Saves on top of the config as it is now (never stale, never guessed defaults); see store.ts.
     try {
-      const next = await api.saveAppConfig({ ...base, ...patch });
-      store.appConfig = next;
-      store.emit("config");
+      await saveConfigPatchToDisk(patch);
       return true;
     } catch (e) {
       toast(`Could not save settings: ${e}`, "error");
