@@ -329,16 +329,29 @@ export class TaggerDialog {
         ? ""
         : `<div class="prop-hint">Discogs is off: add a personal access token in Settings → Tagging.</div>`,
     ].join("");
+    const n = this.paths.length;
+    const legend = this.candidates.length
+      ? `<div class="prop-hint tagger-legend">Match % is how well each release fits your ${n} selected file${
+          n === 1 ? "" : "s"
+        }: album title (50), artist (30) and track count (20). Pick the edition you actually have (check year, label, catalog # and format). Nothing is written until you review the changes on the next step.</div>`
+      : "";
     const rows = this.candidates.length
       ? this.candidates
           .map(
             (c, i) => `
-          <button type="button" class="tagger-cand" data-pick="${i}">
-            <span class="tagger-score num-tabular">${Math.round(c.score)}</span>
-            <span class="tagger-src tagger-src-${c.source}">${c.source === "discogs" ? "Discogs" : "MB"}</span>
+          <button type="button" class="tagger-cand" data-pick="${i}" title="${esc(matchExplanation(c, n))}">
+            <span class="tagger-score num-tabular">${Math.round(c.score)}%<small>match</small></span>
+            <span class="tagger-src tagger-src-${c.source}">${c.source === "discogs" ? "Discogs" : "MusicBrainz"}</span>
             <span class="tagger-cand-main"><strong>${esc(c.artist)}</strong> – ${esc(c.title)}</span>
             <span class="tagger-cand-meta">${esc(
-              [c.year, c.country, c.label, c.catalog_no, c.format, c.track_count != null ? `${c.track_count} tracks` : null]
+              [
+                c.year,
+                c.country,
+                c.label,
+                c.catalog_no,
+                c.format,
+                c.track_count != null ? `${c.track_count} tracks` : "track count not listed",
+              ]
                 .filter(Boolean)
                 .join(" · "),
             )}</span>
@@ -354,7 +367,7 @@ export class TaggerDialog {
         </div>`,
       )
       .join("");
-    this.body.innerHTML = `${undo}${head}${notes}<div class="tagger-list">${rows}</div>
+    this.body.innerHTML = `${undo}${head}${notes}${legend}<div class="tagger-list">${rows}</div>
       <div class="prop-hint">${this.paths.length} file${this.paths.length === 1 ? "" : "s"} selected</div>`;
     this.updateApply();
   }
@@ -404,4 +417,15 @@ export class TaggerDialog {
       ${p.unmatched_tracks ? `<div class="prop-hint">${p.unmatched_tracks} release track(s) have no matching file.</div>` : ""}
       <div class="tagger-files">${files}</div>`;
   }
+}
+
+/** Hover text for a candidate's match %: what it is made of, and why it may be below 100. */
+export function matchExplanation(c: ReleaseCandidate, fileCount: number): string {
+  const tracks =
+    c.track_count == null
+      ? `${c.source === "discogs" ? "Discogs search results" : "This result"} don't list a track count, so that part counts half (10 of 20).`
+      : c.track_count === fileCount
+        ? `Track count matches (${c.track_count}).`
+        : `Track count: ${c.track_count} on the release vs ${fileCount} selected file${fileCount === 1 ? "" : "s"}.`;
+  return `${Math.round(c.score)}% match against your selection: album title (up to 50), artist (up to 30), track count (up to 20). ${tracks}`;
 }

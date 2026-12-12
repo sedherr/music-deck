@@ -5900,7 +5900,7 @@ input[type="range"].rd-slider:focus-visible {
 }
 .tagger-cand {
   display: grid;
-  grid-template-columns: 34px 62px 1fr;
+  grid-template-columns: 44px 84px 1fr;
   grid-template-rows: auto auto;
   column-gap: 8px;
   align-items: center;
@@ -5920,6 +5920,16 @@ input[type="range"].rd-slider:focus-visible {
   grid-row: span 2;
   font-weight: 600;
   text-align: right;
+  line-height: 1.1;
+}
+.tagger-score small {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 400;
+  opacity: 0.6;
+}
+.tagger-legend {
+  margin: 2px 0 6px;
 }
 .tagger-src {
   grid-row: span 2;
