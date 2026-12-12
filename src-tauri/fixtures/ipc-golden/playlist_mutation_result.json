@@ -52,6 +52,11 @@
       }
     ],
     "inserted_count": 3,
+    "inserted_entry_ids": [
+      "e-7",
+      "e-8",
+      "e-9"
+    ],
     "moved_count": 4,
     "operation_id": "op-1",
     "playlist_id": "p1",
@@ -83,6 +88,7 @@
     "entries": [],
     "extra_tracks": [],
     "inserted_count": 0,
+    "inserted_entry_ids": [],
     "moved_count": 0,
     "operation_id": null,
     "playlist_id": "p1",

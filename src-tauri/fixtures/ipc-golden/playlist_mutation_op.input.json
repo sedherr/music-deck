@@ -1,6 +1,7 @@
 {
   "append": {
     "parsed": {
+      "before_entry_id": null,
       "items": [
         {
           "cue_locator": null,
@@ -20,8 +21,32 @@
       "op": "append"
     }
   },
+  "append_before": {
+    "parsed": {
+      "before_entry_id": "e-2",
+      "items": [
+        {
+          "cue_locator": null,
+          "locator": "a.flac",
+          "track_id_hint": null
+        }
+      ],
+      "op": "append",
+      "skip_existing": null
+    },
+    "send": {
+      "before_entry_id": "e-2",
+      "items": [
+        {
+          "locator": "a.flac"
+        }
+      ],
+      "op": "append"
+    }
+  },
   "append_skip": {
     "parsed": {
+      "before_entry_id": null,
       "items": [
         {
           "cue_locator": null,

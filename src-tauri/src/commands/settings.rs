@@ -76,22 +76,45 @@ pub async fn pick_music_folder(app: AppHandle) -> R<Option<String>> {
 
 /// Background Standalone rescan after a move or tag edit, reporting like a user-started scan
 /// (`indexer://progress`; databases reloaded and `library://updated` on batches and at the end)
-/// so the Library actually refreshes. No-op while a scan is already running.
+/// so the Library actually refreshes. Requests made while a scan runs are coalesced into one more
+/// pass (see `RESCAN_AGAIN`), so a change made mid-scan is never left out of the catalog.
+static RESCAN_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESCAN_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn spawn_standalone_rescan(app: AppHandle) {
-    if crate::db::indexer::is_running() {
+    use std::sync::atomic::Ordering;
+    RESCAN_AGAIN.store(true, Ordering::SeqCst);
+    // One worker at a time; a scan started elsewhere (Settings) is waited out by the loop below.
+    if RESCAN_WORKER.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        let app_cb = app.clone();
-        let res = crate::db::indexer::run_standalone_scan(|prog| {
-            if (prog.phase == "scanning" && prog.scanned > 0) || prog.phase == "done" {
-                app_cb.state::<AppState>().reload_databases();
-                app_cb.emit_event(crate::ipc_events::LIBRARY_UPDATED, &prog);
+        loop {
+            while crate::db::indexer::is_running() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            app_cb.emit_event(crate::ipc_events::INDEXER_PROGRESS, &prog);
-        });
-        if let Err(e) = res {
-            app.state::<AppState>().push_log("indexer", &e);
+            if !RESCAN_AGAIN.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            let app_cb = app.clone();
+            let res = crate::db::indexer::run_standalone_scan(|prog| {
+                if (prog.phase == "scanning" && prog.scanned > 0) || prog.phase == "done" {
+                    app_cb.state::<AppState>().reload_databases();
+                    app_cb.emit_event(crate::ipc_events::LIBRARY_UPDATED, &prog);
+                }
+                app_cb.emit_event(crate::ipc_events::INDEXER_PROGRESS, &prog);
+            });
+            match res {
+                // Another scan (e.g. Settings -> Rescan) won the race: wait it out, then run ours.
+                Err(e) if e.contains("already running") => RESCAN_AGAIN.store(true, Ordering::SeqCst),
+                Err(e) => app.state::<AppState>().push_log("indexer", &e),
+                Ok(_) => {}
+            }
+        }
+        RESCAN_WORKER.store(false, Ordering::SeqCst);
+        // A request that raced the exit: pick it up.
+        if RESCAN_AGAIN.load(Ordering::SeqCst) {
+            spawn_standalone_rescan(app);
         }
     });
 }

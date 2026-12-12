@@ -530,6 +530,15 @@ pub async fn undo_move_to_library(
     }
     let mut result = undo_res?;
     if !result.moved_pairs.is_empty() {
+        // Files left the library again: refresh the catalog (Standalone) or ask music-core to.
+        if cfg.mode == crate::config::CatalogMode::ExternalCore {
+            let core = state.core.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = core.sync_incremental().await;
+            });
+        } else {
+            spawn_standalone_rescan(app.clone());
+        }
         match state.with_telemetry_mut(|tel| relink_restored_playlists(tel, &result)) {
             Ok(count) if count > 0 => {
                 app.emit_event(crate::ipc_events::PLAYLISTS_UPDATED, &count);

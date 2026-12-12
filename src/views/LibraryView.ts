@@ -13,6 +13,7 @@ import {
   type RecentPlayItem,
   type Track,
 } from "../api";
+import { albumKeyOf, TypeAhead, typeaheadTarget } from "../browse";
 import { drawCover } from "../covers";
 import {
   bindPointerScrub,
@@ -30,6 +31,7 @@ import {
   playingRowIndex,
   buildSelectedAlbumSortOrder,
   computeAppendSnapPlan,
+  explorerOrder,
 } from "../playlistOps";
 import {
   appendToQueue,
@@ -116,6 +118,12 @@ interface ActiveDragState {
   hoverQueueIndex: number | null;
   hoverSelfInsertIndex: number | null;
   scrollRaf: number;
+  /** Element that holds pointer capture: the track list, or a browser column. */
+  captureEl: HTMLElement;
+  /** Dragged out of the browser: dropping on the track list adds to the open playlist. */
+  fromBrowser: boolean;
+  /** Browser drag only: picks the dragged row before the drag starts. */
+  pickOnStart?: () => void;
 }
 
 export interface AppendPlaylistOutcome {
@@ -125,7 +133,10 @@ export interface AppendPlaylistOutcome {
   failed?: boolean;
 }
 
-const albumKey = (t: Track) => `${t.album}␟${t.album_artist ?? t.artist}`;
+const albumKey = albumKeyOf;
+
+/** Tracks copied with Ctrl+C / Ctrl+X, pasted with Ctrl+V into the open playlist. */
+let trackClipboard: PlaylistItemInput[] = [];
 
 // ---------------------------------------------------------------------------- view
 
@@ -152,6 +163,12 @@ export class LibraryView {
   private facetSel: string | null = null;
   private artistSel: string | null = null;
   private albumSel: string | null = null;
+  /** Rows the browser's picks select, always from the whole library (unordered; see browserTracks). */
+  private browserPick: ProjectedRow[] = [];
+  private browserOrdered: { rev: number; rows: ProjectedRow[] } | null = null;
+  /** What each browser column was last listed for; a column keeps its scroll while this holds. */
+  private cascadeScope: Record<"facet" | "artist" | "album", string> = { facet: "", artist: "", album: "" };
+  private typeAhead = { facet: new TypeAhead(), artist: new TypeAhead(), album: new TypeAhead() };
   private bpmMin: number | null = null;
   private bpmMax: number | null = null;
   private camelotKey: string | null = null;
@@ -512,13 +529,48 @@ export class LibraryView {
     return this.isInPlaylist() ? this.playlistSortDir : this.librarySortDir;
   }
 
+  /**
+   * The browser (Genre → Artist → Album) filters the track list only when it shows the Library or
+   * a Smart Crate. With a playlist, Recently Played or Incoming open, browsing never touches the
+   * list: the picks become tracks to add (Enter, right-click, Ctrl+C, drag).
+   */
+  private cascadeFiltersMain(): boolean {
+    return this.playlistSel === null || this.activeCrateId !== null;
+  }
+
+  private hasBrowserPick(): boolean {
+    return this.facetSel !== null || this.artistSel !== null || this.albumSel !== null || this.albumMode === "gems";
+  }
+
+  /**
+   * Navigating away from a Smart Crate (inspector pill, Ctrl+K artist/album): drop the crate and
+   * the BPM / key / unplayed rules it brought, so they don't linger on the list underneath.
+   */
+  private leaveCrate() {
+    if (this.activeCrateId === null) return;
+    this.activeCrateId = null;
+    this.bpmMin = this.bpmMax = null;
+    this.camelotKey = null;
+    this.unplayedOnly = false;
+  }
+
+  /** The browser's picked tracks in album order (artist, album, track #); empty with no pick. */
+  private browserTracks(): ProjectedRow[] {
+    if (!this.hasBrowserPick()) return [];
+    if (this.browserOrdered?.rev !== this.projectionRev) {
+      const byKey = new Map(this.browserPick.map((r) => [r.key, r]));
+      const keep = this.albumMode === "gems" && this.albumSel == null; // gems keep their ranking
+      const keys = keep ? this.browserPick.map((r) => r.key) : explorerOrder([...byKey.keys()], (id) => store.byId.get(id));
+      this.browserOrdered = { rev: this.projectionRev, rows: keys.map((k) => byKey.get(k)!).filter(Boolean) };
+    }
+    return this.browserOrdered.rows;
+  }
+
   private isPlaylistFilteredOrSorted(): boolean {
+    const picks = this.cascadeFiltersMain() && this.hasBrowserPick();
     return (
       this.playlistSortKey !== null ||
-      this.facetSel !== null ||
-      this.artistSel !== null ||
-      this.albumSel !== null ||
-      this.albumMode === "gems" ||
+      picks ||
       this.bpmMin !== null ||
       this.bpmMax !== null ||
       this.camelotKey !== null ||
@@ -722,43 +774,108 @@ export class LibraryView {
       },
     );
     const sig = this.abortCtrl.signal;
+    const itemAt = (e: Event) => {
+      const r = (e.target as HTMLElement).closest<HTMLElement>(".c-row");
+      return r ? list.items[Number(r.dataset.index)] : undefined;
+    };
     vp.addEventListener(
       "click",
       (e) => {
-        const r = (e.target as HTMLElement).closest<HTMLElement>(".c-row");
-        if (!r) return;
-        const item = list.items[Number(r.dataset.index)];
+        if (this.suppressNextClick) {
+          this.suppressNextClick = false;
+          return;
+        }
+        const item = itemAt(e);
         if (item) onPick(item.key);
       },
       { signal: sig },
     );
     vp.addEventListener(
+      "pointerdown",
+      (e) => {
+        const item = itemAt(e);
+        if (!item || (item.key === null && !this.hasBrowserPick())) return;
+        this.beginBrowserDrag(e, vp, () => {
+          if (this.selOf(id) !== item.key) onPick(item.key);
+        });
+      },
+      { signal: sig },
+    );
+    this.bindDragTarget(vp);
+    vp.addEventListener(
       "dblclick",
       (e) => {
-        if ((e.target as HTMLElement).closest(".c-row")) {
-          e.preventDefault();
-          window.getSelection()?.removeAllRanges();
-          this.playProjectedFrom(0);
-        }
+        if (!itemAt(e)) return;
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        this.activateBrowser();
+      },
+      { signal: sig },
+    );
+    vp.addEventListener(
+      "contextmenu",
+      (e) => {
+        const item = itemAt(e);
+        if (!item) return;
+        e.preventDefault();
+        if (this.selOf(id) !== item.key) onPick(item.key);
+        this.openBrowserMenu(e.clientX, e.clientY, vp);
       },
       { signal: sig },
     );
     vp.addEventListener(
       "keydown",
       (e) => {
-        const cur = list.items.findIndex((it) => it.key === this.selOf(id));
-        let nextIdx = cur;
-        if (e.key === "ArrowDown") nextIdx = Math.min(list.items.length - 1, cur + 1);
-        else if (e.key === "ArrowUp") nextIdx = Math.max(0, cur - 1);
-        else if (e.key === "Enter") {
-          this.playProjectedFrom(0);
+        if (this.drag?.active) {
+          if (e.key !== "Escape") e.preventDefault(); // no re-picking mid-drag; Escape cancels it
           return;
-        } else return;
+        }
+        const ctrl = e.ctrlKey || e.metaKey;
+        if (ctrl && !e.altKey && e.key.toLowerCase() === "c") {
+          e.preventDefault();
+          this.copyRows(this.browserTracks(), "browser");
+          return;
+        }
+        if (ctrl && !e.altKey && e.key.toLowerCase() === "v") {
+          e.preventDefault();
+          void this.pasteClipboard([]);
+          return;
+        }
+        const cur = list.items.findIndex((it) => it.key === this.selOf(id));
+        const last = list.items.length - 1;
+        let nextIdx = cur;
+        switch (e.key) {
+          case "ArrowDown": nextIdx = Math.min(last, cur + 1); break;
+          case "ArrowUp": nextIdx = Math.max(0, cur - 1); break;
+          case "PageDown": nextIdx = Math.min(last, Math.max(0, cur) + list.pageSize()); break;
+          case "PageUp": nextIdx = Math.max(0, cur - list.pageSize()); break;
+          case "Home": nextIdx = 0; break;
+          case "End": nextIdx = last; break;
+          case "Enter":
+            e.preventDefault();
+            this.activateBrowser();
+            return;
+          case "ContextMenu": {
+            e.preventDefault();
+            const r = vp.getBoundingClientRect();
+            this.openBrowserMenu(r.left + 40, r.top + (Math.max(0, cur) * CASCADE_ROW_H - vp.scrollTop) + CASCADE_ROW_H, vp);
+            return;
+          }
+          default: {
+            // Type-to-jump: letters/digits typed quickly narrow to the first matching row.
+            if (ctrl || e.altKey || e.key.length !== 1 || e.key === " ") return;
+            const q = this.typeAhead[id].push(e.key, performance.now());
+            const hit = typeaheadTarget(list.items.map((it) => it.label), q, cur);
+            e.preventDefault();
+            if (hit < 0) return;
+            nextIdx = hit;
+          }
+        }
         e.preventDefault();
         const it = list.items[nextIdx];
-        if (it) {
+        if (it && nextIdx !== cur) {
           onPick(it.key);
-          list.scrollToIndex(nextIdx);
+          list.scrollToIndex(nextIdx, e.key.length === 1);
         }
       },
       { signal: sig },
@@ -857,15 +974,18 @@ export class LibraryView {
 
   // -------------------------------------------------------------- pipeline
 
+  /** Identifies what the track list shows (browser picks count only while they filter it). */
   private filterSig(): string {
+    const picks = this.cascadeFiltersMain();
     return [
       this.playlistSel ?? "",
-      this.facetMode,
-      this.artistMode,
-      this.albumMode,
-      this.facetSel ?? "",
-      this.artistSel ?? "",
-      this.albumSel ?? "",
+      this.activeCrateId ?? "",
+      picks ? this.facetMode : "",
+      picks ? this.artistMode : "",
+      picks ? this.albumMode : "",
+      picks ? this.facetSel ?? "" : "",
+      picks ? this.artistSel ?? "" : "",
+      picks ? this.albumSel ?? "" : "",
       this.bpmMin ?? "",
       this.bpmMax ?? "",
       this.camelotKey ?? "",
@@ -952,16 +1072,19 @@ export class LibraryView {
     }
 
     const all = store.tracks;
-    let base: ProjectedRow[];
+    // The browser always lists the whole library; `source` is what the rail opened (null = Library).
+    const base: ProjectedRow[] = all.map((t) => ({ key: t.id, trackId: t.id, track: t }));
+    let source: ProjectedRow[] | null = null;
     if (this.playlistSel === RECENT_PLAYLIST_ID) {
-      base = [];
+      const recent: ProjectedRow[] = [];
+      source = recent;
       for (let i = 0; i < this.recentPlays.length; i++) {
         const rp = this.recentPlays[i];
         const t = store.byId.get(rp.track_id);
-        if (t) base.push({ key: `recent:${i}:${t.id}`, trackId: t.id, track: t, ordinal: i });
+        if (t) recent.push({ key: `recent:${i}:${t.id}`, trackId: t.id, track: t, ordinal: i });
       }
     } else if (this.playlistSel === INCOMING_PLAYLIST_ID) {
-      base = this.incomingTracks.map((t, i) => ({
+      source = this.incomingTracks.map((t, i) => ({
         key: `incoming:${t.id}`,
         trackId: t.id,
         track: t,
@@ -970,7 +1093,7 @@ export class LibraryView {
     } else if (this.playlistSel) {
       const detail = this.playlistDetails.get(this.playlistSel);
       if (detail) {
-        base = detail.entries.map((entry) => ({
+        source = detail.entries.map((entry) => ({
           key: entry.entry_id,
           trackId: entry.track_id,
           track: entry.track_id ? store.byId.get(entry.track_id) ?? null : null,
@@ -978,10 +1101,8 @@ export class LibraryView {
           ordinal: entry.ordinal,
         }));
       } else {
-        base = [];
+        source = [];
       }
-    } else {
-      base = all.map((t) => ({ key: t.id, trackId: t.id, track: t }));
     }
 
     // Column 1: Genre | Scene | Label
@@ -1029,6 +1150,26 @@ export class LibraryView {
     if (this.albumSel != null) f3 = albums.get(this.albumSel)!.rows;
     else if (this.albumMode === "gems") f3 = albumEntries.flatMap(([, a]) => a.rows);
     else f3 = f2;
+    this.browserPick = f3;
+
+    if (source !== null) {
+      if (this.activeCrateId !== null && this.hasBrowserPick()) {
+        // A Smart Crate pinned inside a playlist keeps filtering that playlist by its picks,
+        // tested on each row's own tags so external (ext:) items count too.
+        const gemKeys = this.albumMode === "gems" && this.albumSel == null ? new Set(albumEntries.map(([k]) => k)) : null;
+        f3 = source.filter((r) => {
+          const t = r.track;
+          if (!t) return false;
+          if (this.facetSel != null && !this.facetsOf(t).includes(this.facetSel)) return false;
+          if (this.artistSel != null && !this.artistsOf(t).includes(this.artistSel)) return false;
+          if (this.albumSel != null && albumKey(t) !== this.albumSel) return false;
+          if (gemKeys && !(gemKeys.has(albumKey(t)) || (t.id.startsWith("ext:") && t.play_count === 0))) return false;
+          return true;
+        });
+      } else {
+        f3 = source;
+      }
+    }
 
     if (this.bpmMin != null || this.bpmMax != null || this.camelotKey || this.unplayedOnly) {
       const rules = {
@@ -1068,10 +1209,12 @@ export class LibraryView {
       const pl = this.activePlaylistSummary();
       if (pl) filterParts.push(pl.name);
     }
-    if (this.facetSel) filterParts.push(this.facetSel);
-    if (this.artistSel) filterParts.push(this.artistSel);
-    if (this.albumSel) filterParts.push(albums.get(this.albumSel)?.label ?? this.albumSel);
-    else if (this.albumMode === "gems") filterParts.push("Unheard Gems");
+    if (this.cascadeFiltersMain()) {
+      if (this.facetSel) filterParts.push(this.facetSel);
+      if (this.artistSel) filterParts.push(this.artistSel);
+      if (this.albumSel) filterParts.push(albums.get(this.albumSel)?.label ?? this.albumSel);
+      else if (this.albumMode === "gems") filterParts.push("Unheard Gems");
+    }
     if (this.bpmMin != null || this.bpmMax != null) {
       filterParts.push(`${this.bpmMin ?? "…"}–${this.bpmMax ?? "…"} BPM`);
     }
@@ -1083,11 +1226,30 @@ export class LibraryView {
       store.emit("prefs");
     }
 
-    this.facetList.setItems(facetItems, keepScroll);
-    this.artistList.setItems(artistItems, keepScroll);
-    this.albumList.setItems(albumItems, keepScroll);
+    // Each browser column keeps its scroll unless what it lists changed (a pick upstream of it);
+    // then it shows its picked row, or the top.
+    const scope = {
+      facet: this.facetMode,
+      artist: `${this.facetMode}|${this.facetSel ?? ""}|${this.artistMode}`,
+      album: `${this.facetMode}|${this.facetSel ?? ""}|${this.artistMode}|${this.artistSel ?? ""}|${this.albumMode}`,
+    };
+    const fillCol = (id: "facet" | "artist" | "album", list: VirtualList<CascadeItem>, items: CascadeItem[]) => {
+      const same = keepScroll || scope[id] === this.cascadeScope[id];
+      list.setItems(items, same);
+      this.cascadeScope[id] = scope[id];
+      if (!same) {
+        const sel = this.selOf(id);
+        const idx = sel == null ? -1 : items.findIndex((it) => it.key === sel);
+        if (idx > 0) list.scrollToIndex(idx, true);
+      }
+    };
+    fillCol("facet", this.facetList, facetItems);
+    fillCol("artist", this.artistList, artistItems);
+    fillCol("album", this.albumList, albumItems);
 
     const nextSig = this.filterSig();
+    // Browsing beside a playlist leaves the list as it is: same rows, same scroll.
+    if (nextSig === this.lastFilterSig && !this.cascadeFiltersMain()) keepScroll = true;
     const saved = !keepScroll && nextSig !== this.lastFilterSig ? this.scrollMemory.restore(nextSig) : undefined;
     this.lastFilterSig = nextSig;
     if (saved) {
@@ -1139,6 +1301,21 @@ export class LibraryView {
       this.statusChips.append(b);
     };
 
+    // Browsing beside a playlist: say what the browser holds and offer the one-click add.
+    if (!this.cascadeFiltersMain() && this.hasBrowserPick()) {
+      const n = this.browserPick.length;
+      const pl = this.activePlaylistSummary();
+      const what = `${n.toLocaleString()} track${n === 1 ? "" : "s"} in browser`;
+      if (pl?.capabilities.can_append && n > 0) {
+        addChip(`${what} · Add to "${pl.name}" (Enter)`, () => this.activateBrowser(), "status-rule-chip status-browser-add");
+      } else {
+        addChip(`${what} · Clear ×`, () => {
+          this.facetSel = this.artistSel = this.albumSel = null;
+          this.recompute();
+        });
+      }
+    }
+
     // P1-3: 1-click Reset to stored playlist order (+ optional Save Order) when temporarily sorted inside a playlist.
     if (this.isInPlaylist() && this.playlistSortKey !== null) {
       const colLabel = COLS.find((c) => c.key === this.playlistSortKey)?.label ?? this.playlistSortKey;
@@ -1152,7 +1329,7 @@ export class LibraryView {
         },
         "status-rule-chip status-sort-reset",
       );
-      if (this.facetSel === null && this.artistSel === null && this.albumSel === null && this.albumMode === "all" && !this.bpmMin && !this.bpmMax && !this.camelotKey && !this.unplayedOnly) {
+      if (!(this.cascadeFiltersMain() && this.hasBrowserPick()) && !this.bpmMin && !this.bpmMax && !this.camelotKey && !this.unplayedOnly) {
         addChip(
           "Save as playlist order",
           () => void this.commitPermanentSort(),
@@ -1260,13 +1437,17 @@ export class LibraryView {
     );
   }
 
-  /** Clears filters/selection and points the rail at `id` (Library = null). */
-  private resetForRailSource(id: string | null) {
+  /**
+   * Clears filters/selection and points the rail at `id` (Library = null). A rail click keeps the
+   * browser's picks (`keepBrowser`): the browser is its own panel, so switching what the track
+   * list shows never loses your place in it.
+   */
+  private resetForRailSource(id: string | null, keepBrowser = false) {
     this.activeCrateId = null;
     this.playlistSel = id;
     this.playlistSortKey = null;
     this.playlistSortDir = 1;
-    this.facetSel = this.artistSel = this.albumSel = null;
+    if (!keepBrowser) this.facetSel = this.artistSel = this.albumSel = null;
     this.bpmMin = this.bpmMax = null;
     this.camelotKey = null;
     this.unplayedOnly = false;
@@ -1364,16 +1545,20 @@ export class LibraryView {
     return this.drawer.isOpen();
   }
 
+  /**
+   * Inspector pill (Creator / Label / Scene / Genre): points the browser at it. With the Library
+   * open that filters the list; with a playlist open the playlist stays put.
+   */
   applyFilterPill(kind: FilterPillKind, value: string) {
-    this.activeCrateId = null;
-    this.playlistSel = null;
-    this.playlistSortKey = null;
+    this.leaveCrate();
     this.albumSel = null;
     this.albumMode = "all";
-    this.bpmMin = null;
-    this.bpmMax = null;
-    this.camelotKey = null;
-    this.unplayedOnly = false;
+    if (this.playlistSel === null) {
+      this.bpmMin = null;
+      this.bpmMax = null;
+      this.camelotKey = null;
+      this.unplayedOnly = false;
+    }
     if (kind === "creator") {
       this.facetSel = null;
       this.artistMode = "creator";
@@ -1389,6 +1574,32 @@ export class LibraryView {
     this.renderCascadeHeads();
     this.renderRail();
     this.recompute();
+  }
+
+  /**
+   * Ctrl+K artist/album result: shows it in the browser (genre cleared, artist → album picked) and
+   * focuses that column, so Enter / right-click / Ctrl+C act on it. The track list changes only
+   * when it is showing the Library.
+   */
+  browseTo(kind: "artist" | "album", artistKey: string | null, albumKey?: string) {
+    this.leaveCrate();
+    this.facetSel = null;
+    if (this.artistMode !== "moniker") {
+      this.artistMode = "moniker";
+      uiPrefs.save({ artistMode: "moniker" });
+    }
+    if (this.albumMode !== "all") {
+      this.albumMode = "all";
+      uiPrefs.save({ albumMode: "all" });
+    }
+    this.artistSel = artistKey;
+    this.albumSel = kind === "album" ? albumKey ?? null : null;
+    this.cascadeScope = { facet: "", artist: "", album: "" }; // re-centre every column on its pick
+    this.renderCascadeHeads();
+    this.renderRail();
+    this.recompute();
+    const list = kind === "album" ? this.albumList : this.artistList;
+    list.viewport.focus({ preventScroll: true });
   }
 
   /** Clears filters and scrolls `id` into view (used by Ctrl+K "reveal" & Locate playing). */
@@ -1422,7 +1633,7 @@ export class LibraryView {
     }
   }
 
-  private applyMutationResult(res: PlaylistMutationResult, opts?: { snapToInserted?: boolean }) {
+  private applyMutationResult(res: PlaylistMutationResult, opts?: { snapToInserted?: boolean; insertedIds?: readonly string[] }) {
     this.registerExtraTracks(res.extra_tracks ?? []);
     if (!res.summary) {
       // Deleted native playlist
@@ -1460,7 +1671,7 @@ export class LibraryView {
       }
       this.recompute(true);
       if (shouldSnap) {
-        const plan = computeAppendSnapPlan(this.rows, res.entries, res.inserted_count);
+        const plan = computeAppendSnapPlan(this.rows, res.entries, res.inserted_count, opts?.insertedIds);
         if (plan.visibleIndices.length > 0) {
           this.selectedKeys.clear();
           for (const rowIdx of plan.visibleIndices) {
@@ -1495,17 +1706,24 @@ export class LibraryView {
     return next;
   }
 
+  /**
+   * `op` may be a function: it is built when the mutation's turn comes, after earlier queued
+   * mutations of this playlist have landed (a paste anchor must survive a preceding cut).
+   * Returning null skips the mutation.
+   */
   private runPlaylistMutation(
     playlistId: string,
-    op: PlaylistMutationOp,
+    op: PlaylistMutationOp | (() => PlaylistMutationOp | null),
     opts?: { undoMessage?: string; expectedRevision?: number },
   ): Promise<PlaylistMutationResult | null> {
     return this.enqueuePlaylistOp(playlistId, async () => {
       const sum = this.playlists.find((p) => p.id === playlistId);
       const rev = opts?.expectedRevision ?? sum?.revision ?? 1;
       try {
-        const res = await api.mutatePlaylist(playlistId, rev, newRequestId(), op);
-        this.applyMutationResult(res, { snapToInserted: op.op === "append" });
+        const resolved = typeof op === "function" ? op() : op;
+        if (!resolved) return null;
+        const res = await api.mutatePlaylist(playlistId, rev, newRequestId(), resolved);
+        this.applyMutationResult(res, { snapToInserted: resolved.op === "append", insertedIds: res.inserted_entry_ids });
         if (opts?.undoMessage && res.operation_id) {
           const opId = res.operation_id;
           toastAction({
@@ -2004,11 +2222,11 @@ export class LibraryView {
         name,
         playlistId: this.playlistSel,
         facetMode: this.facetMode,
-        facetSel: this.facetSel,
+        facetSel: this.cascadeFiltersMain() ? this.facetSel : null,
         artistMode: this.artistMode,
-        artistSel: this.artistSel,
-        albumMode: this.albumMode,
-        albumSel: this.albumSel,
+        artistSel: this.cascadeFiltersMain() ? this.artistSel : null,
+        albumMode: this.cascadeFiltersMain() ? this.albumMode : "all",
+        albumSel: this.cascadeFiltersMain() ? this.albumSel : null,
         bpmMin,
         bpmMax,
         camelotKey: keyRaw || null,
@@ -2060,7 +2278,7 @@ export class LibraryView {
             : `${name} (edited playlist)`;
       }
       li.addEventListener("click", () => {
-        this.resetForRailSource(id);
+        this.resetForRailSource(id, true);
         this.renderHeader();
         this.renderRail();
         if (plSummary) {
@@ -2105,7 +2323,7 @@ export class LibraryView {
       ? this.incomingTracks.length.toLocaleString()
       : "Set up";
     incomingLi.addEventListener("click", () => {
-      this.resetForRailSource(INCOMING_PLAYLIST_ID);
+      this.resetForRailSource(INCOMING_PLAYLIST_ID, true);
       this.renderHeader();
       this.renderRail();
       this.recompute();
@@ -2371,6 +2589,21 @@ export class LibraryView {
           this.selectAll();
           return;
         }
+        if (ctrl && !e.altKey && (e.key.toLowerCase() === "c" || e.key.toLowerCase() === "x")) {
+          const sel = this.selectedRowsInProjectedOrder();
+          const rows = sel.length ? sel : [this.focusedRow()].filter((r): r is ProjectedRow => !!r);
+          if (!rows.length) return;
+          e.preventDefault();
+          const copied = this.copyRows(rows, "table");
+          // Ctrl+X = copy, then remove exactly those rows from the open playlist (one Undo).
+          if (copied && e.key.toLowerCase() === "x") void this.removeRowsFromPlaylist(rows);
+          return;
+        }
+        if (ctrl && !e.altKey && e.key.toLowerCase() === "v") {
+          e.preventDefault();
+          void this.pasteClipboard(this.pasteAnchor());
+          return;
+        }
         if (e.key === "Delete" && this.activePlaylistSummary()?.capabilities.can_remove && this.selectedKeys.size > 0) {
           e.preventDefault();
           void this.removeSelectedFromPlaylist();
@@ -2470,24 +2703,72 @@ export class LibraryView {
           hoverQueueIndex: null,
           hoverSelfInsertIndex: null,
           scrollRaf: 0,
+          captureEl: this.viewport,
+          fromBrowser: false,
         };
       },
       { signal: sig },
     );
+    this.bindDragTarget(this.viewport);
+    window.addEventListener("blur", () => this.cancelDrag(), { signal: sig });
+  }
 
-    this.viewport.addEventListener(
+  /** Starts a (pending) drag of the browser's picks from a browser column row. */
+  private beginBrowserDrag(e: PointerEvent, vp: HTMLElement, pick: () => void) {
+    if (e.button !== 0) return;
+    this.drag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      active: false,
+      draggedRows: [],
+      canReorderSelf: false,
+      sourcePlaylistId: null,
+      sourcePlaylistRev: 1,
+      viewportRect: this.viewport.getBoundingClientRect(),
+      railTargets: [],
+      queueRect: null,
+      hoverRailId: null,
+      hoverQueueIndex: null,
+      hoverSelfInsertIndex: null,
+      scrollRaf: 0,
+      captureEl: vp,
+      fromBrowser: true,
+      pickOnStart: pick,
+    };
+  }
+
+  /** Pointer move/up/cancel for a drag whose pointer `el` captures. */
+  private bindDragTarget(el: HTMLElement) {
+    const sig = this.abortCtrl.signal;
+    el.addEventListener(
       "pointermove",
       (e) => {
         const d = this.drag;
-        if (!d || e.pointerId !== d.pointerId) return;
+        if (!d || e.pointerId !== d.pointerId || d.captureEl !== el) return;
         d.lastX = e.clientX;
         d.lastY = e.clientY;
 
         if (!d.active) {
           if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < DRAG_THRESHOLD_PX) return;
+          if (d.fromBrowser) {
+            // Picking recomputes (which cancels any drag), so pick with the drag set aside.
+            this.drag = null;
+            d.pickOnStart?.();
+            this.drag = d;
+            d.draggedRows = this.browserTracks();
+            if (!d.draggedRows.length) {
+              this.drag = null;
+              return;
+            }
+          }
           d.active = true;
+          // The click that ends a drag must not count as a click (a browser drop over another row
+          // would otherwise re-pick that row).
           this.suppressNextClick = true;
-          this.viewport.setPointerCapture(d.pointerId);
+          d.captureEl.setPointerCapture(d.pointerId);
           // Snapshot cached target rectangles once at drag start (zero DOM layout walk per pointermove).
           d.viewportRect = this.viewport.getBoundingClientRect();
           d.railTargets = [...this.railList.querySelectorAll<HTMLElement>(".rail-item[data-playlist-id]")].map((el) => ({
@@ -2513,11 +2794,11 @@ export class LibraryView {
       { signal: sig },
     );
 
-    this.viewport.addEventListener(
+    el.addEventListener(
       "pointerup",
       (e) => {
         const d = this.drag;
-        if (!d || e.pointerId !== d.pointerId) return;
+        if (!d || e.pointerId !== d.pointerId || d.captureEl !== el) return;
         const wasActive = d.active;
         const snapshot = d;
         this.cleanupDragVisuals(d);
@@ -2534,9 +2815,8 @@ export class LibraryView {
         this.cancelDrag();
       }
     };
-    this.viewport.addEventListener("pointercancel", onAbort, { signal: sig });
-    this.viewport.addEventListener("lostpointercapture", onAbort, { signal: sig });
-    window.addEventListener("blur", () => this.cancelDrag(), { signal: sig });
+    el.addEventListener("pointercancel", onAbort, { signal: sig });
+    el.addEventListener("lostpointercapture", onAbort, { signal: sig });
   }
 
   private startDragLoop() {
@@ -2600,7 +2880,29 @@ export class LibraryView {
       return;
     }
 
-    // 3. Check same-playlist reorder inside viewport (disabled in sorted/filtered projections)
+    // 3. Browser drag over the track list: insert into the open playlist (at the row when the
+    //    list shows stored order, else at the end).
+    if (
+      d.fromBrowser &&
+      this.activePlaylistSummary()?.capabilities.can_append &&
+      d.lastX >= d.viewportRect.left &&
+      d.lastX <= d.viewportRect.right &&
+      d.lastY >= d.viewportRect.top &&
+      d.lastY <= d.viewportRect.bottom
+    ) {
+      if (this.canReorderInTable()) {
+        const relY = d.lastY - d.viewportRect.top + this.viewport.scrollTop;
+        const insertIdx = Math.max(0, Math.min(this.rows.length, Math.round(relY / store.rowHeight)));
+        d.hoverSelfInsertIndex = insertIdx;
+        this.dragInsertLine.hidden = false;
+        this.dragInsertLine.style.transform = `translateY(${insertIdx * store.rowHeight}px)`;
+      } else {
+        d.hoverSelfInsertIndex = this.rows.length;
+      }
+      return;
+    }
+
+    // 4. Check same-playlist reorder inside viewport (disabled in sorted/filtered projections)
     if (
       d.canReorderSelf &&
       d.lastX >= d.viewportRect.left &&
@@ -2622,8 +2924,8 @@ export class LibraryView {
       cancelAnimationFrame(d.scrollRaf);
       d.scrollRaf = 0;
     }
-    if (d.active && this.viewport.hasPointerCapture(d.pointerId)) {
-      this.viewport.releasePointerCapture(d.pointerId);
+    if (d.active && d.captureEl.hasPointerCapture(d.pointerId)) {
+      d.captureEl.releasePointerCapture(d.pointerId);
     }
     for (const rt of d.railTargets) rt.el.classList.remove("is-drop-target");
     this.dragInsertLine.hidden = true;
@@ -2668,7 +2970,16 @@ export class LibraryView {
       return;
     }
 
-    // 3. Same-playlist reorder
+    // 3. Browser picks dropped on the open playlist
+    if (d.fromBrowser) {
+      const pl = this.activePlaylistSummary();
+      if (!pl || d.hoverSelfInsertIndex == null) return;
+      const items = d.draggedRows.map(toPlaylistItemInput).filter((x): x is PlaylistItemInput => !!x);
+      await this.addItemsToPlaylist(pl, items, this.anchorsAfter(d.hoverSelfInsertIndex - 1));
+      return;
+    }
+
+    // 4. Same-playlist reorder
     if (d.canReorderSelf && d.sourcePlaylistId && d.hoverSelfInsertIndex != null) {
       const movedSet = new Set(d.draggedRows.map((r) => r.key));
       // Preserve stored relative order of moved entries.
@@ -2763,6 +3074,116 @@ export class LibraryView {
     }
   }
 
+  // -------------------------------------------------------------- browser actions & clipboard
+
+  /**
+   * Adds `items` to `pl`: at the end, or before the first of `anchorCandidates` (entry ids in list
+   * order after the insertion point) still in the playlist when the mutation runs.
+   */
+  private async addItemsToPlaylist(pl: PlaylistSummary, items: PlaylistItemInput[], anchorCandidates: readonly string[] = []) {
+    if (!items.length) return;
+    if (!pl.capabilities.can_append) {
+      toast(`"${pl.name}" cannot be edited`, "error");
+      return;
+    }
+    const n = items.length;
+    const res = await this.runPlaylistMutation(
+      pl.id,
+      () => {
+        const live = new Set((this.playlistDetails.get(pl.id)?.entries ?? []).map((e) => e.entry_id));
+        const before = anchorCandidates.find((id) => live.has(id)) ?? null;
+        return { op: "append", items, before_entry_id: before };
+      },
+      { undoMessage: `Added ${n.toLocaleString()} track${n === 1 ? "" : "s"} to "${pl.name}"` },
+    );
+    if (res && res.inserted_count === 0) toast(`No tracks added to "${pl.name}"`);
+  }
+
+  /**
+   * Enter or double-click in the browser. With the Library open it plays the filtered list, as
+   * before; with a playlist open it adds the picked tracks to that playlist; with Recently Played
+   * or Incoming open (nothing to add to) it plays the picks.
+   */
+  private activateBrowser() {
+    if (this.cascadeFiltersMain()) {
+      this.playProjectedFrom(0);
+      return;
+    }
+    const rows = this.browserTracks();
+    if (!rows.length) return;
+    const pl = this.activePlaylistSummary();
+    if (pl?.capabilities.can_append) {
+      void this.addItemsToPlaylist(pl, rows.map(toPlaylistItemInput).filter((x): x is PlaylistItemInput => !!x));
+      return;
+    }
+    const playable = rows.filter((r) => r.trackId);
+    if (playable.length) void playFrom(playable.map((r) => r.trackId!), 0, playable.map((r) => r.key));
+  }
+
+  private openBrowserMenu(x: number, y: number, vp: HTMLElement) {
+    const rows = this.browserTracks();
+    if (!rows.length) {
+      toast("Pick a genre, artist or album first");
+      return;
+    }
+    this.openCapabilityMenu(rows, rows[0], x, y, vp, "browser");
+  }
+
+  /** Ctrl+C: remembers the tracks for Ctrl+V and puts their file paths on the system clipboard. */
+  private copyRows(rows: readonly ProjectedRow[], from: "table" | "browser"): number {
+    const items = rows.map(toPlaylistItemInput).filter((x): x is PlaylistItemInput => !!x);
+    if (!items.length) {
+      if (from === "browser") toast("Pick a genre, artist or album first");
+      return 0;
+    }
+    trackClipboard = items;
+    void navigator.clipboard?.writeText(items.map((i) => i.locator).join("\n")).catch(() => undefined);
+    toast(`Copied ${items.length.toLocaleString()} track${items.length === 1 ? "" : "s"} · Ctrl+V pastes into a playlist`);
+    return items.length;
+  }
+
+  /** Ctrl+V: inserts the copied tracks into the open playlist after the focused row, or at the end. */
+  private async pasteClipboard(anchorCandidates: readonly string[]) {
+    const pl = this.activePlaylistSummary();
+    if (!pl) {
+      toast("Open a playlist to paste tracks into", "error");
+      return;
+    }
+    if (!trackClipboard.length) {
+      toast("Nothing copied yet: select tracks and press Ctrl+C");
+      return;
+    }
+    await this.addItemsToPlaylist(pl, trackClipboard, anchorCandidates);
+  }
+
+  /**
+   * Where a paste lands: before the first row after `index` that still exists when the paste
+   * runs (rows being cut are skipped then), or at the end. Empty in a sorted/filtered view,
+   * where the on-screen spot is not a stored spot.
+   */
+  private anchorsAfter(index: number): string[] {
+    if (!this.canReorderInTable() || index < -1) return [];
+    return this.rows.slice(index + 1).map((r) => r.entry?.entry_id).filter((id): id is string => !!id);
+  }
+
+  private pasteAnchor(): string[] {
+    const i = this.focusedIndex();
+    return i < 0 ? [] : this.anchorsAfter(i);
+  }
+
+  /** Removes exactly `rows` from the open playlist (Ctrl+X removes what it copied, nothing else). */
+  private async removeRowsFromPlaylist(rows: readonly ProjectedRow[]) {
+    const pl = this.activePlaylistSummary();
+    if (!pl || !pl.capabilities.can_remove) return;
+    const entryIds = rows.map((r) => r.entry?.entry_id).filter((id): id is string => !!id);
+    if (!entryIds.length) return;
+    await this.runPlaylistMutation(
+      pl.id,
+      { op: "remove", entry_ids: entryIds },
+      { undoMessage: `Cut ${entryIds.length} track${entryIds.length === 1 ? "" : "s"} from "${pl.name}"` },
+    );
+  }
+
   private openAddToPlaylistSubmenu(anchorBtn: HTMLButtonElement, itemsToAdd: PlaylistItemInput[]) {
     this.submenu.textContent = "";
     const addBtn = (label: string, onClick: () => void, opts: { hint?: string; primary?: boolean } = {}) => {
@@ -2821,7 +3242,7 @@ export class LibraryView {
     const targetRows = selRows.length ? selRows : [focused];
     const savedFocusKey = focused.key;
     const restoreFocus: FocusTarget = trigger ?? (() => this.restoreTableFocus(savedFocusKey));
-    this.openCapabilityMenu(targetRows, focused, x, y, restoreFocus);
+    this.openCapabilityMenu(targetRows, focused, x, y, restoreFocus, "table");
   }
 
   private openCapabilityMenu(
@@ -2830,6 +3251,7 @@ export class LibraryView {
     x: number,
     y: number,
     restoreFocus: FocusTarget,
+    origin: "table" | "browser",
   ) {
     this.closeSubmenu(false);
     this.menuRestoreFocus = restoreFocus;
@@ -2886,7 +3308,17 @@ export class LibraryView {
     };
     const sep = () => this.menu.append(h("div", "ctx-sep", { role: "separator" }));
 
-    if (multi) {
+    const fromBrowser = origin === "browser";
+    if (fromBrowser) {
+      addHeader(`${count.toLocaleString()} track${multi ? "s" : ""} in browser`);
+      if (activePl?.capabilities.can_append) {
+        item(`Add to "${activePl.name}"`, () => void this.addItemsToPlaylist(activePl, playlistInputs), {
+          disabled: !playlistInputs.length,
+          hint: "Enter",
+        });
+        sep();
+      }
+    } else if (multi) {
       addHeader(`${count.toLocaleString()} tracks selected`);
     }
 
@@ -2894,8 +3326,13 @@ export class LibraryView {
     item(
       multi ? `Play ${playableIds.length.toLocaleString()} Selected` : "Play Now",
       () => {
-        if (multi) {
-          void playFrom(playableIds, 0, targetRows.filter(r => r.trackId).map(r => r.key));
+        if (multi || fromBrowser) {
+          void playFrom(
+            playableIds,
+            0,
+            targetRows.filter(r => r.trackId).map(r => r.key),
+            fromBrowser ? { kind: "library" } : this.currentSessionSource(),
+          );
         } else {
           const idx = this.keyToIndex.get(focused.key);
           if (idx != null) this.playProjectedFrom(idx);
@@ -2951,7 +3388,19 @@ export class LibraryView {
     });
     this.menu.append(subTrigger);
 
-    if (activePl) {
+    item(multi ? `Copy ${count.toLocaleString()} Tracks` : "Copy Track", () => this.copyRows(targetRows, origin), {
+      disabled: !playlistInputs.length,
+      hint: "Ctrl+C",
+    });
+    if (!fromBrowser && activePl) {
+      item(
+        trackClipboard.length ? `Paste ${trackClipboard.length.toLocaleString()} Track${trackClipboard.length === 1 ? "" : "s"}` : "Paste",
+        () => void this.pasteClipboard(this.pasteAnchor()),
+        { disabled: !trackClipboard.length || !activePl.capabilities.can_append, hint: "Ctrl+V" },
+      );
+    }
+
+    if (activePl && !fromBrowser) {
       if (activePl.capabilities.can_reorder && this.rows.length > 1) {
         item(
           multi ? `Sort ${count.toLocaleString()} Selected by Album / Track #` : "Sort Selected by Album / Track #",
@@ -3287,6 +3736,6 @@ export class LibraryView {
     if (!t) return;
     const row: ProjectedRow = { key: t.id, trackId: t.id, track: t };
     const r = anchor.getBoundingClientRect();
-    this.openCapabilityMenu([row], row, r.left, r.top - 8 - 280, anchor);
+    this.openCapabilityMenu([row], row, r.left, r.top - 8 - 280, anchor, "table");
   }
 }

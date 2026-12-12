@@ -365,6 +365,7 @@ mod library_playlists_config {
                         skipped_count: 0,
                         removed_count: 0,
                         moved_count: 0,
+                        inserted_entry_ids: vec![],
                         summary: None,
                         entries: vec![],
                         extra_tracks: vec![],
@@ -380,6 +381,7 @@ mod library_playlists_config {
                         skipped_count: 1,
                         removed_count: 2,
                         moved_count: 4,
+                        inserted_entry_ids: vec!["e-7".into(), "e-8".into(), "e-9".into()],
                         summary: Some(summary_full()),
                         entries: vec![entry_full()],
                         extra_tracks: vec![track_min()],
@@ -462,6 +464,7 @@ mod library_playlists_config {
             vec![
                 ("append", json!({ "op": "append", "items": [item] })),
                 ("append_skip", json!({ "op": "append", "items": [item], "skip_existing": true })),
+                ("append_before", json!({ "op": "append", "items": [item], "before_entry_id": "e-2" })),
                 ("remove", json!({ "op": "remove", "entry_ids": ["e1", "e2"] })),
                 ("move_to_end", json!({ "op": "move", "entry_ids": ["e1"], "before_entry_id": null })),
                 ("move_before_omitted", json!({ "op": "move", "entry_ids": ["e1"] })),

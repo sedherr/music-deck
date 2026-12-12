@@ -185,6 +185,9 @@ fn volume_key(path: &Path) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
     let dir = existing_ancestor(path)?;
+    // Resolve directory junctions and SUBST drives to their backing volume, or a junctioned
+    // library folder on another drive would look like a same-volume move.
+    let dir = fs::canonicalize(&dir).unwrap_or(dir);
     let mut buf = [0u16; 1024];
     // SAFETY: buffer is writable and sized; input is a valid wide string.
     unsafe { GetVolumePathNameW(&HSTRING::from(dir.as_os_str()), &mut buf) }.ok()?;

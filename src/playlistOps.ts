@@ -104,6 +104,8 @@ export function computeAppendSnapPlan(
   rows: readonly { key: string }[],
   resEntries: readonly { entry_id: string }[],
   insertedCount: number,
+  /** The ids the append created, when the backend reports them (a paste mid-list, or a live import that re-keyed every row). */
+  insertedIds?: readonly string[],
 ): AppendSnapPlan {
   if (insertedCount <= 0 || resEntries.length === 0) {
     return {
@@ -114,8 +116,9 @@ export function computeAppendSnapPlan(
       hiddenByFilter: false,
     };
   }
-  const start = Math.max(0, resEntries.length - insertedCount);
-  const newEntryIds = resEntries.slice(start).map((e) => e.entry_id);
+  const newEntryIds = insertedIds?.length
+    ? [...insertedIds]
+    : resEntries.slice(Math.max(0, resEntries.length - insertedCount)).map((e) => e.entry_id);
   const newIdSet = new Set(newEntryIds);
   const visibleIndices: number[] = [];
   for (let i = 0; i < rows.length; i++) {

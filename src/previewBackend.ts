@@ -667,6 +667,7 @@ export function createPreviewBackend(): Backend {
       skipped_count: 0,
       removed_count: 0,
       moved_count: 0,
+      inserted_entry_ids: [],
       summary: null,
       entries: [],
       extra_tracks: [],

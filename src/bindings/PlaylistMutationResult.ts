@@ -3,4 +3,4 @@ import type { PlaylistEntry } from "./PlaylistEntry";
 import type { PlaylistSummary } from "./PlaylistSummary";
 import type { Track } from "./Track";
 
-export type PlaylistMutationResult = { playlist_id: string, revision: number, operation_id: string | null, inserted_count: number, skipped_count: number, removed_count: number, moved_count: number, summary: PlaylistSummary | null, entries: Array<PlaylistEntry>, extra_tracks: Array<Track>, };
+export type PlaylistMutationResult = { playlist_id: string, revision: number, operation_id: string | null, inserted_count: number, skipped_count: number, removed_count: number, moved_count: number, inserted_entry_ids: Array<string>, summary: PlaylistSummary | null, entries: Array<PlaylistEntry>, extra_tracks: Array<Track>, };
