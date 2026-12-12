@@ -807,3 +807,33 @@ fn undo_candidates_map_canonical_paths_to_the_journaled_original_and_load_old_jo
     assert!(undo_candidates(&[raw.clone()], &jdir, ok).is_empty(), "already undone; garbage ignored");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The in-place audio check covers the bytes an overrunning metadata write would hit first
+/// (right after the region), the end of the file, and the file length.
+#[test]
+fn in_place_audio_check_catches_boundary_damage_and_length_changes() {
+    use std::io::Write;
+    let dir = temp_dir("boundary");
+    let a = dir.join("long.flac");
+    write_flac(&a, "A old");
+    let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
+    f.write_all(&vec![0x5Au8; 3 << 20]).unwrap();
+    drop(f);
+    let ao = { let mut f = File::open(&a).unwrap(); flac_meta::read_meta(&mut f).unwrap().audio_offset as usize };
+    let check = |p: &Path| audio_check(&mut File::open(p).unwrap(), Fmt::Flac, true).unwrap();
+    let base = check(&a);
+    let orig = fs::read(&a).unwrap();
+    for (what, at) in [("first audio byte", ao), ("last byte", orig.len() - 1)] {
+        let mut b = orig.clone();
+        b[at] ^= 0xFF;
+        fs::write(&a, &b).unwrap();
+        assert_ne!(check(&a), base, "{what} change must be caught");
+    }
+    let mut longer = orig.clone();
+    longer.push(0);
+    fs::write(&a, &longer).unwrap();
+    assert_ne!(check(&a), base, "length change must be caught");
+    fs::write(&a, &orig).unwrap();
+    assert_eq!(check(&a), base);
+    let _ = fs::remove_dir_all(&dir);
+}

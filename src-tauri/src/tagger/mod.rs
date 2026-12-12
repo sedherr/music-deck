@@ -754,6 +754,35 @@ fn audio_hash(file: &mut File, fmt: Fmt) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Audio bytes checked around an in-place FLAC write, from each end of the audio frames.
+const BOUNDARY_CHECK: u64 = 1 << 20;
+
+/// What proves a write left the audio alone. Whole-file writes (rebuilds, other formats) hash
+/// every audio byte. An in-place FLAC write is one contiguous write of exactly the metadata
+/// region at offset 0, so the only audio it could ever reach is what directly follows that
+/// region: hashing the first (and last) [`BOUNDARY_CHECK`] bytes of audio plus the file length
+/// catches any overrun without reading hundreds of MB from disk.
+fn audio_check(file: &mut File, fmt: Fmt, header_only: bool) -> Result<String, String> {
+    if !header_only {
+        return audio_hash(file, fmt);
+    }
+    use std::io::Read;
+    let start = flac_meta::read_meta(file)?.audio_offset;
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&start.to_le_bytes());
+    hasher.update(&end.to_le_bytes());
+    let head_end = end.min(start.saturating_add(BOUNDARY_CHECK));
+    let tail_start = end.saturating_sub(BOUNDARY_CHECK).max(head_end);
+    for (a, b) in [(start, head_end), (tail_start, end)] {
+        if b > a {
+            file.seek(SeekFrom::Start(a)).map_err(|e| e.to_string())?;
+            std::io::copy(&mut (&mut *file).take(b - a), &mut hasher).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn whole_hash(file: &mut File) -> Result<String, String> {
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut hasher = blake3::Hasher::new();
@@ -905,7 +934,7 @@ fn restore_header_from(
     if back != data {
         return Err("restored metadata does not match the safety copy".into());
     }
-    if audio_hash(file, fmt)? != audio_before {
+    if audio_check(file, fmt, true)? != audio_before {
         return Err("audio frames differ from before the write".into());
     }
     Ok(())
@@ -980,8 +1009,9 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
     ensure_writable_format(fmt).map_err(fail)?;
     let fields: Vec<TagField> = changes.keys().copied().collect();
     let before = read_fields_from(&mut file, fmt, &fields, true).map_err(fail)?;
-    let audio_before = audio_hash(&mut file, fmt).map_err(fail)?;
     let in_place = if matches!(fmt, Fmt::Flac) { flac_in_place_plan(&mut file, changes).map_err(fail)? } else { None };
+    let header_only = in_place.is_some();
+    let audio_before = audio_check(&mut file, fmt, header_only).map_err(fail)?;
     let safety = match &in_place {
         Some(bytes) => {
             let len = bytes.len() as u64;
@@ -993,8 +1023,20 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
 
     let outcome = (|| -> Result<Vec<TagField>, String> {
         let unsupported = match (&in_place, &safety) {
-            (Some(bytes), SafetyCopy::Header { len, .. }) => {
+            (Some(bytes), SafetyCopy::Header { len, file_len, .. }) => {
                 write_flac_header_in_place(&mut file, bytes, *len)?;
+                file.sync_all().map_err(|e| format!("flush: {e}"))?;
+                // The region reads back exactly as planned and the file did not grow or shrink.
+                use std::io::Read;
+                let mut back = vec![0u8; bytes.len()];
+                file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                file.read_exact(&mut back).map_err(|e| e.to_string())?;
+                if back != *bytes {
+                    return Err("metadata read back differs from what was written".into());
+                }
+                if file.metadata().map_err(|e| e.to_string())?.len() != *file_len {
+                    return Err("file length changed during an in-place tag write".into());
+                }
                 Vec::new()
             }
             _ => write_fields_to(&mut file, fmt, changes, backup)?,
@@ -1004,7 +1046,7 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
         if faults::hit(&unc, faults::Fault::FailVerify) {
             return Err("simulated verification failure".into());
         }
-        if audio_hash(&mut file, fmt)? != audio_before {
+        if audio_check(&mut file, fmt, header_only)? != audio_before {
             return Err("audio frames changed during the tag write".into());
         }
         let after = read_fields_from(&mut file, fmt, &fields, false)?;
