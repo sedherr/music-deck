@@ -765,6 +765,12 @@ test("v0.6.0 red-team wiring: paste anchor resolved at run time, Ctrl+X removes 
   const cmds = read("src-tauri/src/commands/settings.rs") + read("src-tauri/src/commands/moves.rs");
   assert.match(cmds, /RESCAN_AGAIN\.store\(true, Ordering::SeqCst\);/, "a rescan asked for mid-scan is queued");
   assert.match(cmds, /Files left the library again[\s\S]{0,400}spawn_standalone_rescan\(app\.clone\(\)\);/, "Undo Last Move rescans");
+  const scan = read("src-tauri/src/commands/settings.rs").match(/pub fn start_library_scan[\s\S]*?\n\}/)[0];
+  assert.match(scan, /if crate::db::indexer::is_running\(\) \{[\s\S]{0,300}spawn_standalone_rescan\(app\);\s*return Ok\(\(\)\);/,
+    "Scan during a running scan queues one more pass (a just-added folder is not missed)");
+  assert.match(scan, /e\.contains\("already running"\)[\s\S]{0,300}spawn_standalone_rescan\(app\.clone\(\)\);\s*return;/,
+    "losing the race to a background rescan is not reported as an error");
+  assert.match(cmds, /impl Drop for WorkerGuard[\s\S]{0,200}RESCAN_WORKER\.store\(false/, "a panicking rescan never blocks later rescans");
   assert.match(read("src-tauri/src/file_ops.rs"), /let dir = fs::canonicalize\(&dir\)\.unwrap_or\(dir\);/, "junctions resolve before GetVolumePathNameW");
 });
 

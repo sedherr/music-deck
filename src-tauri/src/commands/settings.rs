@@ -89,6 +89,15 @@ pub fn spawn_standalone_rescan(app: AppHandle) {
         return;
     }
     std::thread::spawn(move || {
+        // Clears RESCAN_WORKER however the thread ends (a panic in the scan included), so later
+        // rescans are never blocked for the rest of the session.
+        struct WorkerGuard;
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                RESCAN_WORKER.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let guard = WorkerGuard;
         loop {
             while crate::db::indexer::is_running() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -111,7 +120,7 @@ pub fn spawn_standalone_rescan(app: AppHandle) {
                 Ok(_) => {}
             }
         }
-        RESCAN_WORKER.store(false, Ordering::SeqCst);
+        drop(guard);
         // A request that raced the exit: pick it up.
         if RESCAN_AGAIN.load(Ordering::SeqCst) {
             spawn_standalone_rescan(app);
@@ -128,6 +137,9 @@ pub fn start_library_scan(app: AppHandle) -> R<()> {
         return Err("Add at least one music folder before scanning.".into());
     }
     if crate::db::indexer::is_running() {
+        // A scan is already running with the folder list it started with: queue one more pass
+        // so folders added since (e.g. just now in Settings) are scanned too.
+        spawn_standalone_rescan(app);
         return Ok(());
     }
     std::thread::Builder::new()
@@ -143,6 +155,12 @@ pub fn start_library_scan(app: AppHandle) -> R<()> {
                 app_cb.emit_event(crate::ipc_events::INDEXER_PROGRESS, &prog);
             });
             if let Err(e) = res {
+                if e.contains("already running") {
+                    // A background rescan started between the check above and this scan: let it
+                    // run, then do one more pass instead of reporting an error.
+                    spawn_standalone_rescan(app.clone());
+                    return;
+                }
                 app.state::<AppState>().push_log("indexer", &e);
                 app.emit_event(
                     crate::ipc_events::INDEXER_PROGRESS,
