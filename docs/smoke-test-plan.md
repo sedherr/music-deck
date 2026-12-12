@@ -219,3 +219,25 @@ neither blocks the merge.
 | Every Layer D item ticked | **Not fully.** All ✓A items are covered by `npm run check`. Gaps: 15b's ✓C half (radio online/offline) rests on the accepted Radio limitation plus the A goldens; 18 isn't measured (next row); 22b needs CI. |
 | `list_tracks` size/time unchanged | **Unchanged by construction, not measured.** `Track` keeps its serde attributes (only a `ts_rs::TS` derive was added). The `list_tracks` body is identical to `release/v0.5.7`, and `api.listTracks` changed only its TS type. The one wire-visible change: a non-finite `uv` now gives `null` (W4). A timing on the 18k index needs the real catalog, which the sandbox mustn't open. Do it as a read-only snapshot measurement, or waive it. |
 | Backups restored; the real library never opened | **Met** for both runs (restore output above). |
+
+### Test runs, 2026-12-12 (HEAD `fb41755`)
+
+Covers the Gemini red-team fixes (`ea189b2`..`ea29acb`; review in
+`G:\My Drive\Agent-Hub\handoffs\2026-12-11_music-deck_ipc-refactor-redteam_RETURN.md`) and the
+follow-ups from today's testing: MusicBrainz retry (`047ee48`), faster in-place FLAC tag writes
+(`c089a1c`, `40f6bc2`), scroll kept on library reload (`dfca025`), match-score explanation
+(`595fc74`) and tags shown immediately after Apply (`fb41755`).
+
+| Layer | Result |
+|---|---|
+| A: `npm run check` (Windows) | **Green**: 30 Node tests, 151 Rust tests, IPC contract 96 commands / 19 events / 17 refinements, 0 Rust warnings. New tests cover the checker blind spots (mutation-tested by hand), the path-key fixture rows, BPM guards, header-only safety copies (restore, failed restore, rebuild still whole-file) and the boundary audio check. |
+| C: sandbox re-run | First attempt **void**: the sandbox under `%LOCALAPPDATA%\Temp` was deleted mid-run during a Temp cleanup (play and Recycle failed with os error 3). Rebuilt with `.smoke\make_sandbox.py` and re-run; reported working. Per-row results were not recorded for this run. |
+| Real build, own library (intentional) | **Find Tags with Discogs**: token saved, apply works. **MusicBrainz**: HTTP 503 on release lookup before `047ee48`, works after. **Apply speed**: slow on ~37-min FLACs before `c089a1c`/`40f6bc2` (whole-file copy, then full audio reads); confirmed much faster after (synthetic 400 MiB FLAC: ~3 s → ~15 ms in place). **Scroll jump to top after a tag write**: fixed in `dfca025`, confirmed. **New tags visible at once** (e.g. a missing date): `fb41755`, confirmed. "Sort option missing" in Incoming: not a regression; *Sort Selected by Album / Track #* only appears in reorderable playlists, unchanged since `release/v0.5.7`. |
+
+Not covered yet:
+- The Auto DJ half-start fix (`ea189b2`) was not reproduced; it needs a first pick that fails to open.
+- Layer B was not re-run after the preview backend's events were typed (`ea29acb`).
+- `list_tracks` timing is still unmeasured.
+- Layer A on macOS/Linux: first runs with this push.
+- `restore.ps1` (WebView state) was not recorded as run after the 12-12 sandbox run.
+- Red-team P2-1 (stale golden values) and P2-3 (`.gitattributes`) are deferred.
