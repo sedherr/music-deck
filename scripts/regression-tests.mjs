@@ -8,7 +8,8 @@ import test from "node:test";
 import ts from "typescript";
 
 const root = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+// Normalized to LF: Windows CI checks files out with CRLF, and source-matching regexes use \n.
+const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 
 const moduleCache = new Map();
 /** Transpiles a dependency-free TS module (type-only imports allowed) and imports it. */
