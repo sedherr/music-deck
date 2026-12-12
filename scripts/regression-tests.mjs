@@ -527,11 +527,11 @@ test("v0.6.0 browser: type-to-jump skips the All row, ignores decoration and cyc
   assert.equal(ta.push("z", 2000), "z", "a pause starts a new query");
 });
 
-test("v0.6.0 paste: a mid-list insert snaps to the new entries, not the last rows", async () => {
+test("v0.6.0 paste: a mid-list insert snaps to the ids the backend reports, not the last rows", async () => {
   const { computeAppendSnapPlan } = await loadPlaylistOps();
   const rows = [{ key: "a" }, { key: "x" }, { key: "y" }, { key: "b" }];
   const entries = rows.map((r) => ({ entry_id: r.key }));
-  const plan = computeAppendSnapPlan(rows, entries, 2, new Set(["a", "b"]));
+  const plan = computeAppendSnapPlan(rows, entries, 2, ["x", "y"]);
   assert.deepEqual(plan.newEntryIds, ["x", "y"]);
   assert.deepEqual(plan.visibleIndices, [1, 2]);
   assert.deepEqual(computeAppendSnapPlan(rows, entries, 2).newEntryIds, ["y", "b"], "plain append unchanged");
@@ -544,7 +544,7 @@ test("v0.6.0 browser wiring: library-wide browser, no snap to top, paste and cli
   assert.match(lib, /const same = keepScroll \|\| scope\[id\] === this\.cascadeScope\[id\];/, "columns keep scroll unless upstream changed");
   assert.match(lib, /typeaheadTarget\(list\.items\.map/);
   assert.match(lib, /e\.key\.toLowerCase\(\) === "c" \|\| e\.key\.toLowerCase\(\) === "x"/);
-  assert.match(lib, /before_entry_id: beforeEntryId/);
+  assert.match(lib, /return \{ op: "append", items, before_entry_id: before \};/);
   assert.match(lib, /this\.resetForRailSource\(id, true\)/, "rail clicks keep the browser's picks");
   const main = read("src/main.ts");
   assert.match(main, /library\.browseTo\("album", entry\.hit\.artistKey, entry\.hit\.key\)/);
@@ -574,4 +574,54 @@ test("v0.6.0 search: a description puts Sounds Similar first; a name never does"
   const main = read("src/main.ts");
   assert.match(main, /return soundFirst \? \[\.\.\.similar, \.\.\.names, \.\.\.local\] : \[\.\.\.names, \.\.\.local, \.\.\.similar\]/);
   assert.match(main, /if \(soundFirst\) sections\.push\(similar, names\);/, "render order matches entry order");
+});
+
+
+// ---------------------------------------------------------------- v0.6.0 red-team fixes (2026-12-12)
+
+test("v0.6.0 red-team: folder companions stay when any audio in the folder cannot move", async () => {
+  const { heldCompanions } = await loadPureModule("src/moveOps.ts");
+  const row = (source, status, is_companion = false) => ({ source, status, is_companion });
+  const items = [
+    row("C:\\In\\Album\\01.flac", "conflict"),
+    row("C:\\In\\Album\\02.flac", "ready"),
+    row("C:\\In\\Album\\album.cue", "ready", true),
+    row("C:\\In\\Other\\01.flac", "ready"),
+    row("C:\\In\\Other\\cover.jpg", "ready", true),
+  ];
+  const held = heldCompanions(items, new Set());
+  assert.ok(held.has("C:\\In\\Album\\album.cue"), "a conflicting sibling holds the cue back");
+  assert.ok(!held.has("C:\\In\\Other\\cover.jpg"), "a fully movable folder keeps its companions");
+});
+
+test("v0.6.0 red-team: compilations have no single artist; exact track titles are names, not descriptions", async () => {
+  const { buildSearchIndex, searchLibrary, prefersSoundSearch } = await loadPureModule("src/browse.ts");
+  const idx = buildSearchIndex([
+    mkTrack({ id: "c1", title: "Polygon Window", artist: "The Dice Man", album: "Artificial Intelligence", album_artist: "Various Artists" }),
+    mkTrack({ id: "c2", title: "Spiritual High", artist: "Musicology", album: "Artificial Intelligence", album_artist: "Various Artists" }),
+    mkTrack({ id: "s1", title: "Everything In Its Right Place", artist: "Radiohead", album: "Kid A" }),
+    mkTrack({ id: "s2", title: "Idioteque", artist: "Radiohead", album: "Kid A" }),
+  ]);
+  const comp = searchLibrary(idx, "artificial intelligence").albums[0];
+  assert.equal(comp.artistKey, null);
+  assert.equal(comp.tracks, 2);
+  assert.equal(searchLibrary(idx, "kid a").albums[0].artistKey, "Radiohead");
+  const q = "Everything In Its Right Place";
+  assert.equal(prefersSoundSearch(q, searchLibrary(idx, q)), false);
+});
+
+test("v0.6.0 red-team wiring: paste anchor resolved at run time, Ctrl+X removes what it copied, live re-key ids", () => {
+  const lib = read("src/views/LibraryView.ts");
+  assert.match(lib, /const resolved = typeof op === "function" \? op\(\) : op;/, "op built when its turn comes");
+  assert.match(lib, /anchorCandidates\.find\(\(id\) => live\.has\(id\)\)/, "first surviving row after the focus");
+  assert.match(lib, /if \(copied && e\.key\.toLowerCase\(\) === "x"\) void this\.removeRowsFromPlaylist\(rows\);/);
+  assert.doesNotMatch(lib, /this\.selectSingle\(this\.focusedIndex\(\)\)/);
+  assert.match(lib, /insertedIds: res\.inserted_entry_ids/);
+  assert.match(lib, /if \(this\.suppressNextClick\) \{\s*this\.suppressNextClick = false;\s*return;\s*\}\s*const item = itemAt\(e\);/, "browser click after a drag is eaten");
+  const store = read("src/store.ts");
+  assert.match(store, /store\.restorePending = false;\s*store\.pendingSeek = null;\s*store\.queueIndex--;/, "prev() leaves the restored track");
+  const cmds = read("src-tauri/src/commands.rs");
+  assert.match(cmds, /RESCAN_AGAIN\.store\(true, Ordering::SeqCst\);/, "a rescan asked for mid-scan is queued");
+  assert.match(cmds, /Files left the library again[\s\S]{0,400}spawn_standalone_rescan\(app\.clone\(\)\);/, "Undo Last Move rescans");
+  assert.match(read("src-tauri/src/file_ops.rs"), /let dir = fs::canonicalize\(&dir\)\.unwrap_or\(dir\);/, "junctions resolve before GetVolumePathNameW");
 });

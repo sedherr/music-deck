@@ -564,6 +564,9 @@ export async function prev(): Promise<void> {
     });
     return;
   }
+  // Leaving a restored-but-unloaded track: it is no longer the one Play should resume.
+  store.restorePending = false;
+  store.pendingSeek = null;
   store.queueIndex--;
   store.emit("queue");
   await api.playTrack(store.queue[store.queueIndex]).catch((e) => {

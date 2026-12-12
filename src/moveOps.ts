@@ -55,8 +55,10 @@ const parentDir = (p: string) => p.slice(0, Math.max(p.lastIndexOf("\\"), p.last
  * behind.
  */
 export function heldCompanions(items: readonly MoveRow[], excluded: ReadonlySet<string>): Set<string> {
+  // A folder is partial when any of its audio stays behind: unticked, or not movable at all
+  // (conflict / blocked / error). Its .cue, cover and logs then stay with what remains.
   const partialFolders = new Set(
-    items.filter((i) => !i.is_companion && i.status === "ready" && excluded.has(i.source)).map((i) => parentDir(i.source)),
+    items.filter((i) => !i.is_companion && (i.status !== "ready" || excluded.has(i.source))).map((i) => parentDir(i.source)),
   );
   return new Set(items.filter((i) => i.is_companion && partialFolders.has(parentDir(i.source))).map((i) => i.source));
 }

@@ -110,8 +110,8 @@ export interface AlbumHit {
   key: string;
   label: string;
   artist: string;
-  /** Moniker of the album's first track, so the browser can show the artist → album path. */
-  artistKey: string;
+  /** Moniker shared by every track on the album, so the browser can show artist → album; null for compilations. */
+  artistKey: string | null;
   year: number | null;
   tracks: number;
   score: number;
@@ -124,7 +124,7 @@ export interface SearchIndex {
   /** Per track: `hay` compacted (no spaces/symbols). */
   hayCompact: string[];
   artists: { key: string; names: string[]; tracks: number; albums: Set<string> }[];
-  albums: { key: string; label: string; artist: string; artistKey: string; year: number | null; tracks: number }[];
+  albums: { key: string; label: string; artist: string; artistKey: string | null; year: number | null; tracks: number }[];
 }
 
 export const albumKeyOf = (t: Pick<Track, "album" | "album_artist" | "artist">) => `${t.album}␟${t.album_artist ?? t.artist}`;
@@ -140,7 +140,7 @@ export function buildSearchIndex(tracks: readonly Track[]): SearchIndex {
   const hay: string[] = [];
   const hayCompact: string[] = [];
   const artists = new Map<string, { key: string; names: Set<string>; tracks: number; albums: Set<string> }>();
-  const albums = new Map<string, { key: string; label: string; artist: string; artistKey: string; year: number | null; tracks: number }>();
+  const albums = new Map<string, { key: string; label: string; artist: string; artistKey: string | null; year: number | null; tracks: number }>();
   for (const t of tracks) {
     const parts = [t.title, t.artist, t.album, t.album_artist ?? "", t.moniker ?? "", t.creator ?? "", t.label ?? "", t.genre ?? "", t.scene ?? ""];
     const variants: string[] = [];
@@ -168,6 +168,7 @@ export function buildSearchIndex(tracks: readonly Track[]): SearchIndex {
     let al = albums.get(ak);
     if (!al) albums.set(ak, (al = { key: ak, label: t.album || "—", artist: t.album_artist ?? t.artist, artistKey: mk, year: t.year, tracks: 0 }));
     al.tracks++;
+    if (al.artistKey !== null && al.artistKey !== mk) al.artistKey = null; // mixed artists: a compilation
   }
   return {
     tracks,
@@ -230,7 +231,10 @@ export function searchLibrary(idx: SearchIndex, query: string, limits = { artist
 export function prefersSoundSearch(query: string, res: SearchResults): boolean {
   const words = foldText(query).split(/\s+/).filter(Boolean);
   if (compactText(query).length < 3) return false;
-  const strongName = res.artists.some((a) => a.score >= 80) || res.albums.some((a) => a.score >= 80);
+  const strongName =
+    res.artists.some((a) => a.score >= 80) ||
+    res.albums.some((a) => a.score >= 80) ||
+    res.tracks.some((t) => scoreName(t.title, query) >= 80);
   if (strongName) return false;
   if (!res.artists.length && !res.albums.length && res.tracks.length < 3) return true;
   return words.length >= 3 && res.tracks.length < 5;

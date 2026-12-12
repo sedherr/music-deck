@@ -333,6 +333,8 @@ let albumHits: AlbumHit[] = [];
 let localHits: Track[] = [];
 /** The query reads as a description ("dusty jazz loops"): Sounds Similar is listed first. */
 let soundFirst = false;
+/** The user moved the highlight with the arrows; late semantic results must not move it. */
+let userMovedHighlight = false;
 let semanticHits: { t: Track; score: number | null }[] = [];
 let semanticState: "idle" | "loading" | "retrying" | "error" = "idle";
 let activeIdx = -1;
@@ -355,8 +357,10 @@ function resultEntries(): SearchEntry[] {
   return soundFirst ? [...similar, ...names, ...local] : [...names, ...local, ...similar];
 }
 
+/** Track rows in the order they are shown (and queued on Enter). */
 function resultTracks(): Track[] {
-  return [...localHits, ...semanticHits.map((s) => s.t)];
+  const similar = semanticHits.map((s) => s.t);
+  return soundFirst ? [...similar, ...localHits] : [...localHits, ...similar];
 }
 
 function renderResults() {
@@ -447,6 +451,7 @@ function runSearch() {
   albumHits = res.albums;
   localHits = res.tracks;
   soundFirst = prefersSoundSearch(q, res);
+  userMovedHighlight = false;
   activeIdx = resultEntries().length ? 0 : -1;
   clearTimeout(semanticTimer);
   semanticHits = [];
@@ -480,7 +485,14 @@ function runSearch() {
         }
       }
       // Sound-first: semantic rows were just prepended, so point the highlight at the best one.
-      if ((activeIdx < 0 || soundFirst) && resultEntries().length) activeIdx = 0;
+      if (soundFirst && !userMovedHighlight) {
+        // Semantic rows were prepended above everything: highlight the best one.
+        activeIdx = resultEntries().length ? 0 : -1;
+      } else if (soundFirst && activeIdx >= 0) {
+        activeIdx += semanticHits.length; // keep the row the user chose under the highlight
+      } else if (activeIdx < 0 && resultEntries().length) {
+        activeIdx = 0;
+      }
       renderResults();
     }, 220);
   }
@@ -539,8 +551,13 @@ searchInput.addEventListener("focus", (e) => {
 });
 searchInput.addEventListener("keydown", (e) => {
   const n = resultEntries().length;
-  if (e.key === "ArrowDown" && n) activeIdx = (activeIdx + 1) % n;
-  else if (e.key === "ArrowUp" && n) activeIdx = (activeIdx - 1 + n) % n;
+  if (e.key === "ArrowDown" && n) {
+    activeIdx = (activeIdx + 1) % n;
+    userMovedHighlight = true;
+  } else if (e.key === "ArrowUp" && n) {
+    activeIdx = (activeIdx - 1 + n) % n;
+    userMovedHighlight = true;
+  }
   else if (e.key === "Enter") return activate(activeIdx, e.shiftKey);
   else if (e.key === "Escape") {
     // Only reached when search-results is already hidden (otherwise escapeStack handles it).

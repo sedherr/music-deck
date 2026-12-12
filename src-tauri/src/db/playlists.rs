@@ -146,6 +146,10 @@ struct StoredMutationReceipt {
     removed_count: usize,
     moved_count: usize,
     deleted: bool,
+    /// Entry ids an Append created (a live import gets fresh ids for every row when it
+    /// materializes, so the caller cannot find the new rows by diffing).
+    #[serde(default)]
+    inserted_entry_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +161,7 @@ pub struct PlaylistMutationResult {
     pub skipped_count: usize,
     pub removed_count: usize,
     pub moved_count: usize,
+    pub inserted_entry_ids: Vec<String>,
     pub summary: Option<PlaylistSummary>,
     pub entries: Vec<PlaylistEntry>,
     pub extra_tracks: Vec<Track>,
@@ -1161,6 +1166,7 @@ pub fn mutate_playlist(
 
             let next_rev = cur_rev + 1;
             let mut inserted_count = 0usize;
+            let mut inserted_entry_ids: Vec<String> = Vec::new();
             let mut skipped_count = 0usize;
             let mut removed_count = 0usize;
             let mut moved_count = 0usize;
@@ -1278,6 +1284,7 @@ pub fn mutate_playlist(
                         inserted_count += 1;
                         new_ids.push(entry_id);
                     }
+                    inserted_entry_ids = new_ids.clone();
                     if let (Some(anchor), false) = (mapped_anchor.as_deref(), new_ids.is_empty()) {
                         let mut order: Vec<String> = Vec::with_capacity(cur_items.len() + new_ids.len());
                         for item in &cur_items {
@@ -1619,6 +1626,7 @@ pub fn mutate_playlist(
                 removed_count,
                 moved_count,
                 deleted,
+                inserted_entry_ids,
             };
             let receipt_json = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
             tx.execute(
@@ -1642,6 +1650,7 @@ pub fn mutate_playlist(
             skipped_count: receipt.skipped_count,
             removed_count: receipt.removed_count,
             moved_count: receipt.moved_count,
+            inserted_entry_ids: receipt.inserted_entry_ids,
             summary: None,
             entries: Vec::new(),
             extra_tracks: Vec::new(),
@@ -1657,6 +1666,7 @@ pub fn mutate_playlist(
         skipped_count: receipt.skipped_count,
         removed_count: receipt.removed_count,
         moved_count: receipt.moved_count,
+        inserted_entry_ids: receipt.inserted_entry_ids,
         summary: Some(detail.summary),
         entries: detail.entries,
         extra_tracks: detail.extra_tracks,
@@ -1814,6 +1824,8 @@ mod tests {
         let locs: Vec<&str> = pasted.entries.iter().map(|e| e.locator.as_str()).collect();
         assert_eq!(locs, vec!["Z:\\a.flac", "Z:\\x.flac", "Z:\\y.flac", "Z:\\b.flac"]);
         assert_eq!(pasted.inserted_count, 2);
+        let new_ids: Vec<&str> = pasted.entries[1..3].iter().map(|e| e.entry_id.as_str()).collect();
+        assert_eq!(pasted.inserted_entry_ids, new_ids, "the result names exactly the new rows");
 
         // An anchor from another playlist is refused and nothing changes.
         let bad = mutate_playlist(

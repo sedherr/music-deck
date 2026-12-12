@@ -777,6 +777,8 @@ export interface PlaylistMutationResult {
   skipped_count: number;
   removed_count: number;
   moved_count: number;
+  /** Entry ids an append created (exact even when a live import re-keys every row). */
+  inserted_entry_ids: string[];
   summary: PlaylistSummary | null;
   entries: PlaylistEntry[];
   extra_tracks: Track[];
