@@ -345,8 +345,13 @@ fn safety_copies_are_per_file_never_reused_and_a_failed_restore_halts_the_batch(
     assert_eq!((res.applied, res.failed), (0, 1));
     assert!(res.errors.iter().any(|e| e.contains("RESTORE FAILED")));
     assert_eq!(fs::read(&b).unwrap(), b_bytes, "file 2 is never touched after a failed restore");
-    let kept = jdir.join(format!("{op}.apply-0.safety-copy"));
-    assert_eq!(fs::read(&kept).unwrap(), a_bytes, "the only good copy of file 1 survives intact");
+    // Same-size tags fit the metadata region, so only that region was copied aside and
+    // written; the simulated restore failure damaged it, but the audio frames were never touched.
+    let kept = fs::read(jdir.join(format!("{op}.apply-0.safety-copy"))).unwrap();
+    assert!(!kept.is_empty() && kept.len() < a_bytes.len(), "header-only copy: {} bytes", kept.len());
+    assert_eq!(kept[..], a_bytes[..kept.len()], "the only good copy of file 1's metadata survives intact");
+    assert!(res.errors.iter().any(|e| e.contains("audio frames were not written")), "{:?}", res.errors);
+    assert_eq!(fs::read(&a).unwrap()[kept.len()..], a_bytes[kept.len()..], "audio frames untouched");
     assert!(!jdir.join(format!("{op}.apply-1.safety-copy")).exists());
     let j = load_journal(&jdir, &op).unwrap();
     assert_eq!(j.entries.len(), 1);
@@ -386,6 +391,99 @@ fn safety_copies_are_per_file_never_reused_and_a_failed_restore_halts_the_batch(
     fs::remove_file(&crash).unwrap();
     assert_eq!(undo_tags(&op2, &jdir, ok).unwrap().applied, 1, "works once the old copy is dealt with");
     assert_eq!(fs::read(&b).unwrap(), b_bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A FLAC whose new tags outgrow its metadata region is rebuilt (audio streamed from the safety
+/// copy), so the copy must be the whole file, and a failed restore keeps all of it.
+#[test]
+fn rebuilt_flac_keeps_a_whole_file_safety_copy() {
+    let dir = temp_dir("safety_rebuild");
+    let jdir = dir.join("journals");
+    let a = dir.join("grow.flac");
+    write_flac(&a, "A old");
+    let a_bytes = fs::read(&a).unwrap();
+    let long = "A much longer title that cannot fit in the old metadata region at all";
+    let op = uuid::Uuid::new_v4().to_string();
+    faults::inject("grow.flac", faults::Fault::FailVerify);
+    faults::inject(&format!("{op}.apply-0."), faults::Fault::FailRestore);
+    let res = apply_tags(
+        &[TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, long)]) }],
+        &jdir,
+        op.clone(),
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    faults::clear();
+    assert!(res.halted, "{:?}", res.errors);
+    assert!(res.errors.iter().any(|e| e.contains("original kept at")), "{:?}", res.errors);
+    assert_eq!(fs::read(jdir.join(format!("{op}.apply-0.safety-copy"))).unwrap(), a_bytes);
+
+    // Without faults the rebuild succeeds, the audio is unchanged and the copy is removed.
+    fs::write(&a, &a_bytes).unwrap();
+    let tail = flac_audio_tail(&a);
+    fs::remove_file(jdir.join(format!("{op}.apply-0.safety-copy"))).unwrap();
+    let op2 = uuid::Uuid::new_v4().to_string();
+    let res = apply_tags(
+        &[TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, long)]) }],
+        &jdir,
+        op2.clone(),
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    assert_eq!(res.applied, 1, "{:?}", res.errors);
+    assert_eq!(title_of(&a).as_deref(), Some(long));
+    assert_eq!(flac_audio_tail(&a), tail);
+    assert!(!jdir.join(format!("{op2}.apply-0.safety-copy")).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// In-place FLAC writes copy only the metadata region aside; a verify failure restores it and
+/// the file is byte-identical, and a later successful write leaves no copy behind.
+#[test]
+fn in_place_flac_uses_a_header_only_copy_and_restores_exactly() {
+    let dir = temp_dir("safety_header");
+    let jdir = dir.join("journals");
+    let a = dir.join("same.flac");
+    write_flac(&a, "A old");
+    let a_bytes = fs::read(&a).unwrap();
+    let op = uuid::Uuid::new_v4().to_string();
+    faults::inject("same.flac", faults::Fault::FailVerify);
+    let res = apply_tags(
+        &[TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, "A new")]) }],
+        &jdir,
+        op,
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    faults::clear();
+    assert_eq!((res.applied, res.failed, res.halted), (0, 1, false), "{:?}", res.errors);
+    assert!(res.errors.iter().any(|e| e.contains("original restored")), "{:?}", res.errors);
+    assert_eq!(fs::read(&a).unwrap(), a_bytes, "restored byte-for-byte");
+
+    let op2 = uuid::Uuid::new_v4().to_string();
+    let res = apply_tags(
+        &[TagApplyFile { path: a.to_string_lossy().into(), set: set(&[(TagField::Title, "A new")]) }],
+        &jdir,
+        op2.clone(),
+        None,
+        None,
+        ok,
+    )
+    .unwrap();
+    assert_eq!(res.applied, 1, "{:?}", res.errors);
+    let after = fs::read(&a).unwrap();
+    assert_eq!(after.len(), a_bytes.len(), "in place: same length");
+    assert_eq!(title_of(&a).as_deref(), Some("A new"));
+    assert!(!jdir.join(format!("{op2}.apply-0.safety-copy")).exists());
+    assert_eq!(undo_tags(&op2, &jdir, ok).unwrap().applied, 1);
+    assert_eq!(fs::read(&a).unwrap(), a_bytes, "undo restores the original bytes");
     let _ = fs::remove_dir_all(&dir);
 }
 

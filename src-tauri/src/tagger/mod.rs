@@ -761,10 +761,11 @@ fn whole_hash(file: &mut File) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Copies the whole file aside before any write. The copy is a **new** file in the journal
+/// Copies the file aside before any write: all of it, or only its first `limit` bytes (the
+/// FLAC metadata region, for an in-place tag write). The copy is a **new** file in the journal
 /// folder (`create_new`: an existing copy, e.g. left by a failed restore or a crash, is never
 /// truncated or reused). Returns the blake3 of the bytes copied.
-fn backup_to(file: &mut File, backup: &Path) -> Result<String, String> {
+fn backup_to(file: &mut File, backup: &Path, limit: Option<u64>) -> Result<String, String> {
     if let Some(parent) = backup.parent() {
         prepare_journal_dir(parent)?;
     }
@@ -782,7 +783,15 @@ fn backup_to(file: &mut File, backup: &Path) -> Result<String, String> {
     })?;
     let mut hasher = blake3::Hasher::new();
     let mut tee = TeeWriter { out: &mut out, hasher: &mut hasher };
-    std::io::copy(file, &mut tee).map_err(|e| format!("write safety copy: {e}"))?;
+    use std::io::Read;
+    let copied = std::io::copy(&mut (&mut *file).take(limit.unwrap_or(u64::MAX)), &mut tee)
+        .map_err(|e| format!("write safety copy: {e}"))?;
+    if limit.is_some_and(|n| n != copied) {
+        // Nothing was written to the file yet, so this partial copy holds nothing worth keeping.
+        drop(out);
+        let _ = fs::remove_file(backup);
+        return Err("safety copy came out short of the metadata region".into());
+    }
     out.sync_all().map_err(|e| format!("flush safety copy: {e}"))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -818,6 +827,86 @@ fn restore_from(file: &mut File, backup: &Path, original_hash: &str) -> Result<(
     file.sync_all().map_err(|e| e.to_string())?;
     if whole_hash(file)? != original_hash {
         return Err("restored bytes do not match the safety copy".into());
+    }
+    Ok(())
+}
+
+/// What was copied aside before a write, and how a restore is proven.
+enum SafetyCopy {
+    /// The whole file: needed whenever audio frames are rewritten or moved (MP3, Ogg, MP4, and
+    /// FLAC files whose new tags do not fit the existing metadata region).
+    Whole { hash: String },
+    /// Only the FLAC metadata region `[0, len)`. Used when the new tags fit that region exactly
+    /// (absorbing padding): the write then covers `[0, len)` and nothing after it, so the audio
+    /// frames are never written. Copying a few KB instead of the whole file is what makes these
+    /// writes fast on long tracks.
+    Header { len: u64, hash: String, file_len: u64 },
+}
+
+/// The in-place FLAC metadata bytes for `changes`, if they fit the current metadata region
+/// exactly; `None` when the file needs a rebuild (or is not a plain `fLaC` stream).
+fn flac_in_place_plan(file: &mut File, changes: &FieldMap) -> Result<Option<Vec<u8>>, String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let meta = flac_meta::read_meta(file)?;
+    let mut vc = meta.comments()?;
+    for (f, v) in changes {
+        vc.set_all(f.vorbis_key(), &v.0);
+    }
+    Ok(match flac_meta::plan_write(&meta, &vc)? {
+        flac_meta::FlacWritePlan::InPlace(bytes) if bytes.len() as u64 == meta.audio_offset && bytes.starts_with(b"fLaC") => {
+            Some(bytes)
+        }
+        _ => None,
+    })
+}
+
+/// Writes the in-place metadata region. Refuses anything but exactly `region_len` bytes, so it
+/// can never reach the audio frames that follow.
+fn write_flac_header_in_place(file: &mut File, bytes: &[u8], region_len: u64) -> Result<(), String> {
+    use std::io::Write;
+    if bytes.len() as u64 != region_len {
+        return Err("refusing in-place write: new metadata does not match the region size".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| format!("write metadata: {e}"))?;
+    file.flush().map_err(|e| e.to_string())
+}
+
+/// Restores a [`SafetyCopy::Header`] through the same handle, then proves it: the copy is
+/// intact, the file has its original length, its first `len` bytes are the copy, and the audio
+/// frames hash as before the write.
+fn restore_header_from(
+    file: &mut File,
+    backup: &Path,
+    (len, hash, file_len): (u64, &str, u64),
+    fmt: Fmt,
+    audio_before: &str,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let data = fs::read(backup).map_err(|e| format!("open safety copy: {e}"))?;
+    if data.len() as u64 != len || blake3::hash(&data).to_hex().as_str() != hash {
+        return Err("safety copy does not match what was copied aside".into());
+    }
+    #[cfg(test)]
+    if faults::hit(backup, faults::Fault::FailRestore) {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        file.write_all(&vec![0u8; data.len()]).map_err(|e| e.to_string())?;
+        return Err("simulated I/O error during restore".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(&data).map_err(|e| format!("restore from safety copy: {e}"))?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != file_len {
+        return Err("file length changed".into());
+    }
+    let mut back = vec![0u8; data.len()];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut back).map_err(|e| e.to_string())?;
+    if back != data {
+        return Err("restored metadata does not match the safety copy".into());
+    }
+    if audio_hash(file, fmt)? != audio_before {
+        return Err("audio frames differ from before the write".into());
     }
     Ok(())
 }
@@ -892,10 +981,24 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
     let fields: Vec<TagField> = changes.keys().copied().collect();
     let before = read_fields_from(&mut file, fmt, &fields, true).map_err(fail)?;
     let audio_before = audio_hash(&mut file, fmt).map_err(fail)?;
-    let original_hash = backup_to(&mut file, backup).map_err(fail)?;
+    let in_place = if matches!(fmt, Fmt::Flac) { flac_in_place_plan(&mut file, changes).map_err(fail)? } else { None };
+    let safety = match &in_place {
+        Some(bytes) => {
+            let len = bytes.len() as u64;
+            let file_len = file.metadata().map_err(|e| fail(e.to_string()))?.len();
+            SafetyCopy::Header { len, hash: backup_to(&mut file, backup, Some(len)).map_err(fail)?, file_len }
+        }
+        None => SafetyCopy::Whole { hash: backup_to(&mut file, backup, None).map_err(fail)? },
+    };
 
     let outcome = (|| -> Result<Vec<TagField>, String> {
-        let unsupported = write_fields_to(&mut file, fmt, changes, backup)?;
+        let unsupported = match (&in_place, &safety) {
+            (Some(bytes), SafetyCopy::Header { len, .. }) => {
+                write_flac_header_in_place(&mut file, bytes, *len)?;
+                Vec::new()
+            }
+            _ => write_fields_to(&mut file, fmt, changes, backup)?,
+        };
         file.sync_all().map_err(|e| format!("flush: {e}"))?;
         #[cfg(test)]
         if faults::hit(&unc, faults::Fault::FailVerify) {
@@ -921,16 +1024,30 @@ fn write_and_verify(path: &str, changes: &FieldMap, backup: &Path) -> Result<(Fi
             let _ = fs::remove_file(backup);
             Ok((before, unsupported))
         }
-        Err(e) => match restore_from(&mut file, backup, &original_hash) {
-            Ok(()) => {
-                let _ = fs::remove_file(backup);
-                Err(WriteError::Failed(format!("{e}; original restored")))
+        Err(e) => {
+            let restored = match &safety {
+                SafetyCopy::Whole { hash } => restore_from(&mut file, backup, hash),
+                SafetyCopy::Header { len, hash, file_len } => {
+                    restore_header_from(&mut file, backup, (*len, hash, *file_len), fmt, &audio_before)
+                }
+            };
+            let kept = match &safety {
+                SafetyCopy::Whole { .. } => "original kept at".to_string(),
+                SafetyCopy::Header { len, .. } => {
+                    format!("original metadata (first {len} bytes; the audio frames were not written) kept at")
+                }
+            };
+            match restored {
+                Ok(()) => {
+                    let _ = fs::remove_file(backup);
+                    Err(WriteError::Failed(format!("{e}; original restored")))
+                }
+                Err(re) => Err(WriteError::RestoreFailed(format!(
+                    "{e}; RESTORE FAILED ({re}): {kept} {}",
+                    paths::display_path(&backup.to_string_lossy())
+                ))),
             }
-            Err(re) => Err(WriteError::RestoreFailed(format!(
-                "{e}; RESTORE FAILED ({re}): original kept at {}",
-                paths::display_path(&backup.to_string_lossy())
-            ))),
-        },
+        }
     }
 }
 
