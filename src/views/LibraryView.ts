@@ -371,10 +371,12 @@ export class LibraryView {
 
     this.unsubs.push(
       store.sub("tracks", () => {
+        // A library reload (rescan after tag writes, music-core sync) refreshes the data in
+        // place: the view keeps its scroll position and does not jump to the playing track.
         this.renderRail();
-        this.recompute();
+        this.recompute(true);
         if (this.isInPlaylist() && this.playlistSel) {
-          void this.loadPlaylistDetail(this.playlistSel, true);
+          void this.loadPlaylistDetail(this.playlistSel, false, true);
         }
       }),
       store.sub("incoming", () => {
@@ -493,7 +495,7 @@ export class LibraryView {
   refreshPlaylists(): void {
     void this.loadPlaylists();
     if (this.isInPlaylist() && this.playlistSel) {
-      void this.loadPlaylistDetail(this.playlistSel, true);
+      void this.loadPlaylistDetail(this.playlistSel, false, true);
     }
   }
 
@@ -1522,7 +1524,7 @@ export class LibraryView {
                 } catch (err) {
                   toast(`Cannot undo: ${err}`, "error");
                   void this.loadPlaylists();
-                  if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+                  if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId, false, true);
                 }
               });
             },
@@ -1534,7 +1536,7 @@ export class LibraryView {
         if (msg.includes("CONFLICT")) {
           toast(`Playlist changed externally — reloading (${msg})`, "error");
           void this.loadPlaylists();
-          if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId);
+          if (this.playlistSel === playlistId) void this.loadPlaylistDetail(playlistId, false, true);
         } else {
           toast(`Playlist update failed: ${msg}`, "error");
         }
@@ -1552,11 +1554,12 @@ export class LibraryView {
     }
     this.renderRail();
     if (this.isInPlaylist() && this.playlistSel) {
-      void this.loadPlaylistDetail(this.playlistSel);
+      void this.loadPlaylistDetail(this.playlistSel, false, true);
     }
   }
 
-  private async loadPlaylistDetail(id: string, snapToPlaying = false) {
+  /** `refresh`: same playlist, newer data (keep the scroll position, never snap). */
+  private async loadPlaylistDetail(id: string, snapToPlaying = false, refresh = false) {
     const run = this.playlistLoadRunner.next();
     try {
       const detail = await api.getPlaylist(id);
@@ -1567,8 +1570,8 @@ export class LibraryView {
       if (idx >= 0) this.playlists[idx] = detail.summary;
       this.renderRail();
       if (this.playlistSel === id) {
-        this.recompute(false);
-        if (snapToPlaying && store.followPlaying && store.nowPlayingId) {
+        this.recompute(refresh);
+        if (!refresh && snapToPlaying && store.followPlaying && store.nowPlayingId) {
           this.snapToTrackInView(store.nowPlayingId, true);
         }
       }
