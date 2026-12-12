@@ -601,6 +601,17 @@ test("Find Tags: written tags show on loaded tracks at once, and Undo puts the o
   assert.deepEqual([a.year, a.track_no, a.label, a.title], [null, 1, null, "Old"]);
   assert.equal(patchTrackFromTags(a, { style: "Ambient" }), false, "fields rows don't show are left to the rescan");
 
+  // Undo on an untagged file: rows fall back like the scanner does, never to blank cells.
+  const u = track("D:\\Music\\Broken\\no tags at all.wav");
+  reflectTagEdits([u], [{ path: u.path, set: { title: null, artist: null, album: "" } }]);
+  assert.deepEqual([u.title, u.artist, u.album], ["no tags at all", "Unknown Artist", "Broken"]);
+
+  // CUE sub-tracks share one file: a file-level title / track number is not copied onto each of them.
+  const cue1 = { ...track("D:\\Incoming\\Cue\\img.flac"), title: "Part One", track_no: 1, cue_start_sample: 0 };
+  const cue2 = { ...track("D:\\Incoming\\Cue\\img.flac"), title: "Part Two", track_no: 2, cue_start_sample: 882000 };
+  reflectTagEdits([cue1, cue2], [{ path: cue1.path, set: { title: "Whole", track_number: "1", album: "Cue LP" } }]);
+  assert.deepEqual([cue1.title, cue2.title, cue1.track_no, cue2.track_no, cue2.album], ["Part One", "Part Two", 1, 2, "Cue LP"]);
+
   // Cached non-catalog (ext:) tracks are re-read after Apply and Undo, in place (ids stay valid).
   const cmds = read("src-tauri/src/tagger/commands.rs");
   assert.equal((cmds.match(/state\.reprobe_external_tracks\(&res\.changed_paths\);/g) || []).length, 2, "apply and undo re-read ext: tracks");

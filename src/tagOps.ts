@@ -94,6 +94,15 @@ const intOrNull = (v: string | null | undefined) => {
 };
 const textOrNull = (v: string | null | undefined) => (v != null && v.trim() ? v : null);
 
+/** What the library scanner shows when a file has no title / artist / album tag (db/indexer.rs). */
+function scannerFallback(t: Track, field: "title" | "artist" | "album"): string {
+  const parts = t.path.split(/[\\/]/).filter(Boolean);
+  const name = parts[parts.length - 1] ?? "";
+  if (field === "title") return name.replace(/\.[^.]*$/, "") || "Untitled";
+  if (field === "artist") return t.album_artist || "Unknown Artist"; // scanner: album artist, then artist
+  return parts[parts.length - 2] ?? "Unknown Album";
+}
+
 /**
  * Shows written tags on a loaded track right away (optimistic UI). The next library rescan
  * replaces the row with what was read from the file, so this only needs to match the common
@@ -104,13 +113,13 @@ export function patchTrackFromTags(t: Track, set: TagValues): boolean {
   for (const [field, v] of Object.entries(set) as [TagField, string | null][]) {
     switch (field) {
       case "title":
-        t.title = v ?? "";
+        t.title = textOrNull(v) ?? scannerFallback(t, "title");
         break;
       case "artist":
-        t.artist = v ?? "";
+        t.artist = textOrNull(v) ?? scannerFallback(t, "artist");
         break;
       case "album":
-        t.album = v ?? "";
+        t.album = textOrNull(v) ?? scannerFallback(t, "album");
         break;
       case "album_artist":
         t.album_artist = textOrNull(v);
@@ -170,7 +179,12 @@ export function reflectTagEdits(tracks: Iterable<Track>, edits: readonly { path:
   if (!want.size) return 0;
   let n = 0;
   for (const t of tracks) {
-    const set = want.get(pathKey(t.path));
+    let set = want.get(pathKey(t.path));
+    if (set && t.cue_start_sample != null) {
+      // One file, several CUE tracks: a file-level title / track number isn't any one track's.
+      const { title: _title, track_number: _trackNo, ...rest } = set;
+      set = rest;
+    }
     if (set && patchTrackFromTags(t, set)) n++;
   }
   return n;
