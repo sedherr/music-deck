@@ -750,3 +750,18 @@ test("v0.6.0 red-team wiring: paste anchor resolved at run time, Ctrl+X removes 
   assert.match(cmds, /Files left the library again[\s\S]{0,400}spawn_standalone_rescan\(app\.clone\(\)\);/, "Undo Last Move rescans");
   assert.match(read("src-tauri/src/file_ops.rs"), /let dir = fs::canonicalize\(&dir\)\.unwrap_or\(dir\);/, "junctions resolve before GetVolumePathNameW");
 });
+
+test("Smart Crates are library-wide saved filters: picks always saved, no playlist link, no status-bar duplicates", () => {
+  const lib = read("src/views/LibraryView.ts");
+  const iface = lib.match(/interface SmartCrate \{[\s\S]*?\n\}/)[0];
+  assert.doesNotMatch(iface, /playlistId/, "a crate never records the open playlist");
+  assert.match(lib, /private smartCrates: SmartCrate\[\] = loadSmartCrates\(\);/, "legacy crates are normalized on load");
+  assert.doesNotMatch(lib.match(/function loadSmartCrates[\s\S]*?\n\}/)[0], /playlistId/, "the v0.6.0 playlist link is dropped");
+  const apply = lib.match(/private applySmartCrate\(crate: SmartCrate\) \{[\s\S]*?\n  \}/)[0];
+  assert.match(apply, /this\.playlistSel = null;/, "opening a crate shows the Library");
+  assert.doesNotMatch(apply, /loadPlaylistDetail/, "opening a crate never loads a playlist (the NOT_FOUND toast)");
+  assert.match(lib, /facetSel: this\.facetSel,\s*artistMode: this\.artistMode,\s*artistSel: this\.artistSel,\s*albumMode: this\.albumMode,\s*albumSel: this\.albumSel,/,
+    "browser picks are saved even while a playlist is open");
+  assert.match(lib, /saveBtn\.disabled = !parts\.length;/, "Save needs a pick or a rule");
+  assert.doesNotMatch(lib, /status-save-crate|status-browser-add|tracks in browser/, "status bar has no Save Crate button or browser pill");
+});
