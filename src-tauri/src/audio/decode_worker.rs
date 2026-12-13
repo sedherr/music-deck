@@ -14,15 +14,28 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::decoder::TrackDecoder;
 
-/// ~10.92 seconds of stereo PCM at 48 kHz (4 MB) so 7.8s neural stem lookahead never starves.
+/// ~10.92 seconds of stereo PCM at 48 kHz (4 MB) baseline; scales up with sample rate
+/// via [`decode_ring_samples_for`] so 7.8s neural stem lookahead never starves at 88.2–192 kHz.
 pub const DECODE_RING_SAMPLES: usize = 1 << 20;
+const DECODE_RING_MAX_SAMPLES: usize = 1 << 23; // 32 MB cap (192 kHz stereo = ~21.8 s)
 const DECODE_CHUNK_FRAMES: usize = 2048;
+
+/// Computes a ring capacity holding at least ~12 seconds of interleaved PCM at `sample_rate`
+/// and `channels` (never smaller than [`DECODE_RING_SAMPLES`], capped at 32 MB).
+pub fn decode_ring_samples_for(sample_rate: u32, channels: usize) -> usize {
+    let sr = sample_rate.max(44_100) as usize;
+    let ch = channels.max(1);
+    let target = sr.saturating_mul(ch).saturating_mul(12);
+    let rounded = (target.saturating_add(4095) / 4096).saturating_mul(4096);
+    rounded.clamp(DECODE_RING_SAMPLES, DECODE_RING_MAX_SAMPLES)
+}
 
 pub struct DecodeStream {
     pub epoch: u64,
     pub start_frame: u64,
     pub cons: Consumer<i32>,
     pub stem_cons: Option<Consumer<i32>>,
+    pub dropped_stem_frames: Arc<AtomicU64>,
     pub eof: Arc<AtomicBool>,
     err: Arc<Mutex<Option<String>>>,
 }
@@ -51,6 +64,7 @@ enum DecodeCmd {
         out_channels: usize,
         prod: Producer<i32>,
         stem_prod: Option<Producer<i32>>,
+        dropped_stem_frames: Arc<AtomicU64>,
         eof: Arc<AtomicBool>,
         err: Arc<Mutex<Option<String>>>,
     },
@@ -59,6 +73,7 @@ enum DecodeCmd {
         out_channels: usize,
         prod: Producer<i32>,
         stem_prod: Option<Producer<i32>>,
+        dropped_stem_frames: Arc<AtomicU64>,
         eof: Arc<AtomicBool>,
         err: Arc<Mutex<Option<String>>>,
     },
@@ -88,13 +103,15 @@ impl DecodeWorker {
 
     pub fn attach_with_tee(&self, dec: TrackDecoder, out_channels: usize, enable_stem_tee: bool) -> DecodeStream {
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let (prod, cons) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+        let cap = decode_ring_samples_for(dec.sample_rate, out_channels);
+        let (prod, cons) = RingBuffer::<i32>::new(cap);
         let (stem_prod, stem_cons) = if enable_stem_tee {
-            let (sp, sc) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+            let (sp, sc) = RingBuffer::<i32>::new(cap);
             (Some(sp), Some(sc))
         } else {
             (None, None)
         };
+        let dropped_stem_frames = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         let err = Arc::new(Mutex::new(None));
         let _ = self.tx.send(DecodeCmd::Attach {
@@ -102,26 +119,35 @@ impl DecodeWorker {
             out_channels,
             prod,
             stem_prod,
+            dropped_stem_frames: dropped_stem_frames.clone(),
             eof: eof.clone(),
             err: err.clone(),
         });
-        DecodeStream { epoch, start_frame: 0, cons, stem_cons, eof, err }
+        DecodeStream { epoch, start_frame: 0, cons, stem_cons, dropped_stem_frames, eof, err }
     }
 
     #[cfg(test)]
     pub fn seek(&self, frame: u64, out_channels: usize) -> DecodeStream {
-        self.seek_with_tee(frame, out_channels, false)
+        self.seek_with_tee(frame, 48_000, out_channels, false)
     }
 
-    pub fn seek_with_tee(&self, frame: u64, out_channels: usize, enable_stem_tee: bool) -> DecodeStream {
+    pub fn seek_with_tee(
+        &self,
+        frame: u64,
+        sample_rate: u32,
+        out_channels: usize,
+        enable_stem_tee: bool,
+    ) -> DecodeStream {
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let (prod, cons) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+        let cap = decode_ring_samples_for(sample_rate, out_channels);
+        let (prod, cons) = RingBuffer::<i32>::new(cap);
         let (stem_prod, stem_cons) = if enable_stem_tee {
-            let (sp, sc) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+            let (sp, sc) = RingBuffer::<i32>::new(cap);
             (Some(sp), Some(sc))
         } else {
             (None, None)
         };
+        let dropped_stem_frames = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         let err = Arc::new(Mutex::new(None));
         let _ = self.tx.send(DecodeCmd::Seek {
@@ -129,10 +155,11 @@ impl DecodeWorker {
             out_channels,
             prod,
             stem_prod,
+            dropped_stem_frames: dropped_stem_frames.clone(),
             eof: eof.clone(),
             err: err.clone(),
         });
-        DecodeStream { epoch, start_frame: frame, cons, stem_cons, eof, err }
+        DecodeStream { epoch, start_frame: frame, cons, stem_cons, dropped_stem_frames, eof, err }
     }
 
     pub fn stop(&self) {
@@ -162,6 +189,7 @@ struct ActiveJob {
     out_channels: usize,
     prod: Producer<i32>,
     stem_prod: Option<Producer<i32>>,
+    dropped_stem_frames: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
     err: Arc<Mutex<Option<String>>>,
     finished: bool,
@@ -170,13 +198,24 @@ struct ActiveJob {
 }
 
 #[inline]
-fn tee_to_stem(stem_prod: &mut Option<Producer<i32>>, samples: &[i32]) {
+fn tee_to_stem(
+    stem_prod: &mut Option<Producer<i32>>,
+    dropped_stem_frames: &Arc<AtomicU64>,
+    out_channels: usize,
+    samples: &[i32],
+) {
     if let Some(sp) = stem_prod.as_mut() {
         // Non-blocking tee: never stall the master decode ring if stem_worker is dormant/lagging.
+        // Record any dropped frames atomically so StemStream never mixes phase-shifted audio.
         if sp.slots() >= samples.len() {
             if let Ok(chunk) = sp.write_chunk_uninit(samples.len()) {
                 chunk.fill_from_iter(samples.iter().copied());
+                return;
             }
+        }
+        let dropped = (samples.len() / out_channels.max(1)) as u64;
+        if dropped > 0 {
+            dropped_stem_frames.fetch_add(dropped, Ordering::Release);
         }
     }
 }
@@ -230,7 +269,7 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
                 let slice = &j.pending[j.pending_off..j.pending_off + n];
                 if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
                     chunk.fill_from_iter(slice.iter().copied());
-                    tee_to_stem(&mut j.stem_prod, slice);
+                    tee_to_stem(&mut j.stem_prod, &j.dropped_stem_frames, j.out_channels, slice);
                     j.pending_off += n;
                 }
             }
@@ -267,7 +306,7 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
                         let slice = &j.pending[..n];
                         if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
                             chunk.fill_from_iter(slice.iter().copied());
-                            tee_to_stem(&mut j.stem_prod, slice);
+                            tee_to_stem(&mut j.stem_prod, &j.dropped_stem_frames, j.out_channels, slice);
                             j.pending_off = n;
                         }
                     }
@@ -281,7 +320,7 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
                         let slice = &scratch[..n];
                         if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
                             chunk.fill_from_iter(slice.iter().copied());
-                            tee_to_stem(&mut j.stem_prod, slice);
+                            tee_to_stem(&mut j.stem_prod, &j.dropped_stem_frames, j.out_channels, slice);
                         }
                     }
                     if n < scratch.len() {
@@ -304,12 +343,13 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
 
 fn apply_cmd(cmd: DecodeCmd, job: &mut Option<ActiveJob>) -> bool {
     match cmd {
-        DecodeCmd::Attach { dec, out_channels, prod, stem_prod, eof, err } => {
+        DecodeCmd::Attach { dec, out_channels, prod, stem_prod, dropped_stem_frames, eof, err } => {
             *job = Some(ActiveJob {
                 dec,
                 out_channels: out_channels.max(1),
                 prod,
                 stem_prod,
+                dropped_stem_frames,
                 eof,
                 err,
                 finished: false,
@@ -318,11 +358,12 @@ fn apply_cmd(cmd: DecodeCmd, job: &mut Option<ActiveJob>) -> bool {
             });
             true
         }
-        DecodeCmd::Seek { frame, out_channels, prod, stem_prod, eof, err } => {
+        DecodeCmd::Seek { frame, out_channels, prod, stem_prod, dropped_stem_frames, eof, err } => {
             if let Some(j) = job.as_mut() {
                 j.out_channels = out_channels.max(1);
                 j.prod = prod;
                 j.stem_prod = stem_prod;
+                j.dropped_stem_frames = dropped_stem_frames;
                 j.eof = eof;
                 j.err = err;
                 j.pending.clear();

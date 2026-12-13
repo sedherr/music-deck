@@ -41,6 +41,14 @@ pub fn default_global_hotkeys() -> HashMap<String, String> {
     m
 }
 
+pub const DEFAULT_STEM_CACHE_CAP_GB: u32 = 2;
+pub const MIN_STEM_CACHE_CAP_GB: u32 = 1;
+pub const MAX_STEM_CACHE_CAP_GB: u32 = 500;
+
+fn default_stem_cache_cap_gb() -> u32 {
+    DEFAULT_STEM_CACHE_CAP_GB
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct AppConfig {
@@ -54,6 +62,8 @@ pub struct AppConfig {
     pub core_tailscale_enabled: bool,
     pub core_tailscale_ip: Option<String>,
     pub stems_root: Option<String>,
+    #[serde(default = "default_stem_cache_cap_gb")]
+    pub stem_cache_cap_gb: u32,
     pub packs_root: Option<String>,
     pub ableton_path: Option<String>,
     pub global_hotkeys: HashMap<String, String>,
@@ -79,6 +89,7 @@ impl Default for AppConfig {
             core_tailscale_enabled: false,
             core_tailscale_ip: None,
             stems_root: None,
+            stem_cache_cap_gb: DEFAULT_STEM_CACHE_CAP_GB,
             packs_root: None,
             ableton_path: None,
             global_hotkeys: default_global_hotkeys(),
@@ -195,6 +206,27 @@ pub fn save(mut cfg: AppConfig) -> Result<AppConfig, String> {
         }
     }
     cfg.library_folders = clean_folders;
+
+    // Normalize and validate stems_root if configured (must not point into read-only music roots).
+    if let Some(raw_stems) = cfg.stems_root.take() {
+        let trimmed = raw_stems.trim().trim_end_matches(['\\', '/']).to_string();
+        if !trimmed.is_empty() {
+            paths::assert_writable(&trimmed)?;
+            for folder in &cfg.library_folders {
+                if paths::is_inside_root(&trimmed, folder) || paths::is_inside_root(folder, &trimmed) {
+                    return Err(format!(
+                        "Stem cache folder ({trimmed}) must be separate from read-only library folder ({folder})"
+                    ));
+                }
+            }
+            cfg.stems_root = Some(trimmed);
+        }
+    }
+    cfg.stem_cache_cap_gb = if cfg.stem_cache_cap_gb == 0 {
+        DEFAULT_STEM_CACHE_CAP_GB
+    } else {
+        cfg.stem_cache_cap_gb.clamp(MIN_STEM_CACHE_CAP_GB, MAX_STEM_CACHE_CAP_GB)
+    };
 
     // Normalize and validate dedicated writable ingest_root if configured.
     if let Some(raw_ingest) = cfg.ingest_root.take() {

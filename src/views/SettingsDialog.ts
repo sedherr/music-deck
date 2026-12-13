@@ -1762,14 +1762,48 @@ export class SettingsController {
           <div class="settings-hint">Tracks use identical content-addressed IDs in both modes, so your likes, play counts, and crates carry over seamlessly.</div>
         </div>
 
-        <h3>Stem Cache</h3>
+        <h3>Saved Stems (Optional)</h3>
         <div class="settings-info-card">
+          <div class="settings-hint" style="margin-top:0;margin-bottom:8px;">Stores separated instrument tracks (Vocals, Drums, Bass, Other) only when you export or pre-split songs for remixing or DAW use. Live playback with the Stem Strip (S) runs in memory and uses 0 MB on disk.</div>
           <div class="settings-kv-row">
-            <span class="muted">Cache usage</span>
+            <span class="muted">Storage used</span>
             <span>${st ? `${fmtBytes(st.bytes)} / ${fmtBytes(st.cap_bytes)} (${st.file_count} files)` : "Reading…"}</span>
           </div>
           <div class="settings-bar"><div class="settings-bar-fill" style="width:${pct}%"></div></div>
-          <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · automatically pruned when approaching 40 GB</div>
+          <label class="settings-field" style="margin-top:8px">
+            <span class="settings-label">Save folder</span>
+            <div class="settings-row-inline">
+              <input type="text" id="set-stems-root" class="settings-input" value="${esc(cfg?.stems_root ?? "")}" placeholder="Default app data stems folder" />
+              <button type="button" id="set-pick-stems-root" class="settings-btn">Browse…</button>
+              <button type="button" id="set-save-stems-root" class="settings-btn">Save</button>
+            </div>
+          </label>
+          <div class="settings-kv-row" style="margin-top:8px">
+            <span class="muted">Storage limit</span>
+            <select id="set-stem-cache-cap" class="settings-select">
+              ${(() => {
+                const curCap = cfg?.stem_cache_cap_gb ?? 2;
+                const presets: [number, string][] = [
+                  [1, "1 GB (~12–16 songs)"],
+                  [2, "2 GB (~25–35 songs · Recommended)"],
+                  [5, "5 GB (~65–85 songs)"],
+                  [10, "10 GB (~125–170 songs)"],
+                  [25, "25 GB (~300–425 songs)"],
+                  [50, "50 GB (~625–850 songs)"],
+                ];
+                const hasCur = presets.some(([gb]) => gb === curCap);
+                const opts = hasCur ? presets : [...presets, [curCap, `${curCap} GB (custom)`] as [number, string]].sort((a, b) => a[0] - b[0]);
+                return opts
+                  .map(([gb, label]) => `<option value="${gb}"${gb === curCap ? " selected" : ""}>${label}</option>`)
+                  .join("");
+              })()}
+            </select>
+          </div>
+          <div class="settings-row" style="margin-top:8px;gap:8px;">
+            <button type="button" class="settings-btn" id="set-stem-prune"${!st || st.bytes <= st.cap_bytes ? " disabled" : ""}>Trim to Limit</button>
+            <button type="button" class="settings-btn" id="set-stem-clear"${!st || st.file_count === 0 ? " disabled" : ""}>Clear Saved Stems</button>
+          </div>
+          <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · ~60–80 MB per saved song (4 lossless stems). Lowering the limit automatically removes the oldest saved stems first.</div>
         </div>
       </div>
       <div class="settings-section">
@@ -1831,6 +1865,61 @@ export class SettingsController {
 
     body.querySelector("#set-refresh-core-health")?.addEventListener("click", () => {
       void refreshCoreHealth();
+    });
+
+    const saveStemsRoot = async (raw: string) => {
+      const next = raw.trim() || null;
+      const ok = await this.saveConfigPatch({ stems_root: next });
+      if (ok) {
+        this.stemStats = await api.getStemCacheStats().catch(() => this.stemStats);
+        toast(next ? `Stem cache folder set to ${next}` : "Stem cache folder reset to default");
+        this.renderBody();
+      }
+    };
+
+    body.querySelector("#set-pick-stems-root")?.addEventListener("click", async () => {
+      const picked = await api.pickMusicFolder().catch(() => null);
+      if (picked) {
+        const inp = body.querySelector<HTMLInputElement>("#set-stems-root");
+        if (inp) inp.value = picked;
+        await saveStemsRoot(picked);
+      }
+    });
+
+    body.querySelector("#set-save-stems-root")?.addEventListener("click", async () => {
+      const raw = body.querySelector<HTMLInputElement>("#set-stems-root")?.value ?? "";
+      await saveStemsRoot(raw);
+    });
+
+    body.querySelector<HTMLSelectElement>("#set-stem-cache-cap")?.addEventListener("change", async (ev) => {
+      const gb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(gb) || gb < 1) return;
+      const ok = await this.saveConfigPatch({ stem_cache_cap_gb: gb });
+      if (ok) {
+        this.stemStats = await api.getStemCacheStats().catch(() => this.stemStats);
+        toast(`Stem cache limit set to ${gb} GB`);
+        this.renderBody();
+      }
+    });
+
+    body.querySelector("#set-stem-prune")?.addEventListener("click", async () => {
+      try {
+        this.stemStats = await api.pruneStemCache(false);
+        toast("Pruned stem cache to limit");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not prune stem cache: ${e}`, "error");
+      }
+    });
+
+    body.querySelector("#set-stem-clear")?.addEventListener("click", async () => {
+      try {
+        this.stemStats = await api.pruneStemCache(true);
+        toast("Stem cache cleared");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not clear stem cache: ${e}`, "error");
+      }
     });
 
     body.querySelector("#set-taste-toggle-pause")?.addEventListener("click", async () => {

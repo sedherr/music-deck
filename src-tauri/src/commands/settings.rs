@@ -36,6 +36,11 @@ pub fn save_app_config(
 ) -> R<AppConfigPayload> {
     let prev = crate::config::get();
     let saved = crate::config::save(config)?;
+    if saved.stem_cache_cap_gb < prev.stem_cache_cap_gb {
+        std::thread::spawn(|| {
+            let _ = crate::commands::prune_stem_cache(false);
+        });
+    }
     state.reload_databases();
     let warnings = crate::hotkeys::apply_bindings(&app, &saved.global_hotkeys);
     for w in warnings {

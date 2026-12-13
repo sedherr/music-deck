@@ -41,7 +41,17 @@ pub const HOP_SIZE: usize = 1024; // 75% overlap
 pub const STFT_GROUP_DELAY_FRAMES: usize = N_FFT - HOP_SIZE; // 3072 frames (64 ms @ 48 kHz)
 
 /// ~10.92 seconds of stereo 4-stem frames at 48 kHz (`1_048_576` `[f32; 4]` samples = 16 MB).
+/// Scales up with `sample_rate * channels` via [`stem_ring_samples_for`] for Hi-Res streams.
 pub const STEM_RING_SAMPLES: usize = 1 << 20;
+const STEM_RING_MAX_SAMPLES: usize = 1 << 23; // 128 MB hard cap (192 kHz stereo = ~21.8 s)
+
+pub fn stem_ring_samples_for(sample_rate: u32, channels: usize) -> usize {
+    let sr = sample_rate.max(44_100) as usize;
+    let ch = channels.max(1);
+    let target = sr.saturating_mul(ch).saturating_mul(12);
+    let rounded = (target.saturating_add(4095) / 4096).saturating_mul(4096);
+    rounded.clamp(STEM_RING_SAMPLES, STEM_RING_MAX_SAMPLES)
+}
 
 /// Native sample rate and fixed chunk length of `htdemucs_fp16weights.onnx` (`[1, 2, 343980]`).
 pub const HTDEMUCS_SR: u32 = 44_100;
@@ -135,29 +145,30 @@ pub struct OnnxHtDemucsSession {
 impl OnnxHtDemucsSession {
     pub fn load(model_path: &Path) -> Result<Self, String> {
         let env = ort_environment()?;
-        let ep_pref = std::env::var("MUSIC_DECK_STEM_EP")
-            .unwrap_or_else(|_| "cpu".to_string())
-            .to_ascii_lowercase();
-
-        #[cfg(target_os = "windows")]
-        if ep_pref == "dml" || ep_pref == "directml" {
-            let try_dml = || -> ort::Result<ort::session::Session> {
-                let dml = ort::ep::DirectML::default()
-                    .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
-                    .build();
-                let mut builder = ort::session::Session::builder(&env)?;
-                builder = builder
-                    .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)?
-                    .with_memory_pattern(false)?
-                    .with_parallel_execution(false)?
-                    .with_execution_providers([dml])?;
-                builder.commit_from_file(model_path)
-            };
-            if let Ok(session) = try_dml() {
-                return Ok(Self {
-                    session,
-                    provider_label: "DirectML",
-                });
+        #[cfg(all(target_os = "windows", feature = "ort-directml"))]
+        {
+            let ep_pref = std::env::var("MUSIC_DECK_STEM_EP")
+                .unwrap_or_else(|_| "cpu".to_string())
+                .to_ascii_lowercase();
+            if ep_pref == "dml" || ep_pref == "directml" {
+                let try_dml = || -> ort::Result<ort::session::Session> {
+                    let dml = ort::ep::DirectML::default()
+                        .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+                        .build();
+                    let mut builder = ort::session::Session::builder(&env)?;
+                    builder = builder
+                        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)?
+                        .with_memory_pattern(false)?
+                        .with_parallel_execution(false)?
+                        .with_execution_providers([dml])?;
+                    builder.commit_from_file(model_path)
+                };
+                if let Ok(session) = try_dml() {
+                    return Ok(Self {
+                        session,
+                        provider_label: "DirectML",
+                    });
+                }
             }
         }
 
@@ -303,6 +314,14 @@ impl HtDemucsStreamState {
         if rem_frames == 0 {
             return Ok(());
         }
+        // Short-circuit when no new frames arrived after the last window: `prev_tail` already
+        // contains the exact mixture-consistent separation of `in_buf`.
+        if self.bootstrapped && rem_frames * ch == self.prev_tail.len() {
+            out.extend_from_slice(&self.prev_tail);
+            self.in_buf.clear();
+            self.prev_tail.clear();
+            return Ok(());
+        }
         self.run_window(sep, rem_frames)?;
         self.apply_overlap_crossfade(rem_frames);
         out.extend_from_slice(&self.chunk_out[..rem_frames * ch]);
@@ -326,6 +345,7 @@ impl HtDemucsStreamState {
             &self.stems_44k_raw,
             valid_44k,
             src_frames,
+            self.sample_rate,
             ch,
             master_slice,
             &mut self.chunk_out,
@@ -390,25 +410,67 @@ fn resample_interleaved_to_planar_44k(
                 dst_r[f] = interleaved[f * ch + 1];
             }
         }
-        return valid_44k;
+    } else {
+        let ratio = src_sr as f64 / HTDEMUCS_SR as f64;
+        let last = (src_frames - 1) as f64;
+        let downsample = src_sr > HTDEMUCS_SR;
+        // Triangular anti-alias prefilter half-width when decimating (e.g. 48/96/192 kHz -> 44.1 kHz).
+        let aa_radius = if downsample { ratio.ceil() as isize } else { 0 };
+        for f in 0..valid_44k {
+            let pos = (f as f64 * ratio).min(last);
+            if downsample && aa_radius >= 1 {
+                let center = pos.round() as isize;
+                let lo = (center - aa_radius).max(0) as usize;
+                let hi = (center + aa_radius).min(src_frames as isize - 1) as usize;
+                let mut acc_l = 0.0f32;
+                let mut acc_r = 0.0f32;
+                let mut w_sum = 0.0f32;
+                let inv_r = 1.0 / ratio.max(1.0);
+                for idx in lo..=hi {
+                    let dist = ((idx as f64 - pos).abs() * inv_r) as f32;
+                    let w = (1.0 - dist).max(0.0);
+                    if w > 0.0 {
+                        if ch == 1 {
+                            let v = interleaved[idx] * w;
+                            acc_l += v;
+                            acc_r += v;
+                        } else {
+                            acc_l += interleaved[idx * ch] * w;
+                            acc_r += interleaved[idx * ch + 1] * w;
+                        }
+                        w_sum += w;
+                    }
+                }
+                let inv_w = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
+                dst_l[f] = acc_l * inv_w;
+                dst_r[f] = acc_r * inv_w;
+            } else {
+                let i0 = pos.floor() as usize;
+                let i1 = (i0 + 1).min(src_frames - 1);
+                let frac = (pos - i0 as f64) as f32;
+                if ch == 1 {
+                    let v = interleaved[i0] * (1.0 - frac) + interleaved[i1] * frac;
+                    dst_l[f] = v;
+                    dst_r[f] = v;
+                } else {
+                    let l = interleaved[i0 * ch] * (1.0 - frac) + interleaved[i1 * ch] * frac;
+                    let r = interleaved[i0 * ch + 1] * (1.0 - frac) + interleaved[i1 * ch + 1] * frac;
+                    dst_l[f] = l;
+                    dst_r[f] = r;
+                }
+            }
+        }
     }
 
-    let ratio = src_sr as f64 / HTDEMUCS_SR as f64;
-    let last = (src_frames - 1) as f64;
-    for f in 0..valid_44k {
-        let pos = (f as f64 * ratio).min(last);
-        let i0 = pos.floor() as usize;
-        let i1 = (i0 + 1).min(src_frames - 1);
-        let frac = (pos - i0 as f64) as f32;
-        if ch == 1 {
-            let v = interleaved[i0] * (1.0 - frac) + interleaved[i1] * frac;
-            dst_l[f] = v;
-            dst_r[f] = v;
-        } else {
-            let l = interleaved[i0 * ch] * (1.0 - frac) + interleaved[i1 * ch] * frac;
-            let r = interleaved[i0 * ch + 1] * (1.0 - frac) + interleaved[i1 * ch + 1] * frac;
-            dst_l[f] = l;
-            dst_r[f] = r;
+    // Smoothly reflect-taper short windows (2s bootstrap / EOF flush) to avoid hard step ringing.
+    let pad = (HTDEMUCS_CHUNK_FRAMES - valid_44k).min(2048).min(valid_44k);
+    if pad > 1 {
+        let inv = PI / pad as f32;
+        for k in 0..pad {
+            let src_idx = valid_44k - 1 - k;
+            let fade = 0.5 * (1.0 + (k as f32 * inv).cos());
+            dst_l[valid_44k + k] = dst_l[src_idx] * fade;
+            dst_r[valid_44k + k] = dst_r[src_idx] * fade;
         }
     }
     valid_44k
@@ -418,6 +480,7 @@ fn resample_htdemucs_44k_to_src(
     raw_44k: &[f32],
     valid_44k: usize,
     src_frames: usize,
+    src_sr: u32,
     ch: usize,
     master_interleaved: &[f32],
     out_stems: &mut Vec<[f32; STEM_COUNT]>,
@@ -431,7 +494,7 @@ fn resample_htdemucs_44k_to_src(
     let stride_stem = 2 * HTDEMUCS_CHUNK_FRAMES;
     let stride_ch = HTDEMUCS_CHUNK_FRAMES;
 
-    if valid_44k == src_frames {
+    if src_sr == HTDEMUCS_SR && valid_44k == src_frames {
         for f in 0..src_frames {
             if ch == 1 {
                 let mut v = [0.0f32; STEM_COUNT];
@@ -453,7 +516,7 @@ fn resample_htdemucs_44k_to_src(
             }
         }
     } else {
-        let ratio = valid_44k as f64 / src_frames as f64;
+        let ratio = HTDEMUCS_SR as f64 / src_sr.max(1) as f64;
         let last = (valid_44k - 1) as f64;
         for f in 0..src_frames {
             let pos = (f as f64 * ratio).min(last);
@@ -739,6 +802,7 @@ pub struct StemStream {
     pub next_frame: u64,
     pub cons: Consumer<[f32; STEM_COUNT]>,
     pub eof: Arc<AtomicBool>,
+    pub pcm_dropped: Arc<AtomicU64>,
 }
 
 impl StemStream {
@@ -747,9 +811,18 @@ impl StemStream {
         self.eof.load(Ordering::Acquire)
     }
 
+    /// True if `decode_worker`'s non-blocking tee ever dropped frames on this epoch, which would
+    /// introduce a permanent `Δt != 0` offset vs `Master[t]`.
+    pub fn is_desynced(&self) -> bool {
+        self.pcm_dropped.load(Ordering::Acquire) > 0
+    }
+
     /// Discards stale stem frames behind `target_frame` so `Master[t]` and `Stems[t]` never
     /// accumulate a permanent `Δt != 0` phase offset after scrubbing or a transient worker lag.
     pub fn align_to_frame(&mut self, target_frame: u64, ch: usize) -> bool {
+        if self.is_desynced() {
+            return false;
+        }
         if self.next_frame < target_frame {
             let skip_frames = (target_frame - self.next_frame) as usize;
             let avail_frames = self.cons.slots() / ch.max(1);
@@ -773,6 +846,7 @@ enum StemCmd {
         channels: usize,
         pcm_in: Consumer<i32>,
         pcm_eof: Arc<AtomicBool>,
+        pcm_dropped: Arc<AtomicU64>,
         stem_out: Producer<[f32; STEM_COUNT]>,
         stem_eof: Arc<AtomicBool>,
     },
@@ -835,11 +909,13 @@ impl StemWorker {
         channels: usize,
         pcm_in: Consumer<i32>,
         pcm_eof: Arc<AtomicBool>,
+        pcm_dropped: Arc<AtomicU64>,
     ) -> Option<StemStream> {
         if channels == 0 || channels > 2 {
             return None;
         }
-        let (stem_out, cons) = RingBuffer::<[f32; STEM_COUNT]>::new(STEM_RING_SAMPLES);
+        let cap = stem_ring_samples_for(sample_rate, channels);
+        let (stem_out, cons) = RingBuffer::<[f32; STEM_COUNT]>::new(cap);
         let stem_eof = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(StemCmd::Attach {
             epoch,
@@ -847,6 +923,7 @@ impl StemWorker {
             channels,
             pcm_in,
             pcm_eof,
+            pcm_dropped: pcm_dropped.clone(),
             stem_out,
             stem_eof: stem_eof.clone(),
         });
@@ -855,6 +932,7 @@ impl StemWorker {
             next_frame: start_frame,
             cons,
             eof: stem_eof,
+            pcm_dropped,
         })
     }
 
@@ -891,6 +969,7 @@ struct ActiveStemJob {
     sample_rate: u32,
     pcm_in: Consumer<i32>,
     pcm_eof: Arc<AtomicBool>,
+    pcm_dropped: Arc<AtomicU64>,
     stem_out: Producer<[f32; STEM_COUNT]>,
     stem_eof: Arc<AtomicBool>,
     processor: Option<ActiveStemProcessor>,
@@ -912,11 +991,15 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             let has_work = job.as_ref().is_some_and(|j| {
                 j.pending_off < j.pending.len()
                     || j.pcm_in.slots() >= HOP_SIZE * j.channels
-                    || (j.pcm_eof.load(Ordering::Acquire) && j.pcm_in.is_empty())
+                    || j.pcm_eof.load(Ordering::Acquire)
+            });
+            let can_drain_without_out = job.as_ref().is_some_and(|j| {
+                j.pending_off >= j.pending.len()
+                    && matches!(j.processor, Some(ActiveStemProcessor::HtDemucs(ref ht)) if ht.in_buf.len() / j.channels < ht.chunk_src_frames)
             });
             let out_ready = job
                 .as_ref()
-                .is_some_and(|j| j.stem_out.slots() >= HOP_SIZE * j.channels);
+                .is_some_and(|j| j.stem_out.slots() >= HOP_SIZE * j.channels || can_drain_without_out);
             if has_work && out_ready {
                 rx.try_recv().ok()
             } else {
@@ -955,6 +1038,12 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         }
         let Some(j) = job.as_mut() else { continue };
         if j.finished {
+            continue;
+        }
+        if j.pcm_dropped.load(Ordering::Acquire) > 0 {
+            // Input tee overflowed: stop producing phase-shifted stems for this epoch.
+            j.stem_eof.store(true, Ordering::Release);
+            j.finished = true;
             continue;
         }
 
@@ -1012,7 +1101,11 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             j.pending_off = 0;
         }
 
-        if j.stem_out.slots() < HOP_SIZE * j.channels {
+        let ht_buffering = matches!(
+            proc,
+            ActiveStemProcessor::HtDemucs(ref ht) if ht.in_buf.len() / j.channels < ht.chunk_src_frames
+        );
+        if !ht_buffering && j.stem_out.slots() < HOP_SIZE * j.channels {
             continue;
         }
 
@@ -1042,12 +1135,14 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
                     if let Some(sess) = onnx_session.as_mut() {
                         if let Err(err) = ht.process_interleaved_f32(sess, &in_f32, &mut out_stems) {
                             eprintln!("[stem-worker] HTDemucs inference error ({err}); switching stream to COLA");
+                            // `ht.in_buf` starts at the exact next un-emitted frame (and already includes `in_f32`),
+                            // so feeding it to COLA preserves 0-sample alignment with `StemStream.next_frame`.
                             let mut fallback = ColaStemProcessor::new(
                                 j.channels,
                                 j.sample_rate,
                                 Box::new(BandSplitColaBackend),
                             );
-                            fallback.process_interleaved_f32(&in_f32, &mut out_stems);
+                            fallback.process_interleaved_f32(&ht.in_buf, &mut out_stems);
                             *proc = ActiveStemProcessor::Cola(fallback);
                             onnx_session = None;
                         }
@@ -1119,6 +1214,7 @@ fn apply_stem_cmd(
             channels,
             pcm_in,
             pcm_eof,
+            pcm_dropped,
             stem_out,
             stem_eof,
         } => {
@@ -1128,6 +1224,7 @@ fn apply_stem_cmd(
                 sample_rate: sample_rate.max(1),
                 pcm_in,
                 pcm_eof,
+                pcm_dropped,
                 stem_out,
                 stem_eof,
                 processor: None, // lazily allocated only when warm_flag is true
@@ -1335,7 +1432,7 @@ mod tests {
 
     #[test]
     fn htdemucs_ola_preserves_exact_frame_count_and_sum_to_master_at_44k_and_48k() {
-        for &sr in &[44_100u32, 48_000u32] {
+        for &sr in &[44_100u32, 48_000u32, 96_000u32] {
             let frames = sr as usize * 12; // 12 seconds -> bootstrap + steady-state OLA + flush
             let input = make_broadband_signal(frames, sr);
             let mut st = HtDemucsStreamState::new(2, sr);
@@ -1357,6 +1454,51 @@ mod tests {
                 "HTDemucs OLA sum-to-master error {max_err} too large at sr={sr}"
             );
         }
+        // Hi-Res ring capacities must exceed 7.8s chunk + inference margin at 96k/192k.
+        assert!(stem_ring_samples_for(96_000, 2) >= 96_000 * 2 * 12);
+        assert!(stem_ring_samples_for(192_000, 2) >= 192_000 * 2 * 12);
+    }
+
+    #[test]
+    fn htdemucs_midstream_fallback_to_cola_preserves_exact_frame_count() {
+        struct FailAfterBootstrap {
+            calls: usize,
+        }
+        impl ChunkStemSeparator for FailAfterBootstrap {
+            fn separate_chunk(&mut self, mix_44k_planar: &[f32], raw_out: &mut Vec<f32>) -> Result<(), String> {
+                self.calls += 1;
+                if self.calls >= 2 {
+                    return Err("simulated ORT error".into());
+                }
+                BiasedChunkMock.separate_chunk(mix_44k_planar, raw_out)
+            }
+        }
+
+        let sr = 48_000u32;
+        let frames = sr as usize * 10;
+        let input = make_broadband_signal(frames, sr);
+        let mut ht = HtDemucsStreamState::new(2, sr);
+        let mut sep = FailAfterBootstrap { calls: 0 };
+        let mut out = Vec::new();
+        let mut cola: Option<ColaStemProcessor> = None;
+
+        for chunk in input.chunks(4096 * 2) {
+            if let Some(c) = cola.as_mut() {
+                c.process_interleaved_f32(chunk, &mut out);
+            } else if ht.process_interleaved_f32(&mut sep, chunk, &mut out).is_err() {
+                let mut fb = ColaStemProcessor::new(2, sr, Box::new(BandSplitColaBackend));
+                fb.process_interleaved_f32(&ht.in_buf, &mut out);
+                cola = Some(fb);
+            }
+        }
+        let mut c = cola.expect("expected fallback to COLA on second window");
+        c.flush(&mut out);
+        assert!(
+            out.len() >= input.len(),
+            "fallback lost frames: got {} < {}",
+            out.len(),
+            input.len()
+        );
     }
 
     #[test]
@@ -1386,7 +1528,7 @@ mod tests {
         let rtf = infer_ms / audio_ms;
 
         let mut out_stems = Vec::new();
-        resample_htdemucs_44k_to_src(&raw_out, valid_44k, frames, 2, &input, &mut out_stems);
+        resample_htdemucs_44k_to_src(&raw_out, valid_44k, frames, sr, 2, &input, &mut out_stems);
         let mut max_err = 0.0f32;
         let mut stem_energy = [0.0f64; STEM_COUNT];
         for (s, &x) in out_stems.iter().zip(input.iter()) {

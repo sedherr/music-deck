@@ -108,6 +108,7 @@ export interface Commands {
   list_audio_devices: { args: {}; ret: AudioDeviceInfo[] };
   set_audio_device: { args: { device?: string | null }; ret: void };
   get_stem_cache_stats: { args: {}; ret: StemCacheStats };
+  prune_stem_cache: { args: { clearAll: boolean }; ret: StemCacheStats };
   rate_track: { args: { trackId: string; stars?: Stars | null }; ret: void };
   surprise_me: { args: { exclude?: string | null; candidateIds?: string[] | null }; ret: OmakasePick | null };
   reveal_omakase: { args: { sessionId: string }; ret: string | null };

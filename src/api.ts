@@ -391,6 +391,7 @@ export const api = {
   listAudioDevices: () => backend.call("list_audio_devices"),
   setAudioDevice: (device: string | null) => backend.call("set_audio_device", { device }),
   getStemCacheStats: () => backend.call("get_stem_cache_stats"),
+  pruneStemCache: (clearAll = false) => backend.call("prune_stem_cache", { clearAll }),
 
   rateTrack: (trackId: string, stars: Stars | null) => backend.call("rate_track", { trackId, stars }),
   surpriseMe: (exclude: string | null, candidateIds?: string[] | null) =>

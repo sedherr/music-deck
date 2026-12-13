@@ -175,6 +175,7 @@ fn main() {
             commands::list_audio_devices,
             commands::set_audio_device,
             commands::get_stem_cache_stats,
+            commands::prune_stem_cache,
             commands::rate_track,
             commands::surprise_me,
             commands::reveal_omakase,

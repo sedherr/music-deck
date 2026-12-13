@@ -91,6 +91,30 @@ export class LibraryDrawer {
       { capture: true, signal: this.abortCtrl.signal },
     );
     window.addEventListener("blur", () => this.closeSimMenu(), { signal: this.abortCtrl.signal });
+    window.addEventListener("resize", () => this.closeSimMenu(), { signal: this.abortCtrl.signal });
+    this.simMenu.addEventListener(
+      "keydown",
+      (e) => {
+        if (this.simMenu.hidden) return;
+        const items = [...this.simMenu.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
+        if (!items.length) return;
+        const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          items[(cur + 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          items[(cur - 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          items[0].focus({ preventScroll: true });
+        } else if (e.key === "End") {
+          e.preventDefault();
+          items[items.length - 1].focus({ preventScroll: true });
+        }
+      },
+      { signal: this.abortCtrl.signal },
+    );
     this.el.className = "lib-drawer";
     this.el.setAttribute("aria-label", "Queue and Track Inspector");
     this.el.innerHTML = `
@@ -120,6 +144,10 @@ export class LibraryDrawer {
     this.qClearBtn = this.el.querySelector("#dq-clear")!;
     this.qViewport = this.el.querySelector("#dq-viewport")!;
     this.inspBody = this.el.querySelector("#insp-body")!;
+    this.inspBody.addEventListener("scroll", () => this.closeSimMenu(), {
+      passive: true,
+      signal: this.abortCtrl.signal,
+    });
 
     this.qSpacer = document.createElement("div");
     this.qSpacer.className = "vlist-spacer";
@@ -253,6 +281,7 @@ export class LibraryDrawer {
 
   setOpen(open: boolean) {
     if (this.open === open) return;
+    if (!open) this.closeSimMenu();
     this.open = open;
     uiPrefs.save({ drawerOpen: open });
     this.syncVisibility();
@@ -268,6 +297,7 @@ export class LibraryDrawer {
   }
 
   setTab(tab: DrawerTab) {
+    this.closeSimMenu();
     this.tab = tab;
     uiPrefs.save({ drawerTab: tab });
     this.syncTabs();
@@ -431,7 +461,8 @@ export class LibraryDrawer {
     this.lastInspectedRenderKey = key;
 
     if (!t) {
-      this.inspBody.innerHTML = `<p class="insp-empty muted">Select or play a track to inspect credits, similar tracks, and disc slices.</p>`;
+      this.closeSimMenu();
+    this.inspBody.innerHTML = `<p class="insp-empty muted">Select or play a track to inspect credits, similar tracks, and disc slices.</p>`;
       return;
     }
 
@@ -498,6 +529,7 @@ export class LibraryDrawer {
           : `Learning ${th.event_count}/${th.min_events_gate}`
       : "Taste";
 
+    this.closeSimMenu();
     this.inspBody.innerHTML = `
       ${surpriseHtml}
       ${
@@ -676,9 +708,26 @@ export class LibraryDrawer {
         const id = row.dataset.playId;
         const seedId = row.dataset.seedId ?? null;
         if (!id) return;
-        this.openSimilarContextMenu(id, seedId, e.clientX, e.clientY, row);
+        const rect = row.getBoundingClientRect();
+        const isKeyboard = e.clientX === 0 && e.clientY === 0;
+        const px = isKeyboard ? rect.left + Math.min(24, rect.width / 2) : e.clientX;
+        const py = isKeyboard ? rect.bottom : e.clientY;
+        this.openSimilarContextMenu(id, seedId, px, py, row);
       });
     });
+  }
+
+  private syncTasteBadge() {
+    const st = this.tasteHeadStatus;
+    const btn = this.inspBody.querySelector<HTMLButtonElement>("#insp-taste-pause");
+    if (!st || !btn) return;
+    btn.classList.toggle("is-paused", st.paused);
+    btn.title = st.paused ? "Resume taste learning" : "Pause taste learning";
+    btn.textContent = st.paused
+      ? "Learning Paused"
+      : st.active
+        ? `Taste ${Math.round(st.alpha * 100)}%`
+        : `Learning ${st.event_count}/${st.min_events_gate}`;
   }
 
   private openSimilarContextMenu(
@@ -691,6 +740,21 @@ export class LibraryDrawer {
     this.closeSimMenu();
     const tr = store.byId.get(trackId);
     const title = tr?.title ?? "track";
+    const mainBtn = rowEl.querySelector<HTMLButtonElement>(".insp-sim-main");
+    const restoreFocus = () => {
+      if (mainBtn && mainBtn.isConnected) {
+        mainBtn.focus({ preventScroll: true });
+        return;
+      }
+      const liveBtn = this.inspBody.querySelector<HTMLButtonElement>(
+        `.insp-sim-main[data-play-id="${CSS.escape(trackId)}"]`,
+      );
+      if (liveBtn) {
+        liveBtn.focus({ preventScroll: true });
+      } else {
+        this.inspBody.querySelector<HTMLButtonElement>(".insp-sim-main")?.focus({ preventScroll: true });
+      }
+    };
     this.simMenu.textContent = "";
 
     const addItem = (label: string, run: () => void, danger = false) => {
@@ -719,6 +783,7 @@ export class LibraryDrawer {
         .recordTasteFeedback(trackId, "positive_anchor", seedId)
         .then((st) => {
           this.tasteHeadStatus = st;
+          this.syncTasteBadge();
         })
         .catch(() => {});
       toast(`Queued "${title}" next`);
@@ -729,6 +794,7 @@ export class LibraryDrawer {
         .recordTasteFeedback(trackId, "positive_anchor", seedId)
         .then((st) => {
           this.tasteHeadStatus = st;
+          this.syncTasteBadge();
         })
         .catch(() => {});
       toast(`Reinforced taste with "${title}"`);
@@ -737,11 +803,16 @@ export class LibraryDrawer {
       "Not my vibe",
       () => {
         this.dismissedNeighborIds.add(trackId);
+        const container = rowEl.parentElement;
         rowEl.remove();
+        if (container && !container.querySelector(".insp-sim-row")) {
+          container.innerHTML = `<div class="muted">${this.neighborsUnheardOnly ? "No unheard similar tracks found." : "No audio similarity data for this track."}</div>`;
+        }
         void api
           .recordTasteFeedback(trackId, "negative_pole", seedId)
           .then((st) => {
             this.tasteHeadStatus = st;
+            this.syncTasteBadge();
           })
           .catch(() => {});
         toast(`Marked "${title}" as not your vibe`);
@@ -756,7 +827,7 @@ export class LibraryDrawer {
     this.simMenu.style.left = `${Math.max(8, px)}px`;
     this.simMenu.style.top = `${Math.max(8, py)}px`;
     this.simMenu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
-    escapeStack.push("sim-ctxmenu", () => this.closeSimMenu(), rowEl);
+    escapeStack.push("sim-ctxmenu", () => this.closeSimMenu(), restoreFocus);
   }
 
   private closeSimMenu() {

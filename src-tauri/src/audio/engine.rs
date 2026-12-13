@@ -709,6 +709,7 @@ struct Engine {
     fifo_ch: usize,
     decode_worker: DecodeWorker,
     stem_worker: StemWorker,
+    stem_strip_open: bool,
     stem_scratch: Vec<[f32; STEM_COUNT]>,
     rt_metrics: Arc<RtDeadlineMonitor>,
     rt_pos: Arc<RtPositionAtomics>,
@@ -819,6 +820,7 @@ impl Engine {
             fifo_ch: 2,
             decode_worker: DecodeWorker::spawn(),
             stem_worker: StemWorker::spawn(),
+            stem_strip_open: false,
             stem_scratch: Vec::with_capacity(1 << 15),
             rt_metrics,
             rt_pos,
@@ -1002,16 +1004,12 @@ impl Engine {
             }
             EngineCmd::SetStemGains(gains_db) => {
                 self.dsp_crossfade.set_stem_gains_db(gains_db);
+                self.update_stem_warmth();
                 Ok(())
             }
             EngineCmd::SetStemStripOpen(open) => {
-                self.stem_worker.set_warm(open);
-                if !open && self.dsp_crossfade.is_unity_requested() {
-                    if let Some(cur) = self.cur.as_mut() {
-                        cur.stem_stream = None;
-                    }
-                    self.stem_worker.stop();
-                }
+                self.stem_strip_open = open;
+                self.update_stem_warmth();
                 Ok(())
             }
             EngineCmd::SetDacLock(locked) => {
@@ -1244,6 +1242,43 @@ impl Engine {
         Ok(())
     }
 
+    fn update_stem_warmth(&mut self) {
+        let want_warm = self.stem_strip_open || !self.dsp_crossfade.is_unity_requested();
+        self.stem_worker.set_warm(want_warm);
+        if want_warm {
+            if let Some(cur) = self.cur.as_mut() {
+                if cur.stem_stream.is_none() && self.fifo_ch > 0 && self.fifo_ch <= 2 {
+                    let frame = cur.cursor_frames;
+                    let mut stream = self.decode_worker.seek_with_tee(
+                        frame,
+                        cur.meta.sample_rate,
+                        self.fifo_ch,
+                        true,
+                    );
+                    stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+                    let stem_stream = stream.stem_cons.take().and_then(|sc| {
+                        self.stem_worker.attach(
+                            stream.epoch,
+                            stream.start_frame,
+                            cur.meta.sample_rate,
+                            self.fifo_ch,
+                            sc,
+                            stream.eof.clone(),
+                            stream.dropped_stem_frames.clone(),
+                        )
+                    });
+                    cur.stream = stream;
+                    cur.stem_stream = stem_stream;
+                }
+            }
+        } else {
+            if let Some(cur) = self.cur.as_mut() {
+                cur.stem_stream = None;
+            }
+            self.stem_worker.stop();
+        }
+    }
+
     fn seek(&mut self, ms: u64) -> Result<(), String> {
         if self.radio_bus.is_some() {
             let deck = DeckId::from_slot(self.bottom_bar_deck);
@@ -1253,7 +1288,7 @@ impl Engine {
         let Some(cur) = self.cur.as_mut() else { return Ok(()) };
         let frame = ms * cur.meta.sample_rate as u64 / 1000;
         let warm = self.stem_worker.is_warm();
-        let mut stream = self.decode_worker.seek_with_tee(frame, self.fifo_ch, warm);
+        let mut stream = self.decode_worker.seek_with_tee(frame, cur.meta.sample_rate, self.fifo_ch, warm);
         stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
         let stem_stream = stream.stem_cons.take().and_then(|sc| {
             self.stem_worker.attach(
@@ -1263,6 +1298,7 @@ impl Engine {
                 self.fifo_ch,
                 sc,
                 stream.eof.clone(),
+                stream.dropped_stem_frames.clone(),
             )
         });
         cur.stream = stream;
@@ -1307,6 +1343,7 @@ impl Engine {
                 self.fifo_ch,
                 sc,
                 stream.eof.clone(),
+                stream.dropped_stem_frames.clone(),
             )
         });
         let playback_seq = self.alloc_playback_seq();
@@ -1638,6 +1675,7 @@ impl Engine {
                 self.fifo_ch,
                 sc,
                 stream.eof.clone(),
+                stream.dropped_stem_frames.clone(),
             )
         });
         let playback_seq = self.alloc_playback_seq();

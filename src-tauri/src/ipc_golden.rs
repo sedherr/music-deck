@@ -402,6 +402,7 @@ mod library_playlists_config {
         c.core_tailscale_enabled = true;
         c.core_tailscale_ip = Some("100.64.0.1".into());
         c.stems_root = Some(r"D:\Stems".into());
+        c.stem_cache_cap_gb = 20;
         c.packs_root = Some(r"D:\Packs".into());
         c.ableton_path = Some(r"C:\Ableton\Live.exe".into());
         c.global_hotkeys.insert("radio".into(), "Ctrl+Alt+R".into());

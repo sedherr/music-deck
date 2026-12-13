@@ -562,6 +562,7 @@ export function createPreviewBackend(): Backend {
     core_tailscale_enabled: false,
     core_tailscale_ip: null,
     stems_root: "D:\\Music_Stems",
+    stem_cache_cap_gb: 2,
     packs_root: "D:\\Ableton_Roulette_Packs",
     ableton_path: null,
     global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
@@ -843,10 +844,16 @@ export function createPreviewBackend(): Backend {
       publish();
     },
     get_stem_cache_stats: () => ({
-      path: "D:\\Music_Stems",
-      bytes: 14_200_000_000,
-      cap_bytes: 40 * 1024 * 1024 * 1024,
-      file_count: 142,
+      path: appConfig.stems_root ?? "D:\\Music_Stems",
+      bytes: 1_200_000_000,
+      cap_bytes: (appConfig.stem_cache_cap_gb || 2) * 1024 * 1024 * 1024,
+      file_count: 20,
+    }),
+    prune_stem_cache: ({ clearAll }) => ({
+      path: appConfig.stems_root ?? "D:\\Music_Stems",
+      bytes: clearAll ? 0 : Math.min(1_200_000_000, (appConfig.stem_cache_cap_gb || 2) * 1024 * 1024 * 1024),
+      cap_bytes: (appConfig.stem_cache_cap_gb || 2) * 1024 * 1024 * 1024,
+      file_count: clearAll ? 0 : 20,
     }),
     rate_track: ({ trackId, stars }) => {
       const t = byId.get(trackId);

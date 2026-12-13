@@ -22,6 +22,7 @@
     "move_to_library_enabled": false,
     "onboarding_completed": false,
     "packs_root": null,
+    "stem_cache_cap_gb": 2,
     "stems_root": null,
     "version": 1
   },
@@ -54,6 +55,7 @@
     "move_to_library_enabled": true,
     "onboarding_completed": true,
     "packs_root": "D:\\Packs",
+    "stem_cache_cap_gb": 20,
     "stems_root": "D:\\Stems",
     "version": 1
   }
