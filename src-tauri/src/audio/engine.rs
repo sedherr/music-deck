@@ -482,10 +482,23 @@ impl Engine {
                 self.finish_current(false);
                 self.next = None;
                 self.pending_switch = None;
-                match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
+                let load_res = match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
                     Ok(dec) => self.start_track(track, dec, autoplay),
                     Err(e) => Err(e),
+                };
+                if load_res.is_err() {
+                    self.cur = None;
+                    self.playing = false;
+                    self.draining = false;
+                    if let Some(o) = self.out.as_mut() {
+                        let _ = o.pause();
+                    }
+                    self.spec_playing.store(false, Ordering::Relaxed);
+                    if let Some(s) = &self.smtc {
+                        s.set_stopped();
+                    }
                 }
+                load_res
             }
             EngineCmd::QueueNext(t) => {
                 // P1-5: Invalidate any already-parked incompatible-format successor so queue edits
@@ -2277,5 +2290,40 @@ mod tests {
         assert!(is_ephemeral_pack_id(r"pack:D:\Ableton_Roulette_Packs\test\preview_mix.flac"));
         assert!(is_ephemeral_pack_id("scout_preview:0123456789abcdef"));
         assert!(!is_ephemeral_pack_id("abc123def456"));
+    }
+
+    #[test]
+    fn failed_load_stops_playback_and_publishes_empty_track_id() {
+        let (mut eng, rx) = dummy_engine();
+        eng.playing = true;
+        eng.spec_playing.store(true, Ordering::Relaxed);
+        let missing = PlayableTrack {
+            id: "missing-track".into(),
+            path: std::env::temp_dir()
+                .join("music-deck-nonexistent-repro-449dab7b.wav")
+                .to_string_lossy()
+                .into_owned(),
+            title: "Missing".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            cue_start: None,
+            cue_end: None,
+            catalog_bit_depth: None,
+            omakase_session: None,
+            rg_gain_db: None,
+            rg_peak: None,
+        };
+        assert!(eng.handle(EngineCmd::Load { track: missing, autoplay: true }));
+        assert!(eng.cur.is_none());
+        assert!(!eng.playing, "failed Load must stop playing immediately");
+        assert!(!eng.spec_playing.load(Ordering::Relaxed));
+        let st = eng.shared_status.lock().unwrap().clone();
+        assert!(!st.playing);
+        assert_eq!(st.track_id, None);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, EngineEvent::Error(_))),
+            "failed Load must emit EngineEvent::Error"
+        );
     }
 }

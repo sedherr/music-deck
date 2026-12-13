@@ -17,6 +17,7 @@ import {
   type UpdateProgressEvent,
 } from "./api";
 import { createLatestRunner, uiPrefs, type RowDensity } from "./dom";
+import { applyEngineStatus } from "./transportStatus";
 import {
   captureSession,
   parseSession,
@@ -778,11 +779,9 @@ export function initStoreEvents(): void {
   on("audio://status", (s) => {
     store.status = s;
     if (s.mode === "32f DJ") store.ephemeralSession = true;
-    if (s.duration_ms != null) store.durationMs = s.duration_ms;
-    if (s.mode === "32f DJ" && s.track_id && s.track_id !== store.nowPlayingId) {
-      store.nowPlayingId = s.track_id;
-      store.emit("nowplaying");
-    }
+    const { nowPlayingChanged, positionChanged } = applyEngineStatus(store, s);
+    if (nowPlayingChanged) store.emit("nowplaying");
+    if (positionChanged) store.emit("position");
     store.emit("status");
   });
   on("audio://position", (p) => {
@@ -857,11 +856,14 @@ export function initStoreEvents(): void {
     }
     if (e.completed && store.status?.mode !== "32f DJ" && !e.trackId.startsWith("scout_preview:")) {
       const endedId = e.trackId;
+      const endedSeq = lastPlaybackSeq;
+      const wasOmakase = store.omakase?.trackId === endedId;
       window.setTimeout(() => {
-        if (store.nowPlayingId !== endedId || store.status?.playing) return;
+        if (lastPlaybackSeq !== endedSeq || store.status?.playing) return;
+        if (store.nowPlayingId != null && store.nowPlayingId !== endedId) return;
         if (store.queueIndex + 1 < store.queue.length) {
           void next();
-        } else if (store.omakase?.trackId === endedId) {
+        } else if (wasOmakase) {
           void surpriseMe({ auto: true });
         }
       }, 150);

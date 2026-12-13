@@ -833,3 +833,63 @@ test("legacy Smart Crates: empty playlist-linked v0.6.0 crates are dropped, othe
   assert.equal(keepStoredCrate(null), false);
   assert.equal(keepStoredCrate("x"), false);
 });
+
+test("failed play clears stale transport state unless a restored session is pending", async () => {
+  const { applyEngineStatus } = await loadPureModule("src/transportStatus.ts");
+  const idleStatus = {
+    playing: false,
+    track_id: null,
+    mode: "Shared",
+    codec: null,
+    lossless: false,
+    sample_rate: null,
+    bit_depth: null,
+    channels: null,
+    container: null,
+    device: null,
+    dac_locked: false,
+    volume: 0.8,
+    pitch: 0,
+    position_ms: 0,
+    duration_ms: null,
+    note: null,
+  };
+
+  // After a failed play while track A was showing, engine publishes track_id: null -> clear bar.
+  const active = {
+    nowPlayingId: "track-a",
+    ephemeralTrack: { id: "track-a", title: "A", artist: "X", album: "Y" },
+    omakase: { sessionId: "s1", trackId: "track-a" },
+    positionMs: 42_000,
+    durationMs: 180_000,
+    restorePending: false,
+  };
+  const diff = applyEngineStatus(active, idleStatus);
+  assert.deepEqual(diff, { nowPlayingChanged: true, positionChanged: true });
+  assert.equal(active.nowPlayingId, null);
+  assert.equal(active.ephemeralTrack, null);
+  assert.equal(active.omakase, null);
+  assert.equal(active.positionMs, 0);
+  assert.equal(active.durationMs, null);
+
+  // Restored-but-unplayed track at startup must stay visible while engine is idle.
+  const restored = {
+    nowPlayingId: "restored-track",
+    ephemeralTrack: null,
+    omakase: null,
+    positionMs: 0,
+    durationMs: 210_000,
+    restorePending: true,
+  };
+  const restoredDiff = applyEngineStatus(restored, idleStatus);
+  assert.deepEqual(restoredDiff, { nowPlayingChanged: false, positionChanged: false });
+  assert.equal(restored.nowPlayingId, "restored-track");
+  assert.equal(restored.durationMs, 210_000);
+
+  // store.ts wires audio://status through applyEngineStatus and emits nowplaying/position on clear.
+  const storeSrc = read("src/store.ts");
+  const statusHandler = sliceBetween(storeSrc, 'on("audio://status"', 'on("audio://position"');
+  assert.match(statusHandler, /applyEngineStatus\(store,\s*s\)/);
+  assert.match(statusHandler, /nowPlayingChanged[\s\S]*store\.emit\("nowplaying"\)/);
+  assert.match(statusHandler, /positionChanged[\s\S]*store\.emit\("position"\)/);
+});
