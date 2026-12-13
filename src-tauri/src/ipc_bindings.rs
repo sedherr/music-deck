@@ -35,6 +35,7 @@ fn export_all(out_dir: &Path) {
         crate::db::taste_head::ProvenanceChip,
         crate::db::taste_head::TasteHeadStatus,
         crate::db::taste_head::LocalSidecarStatus,
+        crate::commands::HybridTrackHit,
         crate::db::playlists::PlaylistMutationOp,        // tag = "op", input optionals
         crate::file_ops::MovePreviewItem,                // skip_serializing_if -> optional
         crate::commands::MoveExecuteResponse,            // flatten

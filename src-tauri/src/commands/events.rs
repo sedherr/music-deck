@@ -36,6 +36,31 @@ pub(crate) fn resolve_listen_mode(
     }
 }
 
+/// Maps a finished playback session into an online `MDTH` v1 reward in `[-1.0, 1.0]`.
+/// Excludes `verify`, `audition_clip`, and `sample_jar` so deliberate phrase/clip auditioning
+/// never pollutes full-track preference poles or transition weights.
+pub(crate) fn compute_finish_taste_reward(
+    mode: &str,
+    listened_ms: u64,
+    duration_ms: u64,
+    completed: bool,
+    seek_count: u32,
+) -> Option<f32> {
+    if matches!(mode, "verify" | "audition_clip" | "sample_jar") {
+        return None;
+    }
+    if completed || (duration_ms > 0 && listened_ms.saturating_mul(100) >= duration_ms.saturating_mul(80)) {
+        return Some(0.85);
+    }
+    if listened_ms >= 60_000 {
+        return Some(0.45);
+    }
+    if listened_ms < 20_000 && duration_ms >= 30_000 && seek_count == 0 {
+        return Some(-0.55);
+    }
+    None
+}
+
 pub(crate) fn qualifies_for_play_count(mode: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> bool {
     if matches!(mode, "verify" | "audition_clip") {
         return false;
@@ -98,9 +123,22 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                                         t.finish_play_with_seeks(&eid, listened_ms, duration_ms, completed, seek_count)
                                     }) {
                                         state.push_log("telemetry", &e);
-                                    } else if qualifies_for_play_count(&mode, listened_ms, duration_ms, completed) {
-                                        if let Ok(mut proj) = state.projection.lock() {
-                                            proj.increment_play_count(&track_id);
+                                    } else {
+                                        if qualifies_for_play_count(&mode, listened_ms, duration_ms, completed) {
+                                            if let Ok(mut proj) = state.projection.lock() {
+                                                proj.increment_play_count(&track_id);
+                                            }
+                                        }
+                                        if let Some(reward) =
+                                            compute_finish_taste_reward(&mode, listened_ms, duration_ms, completed, seek_count)
+                                        {
+                                            let prev_id = state.last_observed_track_id.lock().ok().and_then(|g| g.clone());
+                                            let _ = state.observe_taste_signal(&track_id, prev_id.as_deref(), reward);
+                                            if reward > 0.0 {
+                                                if let Ok(mut last) = state.last_observed_track_id.lock() {
+                                                    *last = Some(track_id.clone());
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -281,4 +319,26 @@ pub(crate) fn track_started_payload(
 
 pub(crate) fn track_ended_payload(playback_seq: u64, track_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> TrackEndedEvent {
     TrackEndedEvent { playback_seq, track_id: track_id.to_string(), listened_ms, duration_ms, completed }
+}
+
+#[cfg(test)]
+mod taste_reward_tests {
+    use super::compute_finish_taste_reward;
+
+    #[test]
+    fn audition_and_sample_jar_never_emit_taste_reward() {
+        assert_eq!(compute_finish_taste_reward("audition_clip", 5_000, 240_000, false, 0), None);
+        assert_eq!(compute_finish_taste_reward("sample_jar", 180_000, 240_000, true, 0), None);
+        assert_eq!(compute_finish_taste_reward("verify", 240_000, 240_000, true, 0), None);
+    }
+
+    #[test]
+    fn full_listen_maps_completion_sustained_and_early_skip() {
+        assert_eq!(compute_finish_taste_reward("library", 240_000, 240_000, true, 0), Some(0.85));
+        assert_eq!(compute_finish_taste_reward("omakase", 200_000, 240_000, false, 0), Some(0.85));
+        assert_eq!(compute_finish_taste_reward("library", 75_000, 240_000, false, 1), Some(0.45));
+        assert_eq!(compute_finish_taste_reward("library", 8_000, 240_000, false, 0), Some(-0.55));
+        // Scrubbing within first 20s is not treated as an early skip.
+        assert_eq!(compute_finish_taste_reward("library", 8_000, 240_000, false, 2), None);
+    }
 }

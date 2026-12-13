@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Manager, State};
@@ -48,6 +48,7 @@ pub struct AppState {
     pub projection: Mutex<LibraryProjection>,
     pub vector_sidecar: Mutex<Option<Arc<MdvcIndex>>>,
     pub taste_head: Mutex<Option<MdthTasteHead>>,
+    pub last_observed_track_id: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -68,6 +69,7 @@ impl AppState {
             projection: Mutex::new(LibraryProjection::default()),
             vector_sidecar: Mutex::new(None),
             taste_head: Mutex::new(None),
+            last_observed_track_id: Mutex::new(None),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -100,9 +102,7 @@ impl AppState {
                     *guard = Some(arc.clone());
                 }
                 // Load optional taste head bound to the same encoder.
-                let th_path = std::path::PathBuf::from(telemetry_db())
-                    .parent()
-                    .map(|p| p.join("taste_head_v1.bin"));
+                let th_path = Self::taste_head_path();
                 if let Some(p) = th_path.filter(|p| p.is_file()) {
                     if let Ok(head) = MdthTasteHead::load(&p) {
                         if head.encoder_id_blake3 == arc.encoder_id_blake3() {
@@ -118,6 +118,129 @@ impl AppState {
                 self.push_log("sidecar", &e);
                 None
             }
+        }
+    }
+
+    pub fn taste_head_path() -> Option<std::path::PathBuf> {
+        std::path::PathBuf::from(telemetry_db())
+            .parent()
+            .map(|p| p.join("taste_head_v1.bin"))
+    }
+
+    pub fn taste_head_file_bytes() -> u64 {
+        Self::taste_head_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Ensures `self.taste_head` is initialized (loading `taste_head_v1.bin` when present and
+    /// encoder-matched, or creating a fresh head bound to the active sidecar encoder).
+    pub fn ensure_taste_head_loaded(&self) {
+        let sidecar = self.get_or_load_vector_sidecar();
+        let sidecar_enc = sidecar.as_ref().map(|s| s.encoder_id_blake3());
+        if let Ok(mut guard) = self.taste_head.lock() {
+            if let Some(ref existing) = *guard {
+                if sidecar_enc.map_or(true, |e| existing.encoder_id_blake3 == e) {
+                    return;
+                }
+            }
+            if let Some(p) = Self::taste_head_path().filter(|p| p.is_file()) {
+                if let Ok(loaded) = MdthTasteHead::load(&p) {
+                    if sidecar_enc.map_or(true, |e| loaded.encoder_id_blake3 == e) {
+                        *guard = Some(loaded);
+                        return;
+                    }
+                }
+            }
+            *guard = Some(MdthTasteHead::new(sidecar_enc.unwrap_or([0u8; 32])));
+        }
+    }
+
+    pub fn persist_taste_head(&self, head: &MdthTasteHead) -> R<usize> {
+        let Some(path) = Self::taste_head_path() else {
+            return Err("taste head path unavailable".into());
+        };
+        head.save(&path)
+    }
+
+    pub fn resolve_track_anchor_vec(&self, track_id: &str) -> Option<[f32; crate::db::vector_sidecar::MDVC_DIM]> {
+        let sidecar = self.get_or_load_vector_sidecar()?;
+        let _ = self.ensure_projection_loaded();
+        let slot = self.projection.lock().ok().and_then(|proj| {
+            let bridge = proj.sidecar_bridge()?;
+            let dense = proj.dense_id(track_id)?;
+            bridge.proj_to_slot(crate::db::smart_crate::ProjDenseId(dense))
+        })?;
+        sidecar.read_slot_anchor_vector(slot.0).ok().flatten()
+    }
+
+    /// Applies an online preference/transition signal to `MDTH` v1 when the local vector sidecar
+    /// has an anchor embedding for `track_id`, and persists `taste_head_v1.bin`.
+    pub fn observe_taste_signal(
+        &self,
+        track_id: &str,
+        prev_track_id: Option<&str>,
+        reward: f32,
+    ) -> Option<crate::db::taste_head::TasteHeadStatus> {
+        if !reward.is_finite() {
+            return None;
+        }
+        let emb = self.resolve_track_anchor_vec(track_id)?;
+        let prev_emb = prev_track_id
+            .filter(|id| *id != track_id)
+            .and_then(|id| self.resolve_track_anchor_vec(id));
+        self.ensure_taste_head_loaded();
+        let sidecar_enc = self.get_or_load_vector_sidecar().map(|s| s.encoder_id_blake3());
+        let tid_hash = crate::db::smart_crate::track_id_blake3_128(track_id);
+        let mut guard = self.taste_head.lock().ok()?;
+        let head = guard.as_mut()?;
+        let prev_events = head.event_count;
+        head.observe_event(tid_hash, &emb, prev_emb.as_ref(), reward);
+        if head.event_count != prev_events {
+            if let Err(e) = self.persist_taste_head(head) {
+                self.push_log("taste_head", &e);
+            }
+        }
+        Some(head.status(sidecar_enc, Self::taste_head_file_bytes()))
+    }
+
+    pub fn current_taste_head_status(&self) -> crate::db::taste_head::TasteHeadStatus {
+        self.ensure_taste_head_loaded();
+        let sidecar_enc = self.get_or_load_vector_sidecar().map(|s| s.encoder_id_blake3());
+        let bytes = Self::taste_head_file_bytes();
+        if let Ok(guard) = self.taste_head.lock() {
+            if let Some(ref head) = *guard {
+                return head.status(sidecar_enc, bytes);
+            }
+        }
+        MdthTasteHead::new(sidecar_enc.unwrap_or([0u8; 32])).status(sidecar_enc, bytes)
+    }
+
+    pub fn current_local_sidecar_status(&self) -> crate::db::taste_head::LocalSidecarStatus {
+        let Some(sidecar) = self.get_or_load_vector_sidecar() else {
+            return crate::db::taste_head::LocalSidecarStatus {
+                loaded: false,
+                num_slots: 0,
+                num_vecs: 0,
+                hot_ram_bytes: 0,
+                mapped_tracks: 0,
+            };
+        };
+        let _ = self.ensure_projection_loaded();
+        let mapped_tracks = self
+            .projection
+            .lock()
+            .ok()
+            .and_then(|p| p.sidecar_bridge().map(|b| b.mapped_count() as u32))
+            .unwrap_or(0);
+        let hdr = sidecar.header();
+        crate::db::taste_head::LocalSidecarStatus {
+            loaded: true,
+            num_slots: hdr.num_slots,
+            num_vecs: hdr.num_vecs,
+            hot_ram_bytes: sidecar.hot_ram_bytes() as u64,
+            mapped_tracks,
         }
     }
 

@@ -9,12 +9,14 @@ import {
   type ApprovedMovePair,
   type AudioDeviceInfo,
   type Diagnostics,
+  type LocalSidecarStatus,
   type MovePreviewItem,
   type MovePreviewResult,
   type MoveProgress,
   type ShellMenuStatus,
   type StemCacheStats,
   type TailscaleStatus,
+  type TasteHeadStatus,
   type Track,
 } from "../api";
 import { escapeStack, uiPrefs, type RowDensity } from "../dom";
@@ -72,6 +74,8 @@ export class SettingsController {
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
   private aiReadiness: AiReadiness | null = null;
+  private localSidecar: LocalSidecarStatus | null = null;
+  private tasteHead: TasteHeadStatus | null = null;
   private shellMenuStatus: ShellMenuStatus | null = null;
   /** Whether a Discogs token is stored in the OS credential store (never the token itself). */
   private discogsTokenSaved: boolean | null = null;
@@ -549,15 +553,19 @@ export class SettingsController {
       }
     } else if (tab === "core") {
       try {
-        const [st, hw, ts] = await Promise.all([
+        const [st, hw, ts, sidecar, taste] = await Promise.all([
           api.getStemCacheStats().catch(() => null),
           api.detectAiReadiness().catch(() => null),
           api.detectTailscaleStatus().catch(() => null),
+          api.localSidecarStatus().catch(() => null),
+          api.getTasteHeadStatus().catch(() => null),
           refreshCoreHealth(),
         ]);
         this.stemStats = st;
         this.aiReadiness = hw;
         this.tailscaleStatus = ts;
+        this.localSidecar = sidecar;
+        this.tasteHead = taste;
         if (this.dialog.open && this.activeTab === "core") this.renderBody();
       } catch {
         /* ignore */
@@ -1764,6 +1772,42 @@ export class SettingsController {
           <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · automatically pruned when approaching 40 GB</div>
         </div>
       </div>
+      <div class="settings-section">
+        <h3>Local Vector Sidecar &amp; Private Taste Head</h3>
+        <div class="settings-info-card">
+          <div class="settings-kv-row">
+            <span class="muted">Local Sidecar (MDVC v1)</span>
+            <span>${
+              this.localSidecar
+                ? this.localSidecar.loaded
+                  ? `Loaded · ${this.localSidecar.mapped_tracks.toLocaleString()} / ${this.localSidecar.num_slots.toLocaleString()} tracks (${fmtBytes(this.localSidecar.hot_ram_bytes)} hot RAM)`
+                  : "Not built yet (using UMAP / music-core fallback)"
+                : "Checking…"
+            }</span>
+          </div>
+          <div class="settings-kv-row">
+            <span class="muted">Taste Head (MDTH v1)</span>
+            <span>${
+              this.tasteHead
+                ? this.tasteHead.paused
+                  ? `Paused (${this.tasteHead.event_count} events)`
+                  : this.tasteHead.active
+                    ? `Active · α=${Math.round(this.tasteHead.alpha * 100)}% (${this.tasteHead.event_count} events, ${this.tasteHead.anchor_count} anchors)`
+                    : `Warming up · ${this.tasteHead.event_count} / ${this.tasteHead.min_events_gate} events`
+                : "Checking…"
+            }</span>
+          </div>
+          <div class="settings-kv-row">
+            <span class="muted">Local Footprint</span>
+            <span>${this.tasteHead ? (this.tasteHead.file_bytes > 0 ? fmtBytes(this.tasteHead.file_bytes) : "Not persisted yet (< 512 KB)") : "—"}</span>
+          </div>
+          <div class="settings-row" style="margin-top:8px;gap:8px;">
+            <button type="button" class="settings-btn" id="set-taste-toggle-pause">${this.tasteHead?.paused ? "Resume Learning" : "Pause Learning"}</button>
+            <button type="button" class="settings-btn" id="set-taste-reset">Reset Taste Head</button>
+          </div>
+          <div class="settings-hint">Learns privately on-device from full listens, ratings, and curation overrides. Zero cloud telemetry.</div>
+        </div>
+      </div>
     `;
 
     body.querySelector("#set-run-enrich")?.addEventListener("click", async () => {
@@ -1787,6 +1831,27 @@ export class SettingsController {
 
     body.querySelector("#set-refresh-core-health")?.addEventListener("click", () => {
       void refreshCoreHealth();
+    });
+
+    body.querySelector("#set-taste-toggle-pause")?.addEventListener("click", async () => {
+      const nextPaused = !(this.tasteHead?.paused ?? false);
+      try {
+        this.tasteHead = await api.setTasteHeadPaused(nextPaused);
+        toast(nextPaused ? "Local taste learning paused" : "Local taste learning resumed");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not update taste head: ${e}`, "error");
+      }
+    });
+
+    body.querySelector("#set-taste-reset")?.addEventListener("click", async () => {
+      try {
+        this.tasteHead = await api.resetTasteHead();
+        toast("Local taste head reset");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not reset taste head: ${e}`, "error");
+      }
     });
 
     body.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {

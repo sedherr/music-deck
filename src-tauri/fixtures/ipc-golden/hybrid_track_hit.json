@@ -1,0 +1,27 @@
+{
+  "full": {
+    "delta_camelot": 0,
+    "provenance": [
+      {
+        "kind": "harmonic",
+        "label": "8A exact",
+        "weight": 0.8999999761581421
+      },
+      {
+        "kind": "sidecar",
+        "label": "unheard gem",
+        "weight": 0.550000011920929
+      }
+    ],
+    "score": 0.915,
+    "track_id": "trk_99",
+    "unheard": true
+  },
+  "min": {
+    "delta_camelot": null,
+    "provenance": [],
+    "score": 0.72,
+    "track_id": "trk_01",
+    "unheard": false
+  }
+}

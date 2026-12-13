@@ -4561,6 +4561,41 @@ input[type="range"].rd-slider:focus-visible {
   color: var(--text-3);
 }
 
+.insp-sec-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.insp-sec-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.insp-mini-pill {
+  font-size: 10px;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--control);
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.insp-mini-pill.is-on {
+  border-color: var(--active-border);
+  color: #4ade80;
+}
+
+.insp-mini-pill.is-paused {
+  border-color: #f59e0b;
+  color: #fbbf24;
+}
+
 .insp-pills {
   display: flex;
   flex-wrap: wrap;
@@ -4637,6 +4672,48 @@ input[type="range"].rd-slider:focus-visible {
   color: #4ade80;
   min-inline-size: 4ch;
   text-align: right;
+}
+
+.insp-sim-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+.insp-chip {
+  font-size: 10px;
+  line-height: 13px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: #1f2428;
+  border: 1px solid #2e343a;
+  color: var(--text-2);
+}
+
+.insp-chip-harmonic {
+  color: #60a5fa;
+  border-color: #253b56;
+}
+
+.insp-chip-pole,
+.insp-chip-transition {
+  color: #c084fc;
+  border-color: #3f2b56;
+}
+
+.insp-sim-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.insp-sim-dismiss:hover {
+  color: #f87171;
+}
+
+.rail-gems {
+  color: #4ade80;
 }
 
 .insp-cue-row {

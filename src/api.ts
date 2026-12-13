@@ -24,9 +24,11 @@ import type { CatalogMode } from "./bindings/CatalogMode";
 import type { CoreStatus } from "./bindings/CoreStatus";
 import type { Diagnostics as DiagnosticsWire } from "./bindings/Diagnostics";
 import type { EngineStatus } from "./bindings/EngineStatus";
+import type { HybridTrackHit } from "./bindings/HybridTrackHit";
 import type { IncomingScanResult } from "./bindings/IncomingScanResult";
 import type { InspectedTrackProperties } from "./bindings/InspectedTrackProperties";
 import type { InspectTrackInput } from "./bindings/InspectTrackInput";
+import type { LocalSidecarStatus } from "./bindings/LocalSidecarStatus";
 import type { MovedPair } from "./bindings/MovedPair";
 import type { MoveExecuteResponse } from "./bindings/MoveExecuteResponse";
 import type { MoveExecuteResult } from "./bindings/MoveExecuteResult";
@@ -45,6 +47,7 @@ import type { AudioPositionEvent as PositionEvent } from "./bindings/AudioPositi
 import type { PreviewResolved } from "./bindings/PreviewResolved";
 import type { ProjectionMeta } from "./bindings/ProjectionMeta";
 import type { ProjectionQuery } from "./bindings/ProjectionQuery";
+import type { ProvenanceChip } from "./bindings/ProvenanceChip";
 import type { RadioArcItem } from "./bindings/RadioArcItem";
 import type { RadioCrate } from "./bindings/RadioCrate";
 import type { RadioCrates } from "./bindings/RadioCrates";
@@ -80,6 +83,8 @@ import type { TagPreviewFile } from "./bindings/TagPreviewFile";
 import type { TagSearchResponse } from "./bindings/TagSearchResponse";
 import type { TagUndoCandidate } from "./bindings/TagUndoCandidate";
 import type { TailscaleStatus } from "./bindings/TailscaleStatus";
+import type { SmartCrateFilter } from "./bindings/SmartCrateFilter";
+import type { TasteHeadStatus } from "./bindings/TasteHeadStatus";
 import type { TasteProfile } from "./bindings/TasteProfile";
 import type { TasteSeed } from "./bindings/TasteSeed";
 import type { Track } from "./bindings/Track";
@@ -101,9 +106,11 @@ export type {
   CatalogMode,
   CoreStatus,
   EngineStatus,
+  HybridTrackHit,
   IncomingScanResult,
   InspectedTrackProperties,
   InspectTrackInput,
+  LocalSidecarStatus,
   MovedPair,
   MoveExecuteResponse,
   MoveExecuteResult,
@@ -122,6 +129,7 @@ export type {
   PreviewResolved,
   ProjectionMeta,
   ProjectionQuery,
+  ProvenanceChip,
   RadioArcItem,
   RadioCrate,
   RadioCrates,
@@ -145,6 +153,7 @@ export type {
   ScoutSnapshot,
   SearchHit,
   ShellMenuStatus,
+  SmartCrateFilter,
   StagedRouletteItem,
   StemCacheStats,
   TagApplyFile,
@@ -156,6 +165,7 @@ export type {
   TagSearchResponse,
   TagUndoCandidate,
   TailscaleStatus,
+  TasteHeadStatus,
   TasteProfile,
   TasteSeed,
   Track,
@@ -400,6 +410,20 @@ export const api = {
   getStemJob: (jobId: string) => backend.call("get_stem_job", { jobId }),
 
   trackNeighbors: (trackId: string, k = 8) => backend.call("track_neighbors", { trackId, k }),
+  hybridSearchCrate: (
+    seedTrackId: string | null,
+    filter: SmartCrateFilter,
+    limit = 16,
+  ) => backend.call("hybrid_search_crate", { seedTrackId, filter, limit }),
+  localSidecarStatus: () => backend.call("local_sidecar_status"),
+  getTasteHeadStatus: () => backend.call("get_taste_head_status"),
+  setTasteHeadPaused: (paused: boolean) => backend.call("set_taste_head_paused", { paused }),
+  resetTasteHead: () => backend.call("reset_taste_head"),
+  recordTasteFeedback: (
+    trackId: string,
+    signal: "positive_anchor" | "negative_pole",
+    seedTrackId: string | null = null,
+  ) => backend.call("record_taste_feedback", { trackId, seedTrackId, signal }),
   semanticSearch: (query: string, k = 40) => backend.call("semantic_search", { query, k }),
   geodesic: (from: string, to: string, hops = 8, avoidNegativePoles = true) =>
     backend.call("geodesic", { from, to, hops, avoidNegativePoles }),

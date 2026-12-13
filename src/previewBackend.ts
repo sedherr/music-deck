@@ -12,7 +12,9 @@ import type {
   Diagnostics,
   EngineStatus,
   EventMap,
+  HybridTrackHit,
   IncomingScanResult,
+  LocalSidecarStatus,
   MoveExecuteResponse,
   MoveExecuteResult,
   MovePreviewResult,
@@ -32,6 +34,7 @@ import type {
   TagSearchResponse,
   TagUndoCandidate,
   TailscaleStatus,
+  TasteHeadStatus,
   TasteProfile,
   Track,
   Unlisten,
@@ -136,6 +139,8 @@ export function createPreviewBackend(): Backend {
   }
   const byId = new Map(tracks.map((t) => [t.id, t]));
   const previewStaged: StagedRouletteItem[] = [];
+  let previewTastePaused = false;
+  let previewTasteEvents = 0;
   const playlists: { id: string; name: string; track_ids: string[]; unresolved: number }[] = [
     "Late Night Screw",
     "Sample Diggin'",
@@ -913,6 +918,92 @@ export function createPreviewBackend(): Backend {
         }
       }
       return out;
+    },
+    hybrid_search_crate: ({ seedTrackId, filter, limit }): HybridTrackHit[] => {
+      const n = Math.min(limit ?? 16, 24);
+      const out: HybridTrackHit[] = [];
+      for (const t of tracks) {
+        if (out.length >= n) break;
+        if (seedTrackId && t.id === seedTrackId) continue;
+        if (filter.unplayed_only && t.play_count > 0) continue;
+        if (filter.min_bpm != null && (t.bpm == null || t.bpm < filter.min_bpm)) continue;
+        if (filter.max_bpm != null && (t.bpm == null || t.bpm > filter.max_bpm)) continue;
+        if (filter.genre && (t.genre ?? "").toLowerCase() !== filter.genre.toLowerCase()) continue;
+        if (filter.scene && (t.scene ?? "").toLowerCase() !== filter.scene.toLowerCase()) continue;
+        if (filter.artist && t.artist.toLowerCase() !== filter.artist.toLowerCase()) continue;
+        if (filter.album && t.album.toLowerCase() !== filter.album.toLowerCase()) continue;
+        const chips = [];
+        if (t.musical_key) chips.push({ kind: "harmonic", label: `${t.musical_key} match`, weight: 0.8 });
+        if (t.play_count === 0) chips.push({ kind: "sidecar", label: "unheard gem", weight: 0.6 });
+        out.push({
+          track_id: t.id,
+          score: Math.round((0.91 - out.length * 0.02) * 1000) / 1000,
+          provenance: chips.slice(0, 3),
+          unheard: t.play_count === 0,
+          delta_camelot: t.musical_key ? 0 : null,
+        });
+      }
+      return out;
+    },
+    local_sidecar_status: (): LocalSidecarStatus => ({
+      loaded: false,
+      num_slots: 0,
+      num_vecs: 0,
+      hot_ram_bytes: 0,
+      mapped_tracks: 0,
+    }),
+    get_taste_head_status: (): TasteHeadStatus => ({
+      active: false,
+      paused: previewTastePaused,
+      event_count: previewTasteEvents,
+      min_events_gate: 25,
+      ramp_full_events: 75,
+      alpha: previewTastePaused || previewTasteEvents < 25 ? 0 : Math.min(1, (previewTasteEvents - 25) / 50),
+      anchor_count: Math.min(previewTasteEvents, 2048),
+      encoder_matched: true,
+      file_bytes: 0,
+    }),
+    set_taste_head_paused: ({ paused }): TasteHeadStatus => {
+      previewTastePaused = Boolean(paused);
+      return {
+        active: !previewTastePaused && previewTasteEvents >= 25,
+        paused: previewTastePaused,
+        event_count: previewTasteEvents,
+        min_events_gate: 25,
+        ramp_full_events: 75,
+        alpha: previewTastePaused || previewTasteEvents < 25 ? 0 : Math.min(1, (previewTasteEvents - 25) / 50),
+        anchor_count: Math.min(previewTasteEvents, 2048),
+        encoder_matched: true,
+        file_bytes: 0,
+      };
+    },
+    reset_taste_head: (): TasteHeadStatus => {
+      previewTasteEvents = 0;
+      return {
+        active: false,
+        paused: previewTastePaused,
+        event_count: 0,
+        min_events_gate: 25,
+        ramp_full_events: 75,
+        alpha: 0,
+        anchor_count: 0,
+        encoder_matched: true,
+        file_bytes: 0,
+      };
+    },
+    record_taste_feedback: (): TasteHeadStatus => {
+      if (!previewTastePaused) previewTasteEvents += 1;
+      return {
+        active: !previewTastePaused && previewTasteEvents >= 25,
+        paused: previewTastePaused,
+        event_count: previewTasteEvents,
+        min_events_gate: 25,
+        ramp_full_events: 75,
+        alpha: previewTastePaused || previewTasteEvents < 25 ? 0 : Math.min(1, (previewTasteEvents - 25) / 50),
+        anchor_count: Math.min(previewTasteEvents, 2048),
+        encoder_matched: true,
+        file_bytes: 0,
+      };
     },
     semantic_search: ({ query, k }) => {
       let h = 0;

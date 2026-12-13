@@ -8,6 +8,14 @@ pub fn rate_track(state: State<'_, AppState>, track_id: String, stars: Option<f6
     if let Ok(mut proj) = state.projection.lock() {
         proj.update_rating(&track_id, stars);
     }
+    if let Some(s) = stars {
+        if s >= 4.0 {
+            let reward = (((s - 3.0) / 2.0) as f32).clamp(0.5, 1.0);
+            let _ = state.observe_taste_signal(&track_id, None, reward);
+        } else if s <= 1.5 {
+            let _ = state.observe_taste_signal(&track_id, None, -0.90);
+        }
+    }
     Ok(())
 }
 
@@ -51,7 +59,16 @@ pub fn reveal_omakase(state: State<'_, AppState>, session_id: String) -> R<Optio
 
 #[tauri::command]
 pub fn rate_omakase(state: State<'_, AppState>, session_id: String, stars: f64) -> R<()> {
-    state.with_telemetry(|t| t.rate_omakase(&session_id, stars).map(|_| ()))
+    let tid = state.with_telemetry(|t| t.rate_omakase(&session_id, stars))?;
+    if let Some(track_id) = tid {
+        if stars >= 4.0 {
+            let reward = (((stars - 3.0) / 2.0) as f32).clamp(0.5, 1.0);
+            let _ = state.observe_taste_signal(&track_id, None, reward);
+        } else if stars <= 1.5 {
+            let _ = state.observe_taste_signal(&track_id, None, -0.90);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

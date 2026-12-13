@@ -63,6 +63,12 @@ fn main() {
         let code = verify::run_stage4();
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--build-sidecar") {
+        attach_parent_console();
+        let cli_args: Vec<String> = std::env::args().skip(1).collect();
+        let code = db::sidecar_builder::run_cli(&cli_args);
+        std::process::exit(code);
+    }
 
     // P1-1: Construct ONLY cheap shared ingress before `tauri_plugin_single_instance::init`.
     // Audio engine, SQLite handles, and CoreClient are deferred into `.setup(...)` so secondary
@@ -164,6 +170,12 @@ fn main() {
             commands::request_stems,
             commands::get_stem_job,
             commands::track_neighbors,
+            commands::hybrid_search_crate,
+            commands::local_sidecar_status,
+            commands::get_taste_head_status,
+            commands::set_taste_head_paused,
+            commands::reset_taste_head,
+            commands::record_taste_feedback,
             commands::semantic_search,
             commands::geodesic,
             commands::core_sync,

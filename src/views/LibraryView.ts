@@ -2077,6 +2077,33 @@ export class LibraryView {
     smartCratesStore.save({ items: this.smartCrates });
   }
 
+  private async playSmartCrateUnheardGems(crate: SmartCrate) {
+    const filter = {
+      unplayed_only: true,
+      min_rating: null,
+      min_bpm: crate.bpmMin,
+      max_bpm: crate.bpmMax,
+      genre: crate.facetMode === "genre" ? crate.facetSel : null,
+      scene: crate.facetMode === "scene" ? crate.facetSel : null,
+      artist: crate.artistSel,
+      album: crate.albumMode === "all" ? crate.albumSel : null,
+      camelot_key: crate.camelotKey,
+      max_delta_camelot: crate.camelotKey ? 1 : null,
+    };
+    try {
+      const hits = await api.hybridSearchCrate(null, filter, 32);
+      const ids = hits.map((h) => h.track_id);
+      if (!ids.length) {
+        toast(`No unheard gems matched "${crate.name}"`);
+        return;
+      }
+      await playFrom(ids, 0);
+      toast(`Playing ${ids.length} unheard gems from "${crate.name}"`);
+    } catch (e) {
+      toast(`Hybrid crate search failed: ${e}`, "error");
+    }
+  }
+
   private applySmartCrate(crate: SmartCrate) {
     this.activeCrateId = crate.id;
     this.playlistSel = null;
@@ -2361,6 +2388,16 @@ export class LibraryView {
         const right = h("span", "rail-right");
         const cntEl = h("span", "rail-count num-tabular");
         cntEl.textContent = this.countCrateMatches(crate).toLocaleString();
+        const gemsBtn = h("button", "rail-del rail-gems", {
+          type: "button",
+          title: `Play Unheard Gems in "${crate.name}" (local hybrid taste search)`,
+          "aria-label": `Play Unheard Gems in ${crate.name}`,
+        });
+        gemsBtn.textContent = "✦";
+        gemsBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void this.playSmartCrateUnheardGems(crate);
+        });
         const delBtn = h("button", "rail-del", {
           type: "button",
           title: `Remove "${crate.name}"`,
@@ -2371,7 +2408,7 @@ export class LibraryView {
           e.stopPropagation();
           this.deleteSmartCrate(crate.id);
         });
-        right.append(cntEl, delBtn);
+        right.append(cntEl, gemsBtn, delBtn);
         li.append(nameEl, right);
         li.addEventListener("click", () => this.applySmartCrate(crate));
         li.addEventListener("dblclick", () => this.playProjectedFrom(0));

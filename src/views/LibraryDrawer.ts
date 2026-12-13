@@ -1,6 +1,12 @@
 // Library-only Right Utility Drawer: Flat Virtualized Queue + Track Inspector (with Surprise Me provenance).
 
-import { api, type SearchHit, type Track } from "../api";
+import {
+  api,
+  type HybridTrackHit,
+  type SmartCrateFilter,
+  type TasteHeadStatus,
+  type Track,
+} from "../api";
 import { drawCover } from "../covers";
 import { createLatestRunner, uiPrefs } from "../dom";
 import {
@@ -57,7 +63,10 @@ export class LibraryDrawer {
   // Inspector
   private inspBody!: HTMLElement;
   private neighborRunner = createLatestRunner();
-  private neighborCache = new Map<string, SearchHit[]>();
+  private neighborCache = new Map<string, HybridTrackHit[]>();
+  private neighborsUnheardOnly = false;
+  private dismissedNeighborIds = new Set<string>();
+  private tasteHeadStatus: TasteHeadStatus | null = null;
   private lastInspectedRenderKey = "";
 
   constructor(opts: {
@@ -462,7 +471,16 @@ export class LibraryDrawer {
             .sort((a, b) => (a.cue_start_sample ?? 0) - (b.cue_start_sample ?? 0))
         : [];
 
-    const cachedNeighbors = this.neighborCache.get(t.id);
+    const cacheKey = `${t.id}|${this.neighborsUnheardOnly ? "unheard" : "all"}`;
+    const cachedNeighbors = this.neighborCache.get(cacheKey);
+    const th = this.tasteHeadStatus;
+    const tasteBadgeLabel = th
+      ? th.paused
+        ? "Taste Paused"
+        : th.active
+          ? `Taste ${Math.round(th.alpha * 100)}%`
+          : `Taste ${th.event_count}/${th.min_events_gate}`
+      : "Taste";
 
     this.inspBody.innerHTML = `
       ${surpriseHtml}
@@ -493,15 +511,19 @@ export class LibraryDrawer {
           : ""
       }
       <section class="insp-section">
-        <div class="insp-sec-head" title="Audio similarity (512-D CLAP / UMAP)">Sounds Similar</div>
+        <div class="insp-sec-head insp-sec-head-row" title="Local MDVC v1 / CLAP audio similarity + MDTH v1 taste ranking">
+          <span>Sounds Similar</span>
+          <span class="insp-sec-tools">
+            <button type="button" class="insp-mini-pill${this.neighborsUnheardOnly ? " is-on" : ""}" id="insp-unheard-toggle" title="Only show unheard (0-play) tracks">Unheard</button>
+            <button type="button" class="insp-mini-pill${th?.paused ? " is-paused" : ""}" id="insp-taste-pause" title="${th?.paused ? "Resume local taste learning" : "Pause local taste learning"}">${esc(tasteBadgeLabel)}</button>
+          </span>
+        </div>
         <div class="insp-neighbors" id="insp-neighbors">${
-          store.isStandalone
-            ? `<div class="muted">Enable AI Library Mapping in Settings to unlock 512-D audio similarity.</div>`
-            : t.id.startsWith("ext:")
-              ? `<div class="muted">Not indexed by AI engine yet — sync library in music-core to compute 512-D audio similarity.</div>`
-              : cachedNeighbors
-                ? this.renderNeighborItems(cachedNeighbors)
-                : `<div class="muted">Finding similar tracks…</div>`
+          t.id.startsWith("ext:")
+            ? `<div class="muted">External file — import into library to compute audio similarity.</div>`
+            : cachedNeighbors
+              ? this.renderNeighborItems(cachedNeighbors, t.id)
+              : `<div class="muted">Finding similar tracks…</div>`
         }</div>
       </section>
       ${
@@ -554,26 +576,72 @@ export class LibraryDrawer {
       });
     });
 
+    this.inspBody.querySelector("#insp-unheard-toggle")?.addEventListener("click", () => {
+      this.neighborsUnheardOnly = !this.neighborsUnheardOnly;
+      this.refreshInspector(true);
+    });
+    this.inspBody.querySelector("#insp-taste-pause")?.addEventListener("click", async () => {
+      const nextPaused = !(this.tasteHeadStatus?.paused ?? false);
+      try {
+        this.tasteHeadStatus = await api.setTasteHeadPaused(nextPaused);
+        this.neighborCache.clear();
+        toast(nextPaused ? "Local taste learning paused" : "Local taste learning resumed");
+        this.refreshInspector(true);
+      } catch (e) {
+        toast(`Could not update taste learning: ${e}`, "error");
+      }
+    });
+
     this.bindInspectorTrackClicks();
+
+    if (!this.tasteHeadStatus) {
+      void api
+        .getTasteHeadStatus()
+        .then((st) => {
+          this.tasteHeadStatus = st;
+          const btn = this.inspBody.querySelector<HTMLButtonElement>("#insp-taste-pause");
+          if (btn) {
+            btn.classList.toggle("is-paused", st.paused);
+            btn.textContent = st.paused
+              ? "Taste Paused"
+              : st.active
+                ? `Taste ${Math.round(st.alpha * 100)}%`
+                : `Taste ${st.event_count}/${st.min_events_gate}`;
+          }
+        })
+        .catch(() => {});
+    }
 
     if (!cachedNeighbors && !t.id.startsWith("ext:")) {
       void this.loadNeighbors(t.id);
     }
   }
 
-  private renderNeighborItems(hits: SearchHit[]): string {
-    if (!hits.length) return `<div class="muted">No audio similarity data for this track.</div>`;
-    return hits
+  private renderNeighborItems(hits: HybridTrackHit[], seedId: string): string {
+    const visible = hits.filter((h) => !this.dismissedNeighborIds.has(h.track_id));
+    if (!visible.length) {
+      return `<div class="muted">${this.neighborsUnheardOnly ? "No unheard similar tracks found." : "No audio similarity data for this track."}</div>`;
+    }
+    return visible
       .map((h) => {
         const tr = store.byId.get(h.track_id);
         if (!tr) return "";
-        return `<div class="insp-sim-row" data-play-id="${esc(tr.id)}">
+        const chipsHtml = h.provenance.length
+          ? `<div class="insp-sim-chips">${h.provenance
+              .map((c) => `<span class="insp-chip insp-chip-${esc(c.kind)}">${esc(c.label)}</span>`)
+              .join("")}</div>`
+          : "";
+        return `<div class="insp-sim-row" data-play-id="${esc(tr.id)}" data-seed-id="${esc(seedId)}">
           <button type="button" class="insp-sim-main" data-play-id="${esc(tr.id)}">
             <span class="insp-sim-title">${esc(tr.title)}</span>
             <span class="insp-sim-artist">${esc(tr.artist)}</span>
+            ${chipsHtml}
           </button>
           <span class="insp-sim-score">${matchPct(h.score)}</span>
-          <button type="button" class="dq-act" data-queue-id="${esc(tr.id)}" title="Play next" aria-label="Play next">+</button>
+          <span class="insp-sim-acts">
+            <button type="button" class="dq-act" data-queue-id="${esc(tr.id)}" data-seed-id="${esc(seedId)}" title="Queue next &amp; reinforce taste" aria-label="Queue next">+</button>
+            <button type="button" class="dq-act insp-sim-dismiss" data-dislike-id="${esc(tr.id)}" data-seed-id="${esc(seedId)}" title="Not my vibe (negative taste signal)" aria-label="Not my vibe">×</button>
+          </span>
         </div>`;
       })
       .join("");
@@ -594,24 +662,61 @@ export class LibraryDrawer {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const id = btn.dataset.queueId;
+        const seedId = btn.dataset.seedId ?? null;
         if (!id) return;
         enqueueAfterCurrent([id]);
+        void api
+          .recordTasteFeedback(id, "positive_anchor", seedId)
+          .then((st) => {
+            this.tasteHeadStatus = st;
+          })
+          .catch(() => {});
         const tr = store.byId.get(id);
         toast(`Queued "${tr?.title ?? "track"}" next`);
+      });
+    });
+    this.inspBody.querySelectorAll<HTMLButtonElement>("[data-dislike-id]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.dislikeId;
+        const seedId = btn.dataset.seedId ?? null;
+        if (!id) return;
+        this.dismissedNeighborIds.add(id);
+        btn.closest(".insp-sim-row")?.remove();
+        void api
+          .recordTasteFeedback(id, "negative_pole", seedId)
+          .then((st) => {
+            this.tasteHeadStatus = st;
+          })
+          .catch(() => {});
+        const tr = store.byId.get(id);
+        toast(`Marked "${tr?.title ?? "track"}" as not your vibe`);
       });
     });
   }
 
   private async loadNeighbors(trackId: string) {
-    if (store.isStandalone) return;
     const run = this.neighborRunner.next();
+    const filter: SmartCrateFilter = {
+      unplayed_only: this.neighborsUnheardOnly,
+      min_rating: null,
+      min_bpm: null,
+      max_bpm: null,
+      genre: null,
+      scene: null,
+      artist: null,
+      album: null,
+      camelot_key: null,
+      max_delta_camelot: null,
+    };
+    const cacheKey = `${trackId}|${this.neighborsUnheardOnly ? "unheard" : "all"}`;
     try {
-      const hits = await api.trackNeighbors(trackId, 8);
+      const hits = await api.hybridSearchCrate(trackId, filter, 8);
       if (!run.isCurrent()) return;
-      this.neighborCache.set(trackId, hits);
+      this.neighborCache.set(cacheKey, hits);
       const box = this.inspBody.querySelector<HTMLElement>("#insp-neighbors");
       if (box && this.activeTrack()?.id === trackId) {
-        box.innerHTML = this.renderNeighborItems(hits);
+        box.innerHTML = this.renderNeighborItems(hits, trackId);
         this.bindInspectorTrackClicks();
       }
     } catch {

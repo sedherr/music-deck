@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod indexer;
 pub mod playlists;
 pub mod projection;
+pub mod sidecar_builder;
 pub mod smart_crate;
 pub mod taste;
 pub mod taste_head;

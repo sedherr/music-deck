@@ -1917,5 +1917,39 @@ mod projection_ipc {
             ],
         );
     }
+
+    #[test]
+    fn hybrid_track_hit() {
+        use crate::commands::HybridTrackHit;
+        use crate::db::taste_head::ProvenanceChip;
+        assert_output(
+            "hybrid_track_hit",
+            vec![
+                (
+                    "min",
+                    HybridTrackHit {
+                        track_id: "trk_01".into(),
+                        score: 0.72,
+                        provenance: vec![],
+                        unheard: false,
+                        delta_camelot: None,
+                    },
+                ),
+                (
+                    "full",
+                    HybridTrackHit {
+                        track_id: "trk_99".into(),
+                        score: 0.915,
+                        provenance: vec![
+                            ProvenanceChip { kind: "harmonic".into(), label: "8A exact".into(), weight: 0.9 },
+                            ProvenanceChip { kind: "sidecar".into(), label: "unheard gem".into(), weight: 0.55 },
+                        ],
+                        unheard: true,
+                        delta_camelot: Some(0),
+                    },
+                ),
+            ],
+        );
+    }
 }
 
