@@ -908,19 +908,27 @@ pub fn run_stage4() -> i32 {
 /// `music-deck --rt-torture`: RFC-001 M5 hard-RT gate (pinned 256f @ 48 kHz Exclusive,
 /// MMCSS "Pro Audio", dual QPC work + inter-wakeup deadline checks, under concurrent
 /// DecodeWorker + ExclusiveDspCrossfade 0.0 dB <-> -0.1 dB deflection + 150k projection load).
-pub fn run_rt_torture() -> i32 {
+pub fn run_rt_torture(duration_secs: u64) -> i32 {
+    let report = run_rt_torture_report(duration_secs);
+    let pass = report["pass"].as_bool() == Some(true);
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    if pass { 0 } else { 1 }
+}
+
+pub fn run_rt_torture_report(duration_secs: u64) -> Value {
     use crate::audio::decode_worker::DecodeWorker;
     use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
     use crate::audio::rt_metrics::{self, RtDeadlineMonitor};
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
 
+    let duration_secs = duration_secs.max(1);
     let started = Instant::now();
     let wav_path = std::env::temp_dir().join("music_deck_rt_torture_48k.wav");
     let wav_path_str = wav_path.to_string_lossy().to_string();
     let wav_writable = crate::paths::assert_writable(&wav_path_str).is_ok();
-    // 2 seconds of silent 16-bit 48 kHz stereo PCM (inaudible on hardware DAC while exercising full decode).
-    let wav_frames = 48_000usize * 2;
+    // Silent 16-bit 48 kHz stereo PCM (inaudible on hardware DAC while exercising full decode).
+    let wav_frames = 48_000usize * (duration_secs as usize).min(10).max(2);
     let data_bytes = (wav_frames * 2 * 2) as u32;
     if wav_writable {
         if let Ok(mut f) = std::fs::File::create(&wav_path) {
@@ -1016,7 +1024,7 @@ pub fn run_rt_torture() -> i32 {
             let mut last_toggle = Instant::now();
             let stream_res: Result<(), String> = (|| {
                 out.start()?;
-                let end_at = Instant::now() + Duration::from_secs(2);
+                let end_at = Instant::now() + Duration::from_secs(duration_secs);
                 while Instant::now() < end_at {
                     out.wait(20);
                     let n = out.available_frames()?;
@@ -1117,13 +1125,420 @@ pub fn run_rt_torture() -> i32 {
         let _ = std::fs::remove_file(&wav_path);
     }
 
-    let pass = rt_report["pass"].as_bool() == Some(true);
     let mut final_report = rt_report;
     if let Some(obj) = final_report.as_object_mut() {
+        obj.insert("duration_secs".into(), json!(duration_secs));
         obj.insert("concurrent_150k_load_iters".into(), json!(load_iters));
         obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
     }
-    println!("{}", serde_json::to_string_pretty(&final_report).unwrap_or_default());
-    if pass { 0 } else { 1 }
+    final_report
+}
+
+/// `music-deck --eval-systems [--rt-secs N] [--vector-slots N] [--skip-hw-rt]`
+///
+/// Runs all deterministic Rust systems guardrails and canaries from
+/// `eval/thresholds.music-deck.json` against live code and prints a structured JSON report.
+pub fn run_eval_systems(args: &[String]) -> i32 {
+    use crate::audio::decode_worker::DecodeWorker;
+    use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
+    use crate::audio::stem_worker::{BandSplitColaBackend, ColaStemProcessor, STFT_GROUP_DELAY_FRAMES};
+    use crate::db::catalog::Track;
+    use crate::db::projection::{decode_packed_dense_ids, LibraryProjection, ProjectionQuery};
+    use crate::db::vector_sidecar::{MdvcBuilder, MdvcIndex, MDVC_DIM};
+    use std::io::Write;
+
+    let rt_secs = args
+        .windows(2)
+        .find(|w| w[0] == "--rt-secs")
+        .and_then(|w| w[1].parse::<u64>().ok())
+        .unwrap_or(2)
+        .max(1);
+    let vector_slots = args
+        .windows(2)
+        .find(|w| w[0] == "--vector-slots")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or(2048)
+        .max(256);
+    let skip_hw_rt = args.iter().any(|a| a == "--skip-hw-rt");
+
+    let started = Instant::now();
+
+    // 1. Guardrail: unity_bypass_sha256_bit_exact
+    let mut bypass_ok = true;
+    for &(store_bits, valid_bits) in &[(16u32, 16u32), (32, 16), (24, 24), (32, 24), (32, 32)] {
+        let shift = 32 - valid_bits;
+        let master: Vec<i32> = (0..4096)
+            .map(|i| {
+                let s = ((i as f64 * 0.031_415_926).sin() * 0.8 * ((1i64 << (valid_bits - 1)) - 1) as f64)
+                    .round() as i32;
+                s.wrapping_shl(shift)
+            })
+            .collect();
+        let mut xfade = ExclusiveDspCrossfade::new();
+        xfade.set_stem_gains_db([0.0, 0.0, 0.0, 0.0]);
+        let mut out = vec![0i32; master.len()];
+        let changed = xfade.process_block(&master, None, None, 1.0, false, 2, 48_000, valid_bits, &mut out);
+        let mut ref_bytes = Vec::new();
+        let mut out_bytes = Vec::new();
+        wasapi_out::pack_int(&master, store_bits, &mut ref_bytes);
+        wasapi_out::pack_int(&out, store_bits, &mut out_bytes);
+        if changed || !xfade.is_bypass() || blake3::hash(&ref_bytes) != blake3::hash(&out_bytes) {
+            bypass_ok = false;
+        }
+    }
+
+    // 2. Canary: fader_deflection_0_to_minus0_1db_click_and_comb
+    let (click_comb_ok, max_step_dbfs, max_comb_ripple_db) = {
+        let sr = 48_000u32;
+        let valid_bits = 24u32;
+        let shift = 32 - valid_bits;
+        let frames = 16_384usize;
+        let total_frames = frames + STFT_GROUP_DELAY_FRAMES + 4096;
+        let mut raw_pcm = vec![0i32; total_frames * 2];
+        let freqs = [110.0f64, 440.0, 1760.0, 6400.0, 14_000.0];
+        let peak = ((1i64 << (valid_bits - 1)) - 1) as f64 * 0.85 / freqs.len() as f64;
+        for f in 0..total_frames {
+            let t = f as f64 / sr as f64;
+            let mut v = 0.0f64;
+            for &hz in &freqs {
+                v += (2.0 * std::f64::consts::PI * hz * t).sin();
+            }
+            let s = (v * peak).round() as i32;
+            let lj = s.wrapping_shl(shift);
+            raw_pcm[f * 2] = lj;
+            raw_pcm[f * 2 + 1] = lj;
+        }
+        let mut proc = ColaStemProcessor::new(2, sr, Box::new(BandSplitColaBackend));
+        let raw_f32: Vec<f32> = raw_pcm.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32).collect();
+        let mut stems = Vec::with_capacity(frames * 2);
+        proc.process_interleaved_f32(&raw_f32, &mut stems);
+        let master = &raw_pcm[..frames * 2];
+        let stems_slice = &stems[..frames * 2];
+
+        let mut xfade = ExclusiveDspCrossfade::new();
+        let mut out = vec![0i32; frames * 2];
+        let b1 = 2048usize;
+        let b2 = 10_240usize;
+        xfade.process_block(&master[..b1 * 2], Some(&stems_slice[..b1 * 2]), None, 1.0, false, 2, sr, valid_bits, &mut out[..b1 * 2]);
+        xfade.set_stem_gains_db([-0.1, -0.1, -0.1, -0.1]);
+        xfade.process_block(&master[b1 * 2..b2 * 2], Some(&stems_slice[b1 * 2..b2 * 2]), None, 1.0, false, 2, sr, valid_bits, &mut out[b1 * 2..b2 * 2]);
+        xfade.set_stem_gains_db([0.0, 0.0, 0.0, 0.0]);
+        xfade.process_block(&master[b2 * 2..], Some(&stems_slice[b2 * 2..]), None, 1.0, false, 2, sr, valid_bits, &mut out[b2 * 2..]);
+
+        let inv = 1.0 / 2_147_483_648.0f64;
+        // Residual step discontinuity at Bypass->CrossfadeToDsp (b1) and CrossfadeToBypass->Bypass (b2 + 720)
+        let mut max_step = 0.0f64;
+        let bypass_return = b2 + ((0.015) * sr as f64).round() as usize;
+        for &boundary in &[b1, bypass_return] {
+            for f in boundary.saturating_sub(32)..(boundary + 32).min(frames - 1) {
+                let e0 = (out[f * 2] as f64 - master[f * 2] as f64) * inv;
+                let e1 = (out[(f + 1) * 2] as f64 - master[(f + 1) * 2] as f64) * inv;
+                max_step = max_step.max((e1 - e0).abs());
+            }
+        }
+        let step_dbfs = if max_step > 1e-12 { 20.0 * max_step.log10() } else { -240.0 };
+
+        // Stationary -0.1 dB comb ripple across test tones (frames 4096..8192)
+        let win_start = 4096usize;
+        let win_len = 4096usize;
+        let mut gains_db = Vec::with_capacity(freqs.len());
+        for &hz in &freqs {
+            let mut in_re = 0.0f64;
+            let mut in_im = 0.0f64;
+            let mut out_re = 0.0f64;
+            let mut out_im = 0.0f64;
+            for i in 0..win_len {
+                let ph = 2.0 * std::f64::consts::PI * hz * (win_start + i) as f64 / sr as f64;
+                let (s, c) = ph.sin_cos();
+                let x = master[(win_start + i) * 2] as f64 * inv;
+                let y = out[(win_start + i) * 2] as f64 * inv;
+                in_re += x * c;
+                in_im -= x * s;
+                out_re += y * c;
+                out_im -= y * s;
+            }
+            let mag_in = (in_re * in_re + in_im * in_im).sqrt().max(1e-15);
+            let mag_out = (out_re * out_re + out_im * out_im).sqrt().max(1e-15);
+            gains_db.push(20.0 * (mag_out / mag_in).log10());
+        }
+        let g_min = gains_db.iter().copied().fold(f64::INFINITY, f64::min);
+        let g_max = gains_db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ripple = g_max - g_min;
+        (step_dbfs < -80.0 && ripple < 0.25, step_dbfs, ripple)
+    };
+
+    // 3. Canary: tauri_50k_selection_binary_ipc_burst + 150k projection window paging p99
+    let (ipc_burst_ok, ipc_burst_ms, page_150k_p99_ms) = {
+        let artists = ["Boards of Canada", "Aphex Twin", "Burial", "Autechre", "坂本龍一"];
+        let genres = ["Ambient", "IDM", "Dubstep", "Electro", "Modern Classical"];
+        let keys = ["8A", "9A", "10B", "4A", "11A"];
+        let tracks: Vec<Track> = (0..150_000usize)
+            .map(|i| Track {
+                id: format!("trk_{i:06}"),
+                path: format!(r"D:\Music\Archive\Album_{}\{:02}_Track.flac", i / 12, (i % 12) + 1),
+                title: format!("Track Title {i}"),
+                artist: artists[i % artists.len()].to_string(),
+                album: format!("Album {}", i / 12),
+                album_artist: None,
+                track_no: Some(((i % 12) + 1) as i64),
+                year: Some(1995 + (i % 30) as i64),
+                genre: Some(genres[i % genres.len()].to_string()),
+                scene: Some("Late Night".to_string()),
+                label: Some("Warp".to_string()),
+                moniker: None,
+                creator: None,
+                duration_ms: Some(180_000 + ((i % 240) as i64) * 1000),
+                sample_rate: Some(48_000),
+                bit_depth: Some(24),
+                channels: Some(2),
+                codec: Some("FLAC".to_string()),
+                bpm: Some(90.0 + (i % 60) as f64),
+                musical_key: Some(keys[i % keys.len()].to_string()),
+                dr: Some(9.0 + (i % 6) as f64),
+                rg_track_gain: None,
+                rg_track_peak: None,
+                cue_start_sample: None,
+                cue_end_sample: None,
+                script_variants_json: None,
+                atlas_id: Some((i / 64) as i64),
+                atlas_uv: None,
+                taste_prior: Some(0.42),
+                release_id: None,
+                nearest_neg_pole_sim: None,
+                catalog_number: None,
+                discogs_release_id: None,
+                play_count: (i % 5) as i64,
+                rating: if i % 3 == 0 { Some(4.5) } else { None },
+            })
+            .collect();
+        let mut proj = LibraryProjection::default();
+        proj.load_tracks(tracks);
+        let meta = proj.query(ProjectionQuery::default());
+
+        // 50k packed u32 binary IPC burst
+        let mut packed = Vec::with_capacity(50_000 * 4);
+        for i in 0..50_000u32 {
+            packed.extend_from_slice(&(i * 3).to_le_bytes());
+        }
+        let t_burst = Instant::now();
+        let ids = decode_packed_dense_ids(&packed).unwrap_or_default();
+        let summary = proj.summarize_dense_selection(&ids);
+        let burst_ms = t_burst.elapsed().as_secs_f64() * 1000.0;
+
+        // 200 rapid scroll window encodes across 150k rows
+        let mut page_times = Vec::with_capacity(200);
+        for step in 0..200usize {
+            let offset = ((step * 733) % 149_900) as u32;
+            let tp = Instant::now();
+            let buf = proj.encode_window_bin(offset, 80);
+            std::hint::black_box(&buf);
+            page_times.push(tp.elapsed().as_secs_f64() * 1000.0);
+        }
+        page_times.sort_by(|a, b| a.total_cmp(b));
+        let p99 = page_times[(page_times.len() * 99) / 100];
+        let ok = meta.total_rows == 150_000
+            && summary.resolved == 50_000
+            && packed.len() == 200_000
+            && burst_ms < 50.0;
+        (ok, burst_ms, p99)
+    };
+
+    // 4. Guardrails: clustered_exact_recall_at_50_gte_0_90 & hybrid_query_150k_p99_under_15ms
+    let (recall_ok, hybrid_p99_ok, recall_at_50, hybrid_p99_ms, hot_ram_bytes) = {
+        let dir = std::env::temp_dir().join(format!("music_deck_eval_mdvc_{}", uuid::Uuid::new_v4()));
+        let dir_str = dir.to_string_lossy().to_string();
+        let writable = crate::paths::assert_writable(&dir_str).is_ok();
+        let file_path = dir.join("vectors_eval.bin");
+        let file_str = file_path.to_string_lossy().to_string();
+        let mut seed = 0x2026_1213_CAFE_BABEu64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+        let norm = |v: &mut [f32; MDVC_DIM]| {
+            let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            for x in v.iter_mut() {
+                *x /= n;
+            }
+        };
+        let num_clusters = 32usize;
+        let mut centers = Vec::with_capacity(num_clusters);
+        for _ in 0..num_clusters {
+            let mut c = [0.0f32; MDVC_DIM];
+            for x in c.iter_mut() {
+                *x = next_f32();
+            }
+            norm(&mut c);
+            centers.push(c);
+        }
+        let phrases_per = 4usize;
+        let mut track_vecs: Vec<([u8; 16], Vec<[f32; MDVC_DIM]>)> = Vec::with_capacity(vector_slots);
+        for slot in 0..vector_slots {
+            let c = &centers[slot % num_clusters];
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(slot as u64).to_le_bytes());
+            let mut phrases = Vec::with_capacity(phrases_per);
+            for _ in 0..phrases_per {
+                let mut v = [0.0f32; MDVC_DIM];
+                for d in 0..MDVC_DIM {
+                    v[d] = c[d] * 0.85 + next_f32() * 0.15;
+                }
+                norm(&mut v);
+                phrases.push(v);
+            }
+            track_vecs.push((id, phrases));
+        }
+        let mut recall_sum = 0.0f64;
+        let mut q_times = Vec::new();
+        let mut hot_bytes = 0usize;
+        if writable && crate::paths::assert_writable(&file_str).is_ok() {
+            let _ = std::fs::create_dir_all(&dir);
+            if MdvcBuilder::build_to_file(&file_path, [0u8; 32], 32, &track_vecs).is_ok() {
+                if let Ok(idx) = MdvcIndex::open(&file_path) {
+                    hot_bytes = idx.hot_ram_bytes();
+                    let n_queries = 16usize;
+                    for qi in 0..n_queries {
+                        let c = &centers[(qi * 7 + 3) % num_clusters];
+                        let mut q = [0.0f32; MDVC_DIM];
+                        for d in 0..MDVC_DIM {
+                            q[d] = c[d] * 0.88 + next_f32() * 0.12;
+                        }
+                        norm(&mut q);
+                        // Exact ground-truth top-50 (top-2 mean pooling)
+                        let mut gt: Vec<(u32, f32)> = track_vecs
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, (_, ps))| {
+                                let mut top1 = f32::NEG_INFINITY;
+                                let mut top2 = f32::NEG_INFINITY;
+                                for p in ps {
+                                    let dot: f32 = p.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+                                    if dot > top1 {
+                                        top2 = top1;
+                                        top1 = dot;
+                                    } else if dot > top2 {
+                                        top2 = dot;
+                                    }
+                                }
+                                (slot as u32, if top2.is_finite() { 0.5 * (top1 + top2) } else { top1 })
+                            })
+                            .collect();
+                        gt.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let gt_top50: std::collections::HashSet<u32> = gt.iter().take(50).map(|x| x.0).collect();
+
+                        let tq = Instant::now();
+                        if let Ok(res) = idx.search(&q, 50, None, None, None) {
+                            q_times.push(tq.elapsed().as_secs_f64() * 1000.0);
+                            let hits = res.hits.iter().filter(|h| gt_top50.contains(&h.slot_id)).count();
+                            recall_sum += hits as f64 / 50.0;
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let avg_recall = if q_times.is_empty() { 0.0 } else { recall_sum / q_times.len() as f64 };
+        q_times.sort_by(|a, b| a.total_cmp(b));
+        let p99 = if q_times.is_empty() {
+            999.0
+        } else {
+            q_times[(q_times.len() * 99) / 100]
+        };
+        (avg_recall >= 0.90, p99 < 15.0, avg_recall, p99, hot_bytes)
+    };
+
+    // 5. Guardrail: keypress_to_pcm_audition_p99_under_25ms
+    let (audition_ok, audition_p99_ms) = {
+        let wav_path = std::env::temp_dir().join("music_deck_eval_audition_48k.wav");
+        let wav_str = wav_path.to_string_lossy().to_string();
+        let writable = crate::paths::assert_writable(&wav_str).is_ok();
+        let mut lat_ms = Vec::new();
+        if writable {
+            let wav_frames = 48_000usize;
+            let data_bytes = (wav_frames * 4) as u32;
+            if let Ok(mut f) = std::fs::File::create(&wav_path) {
+                let _ = f.write_all(b"RIFF");
+                let _ = f.write_all(&(36 + data_bytes).to_le_bytes());
+                let _ = f.write_all(b"WAVEfmt ");
+                let _ = f.write_all(&16u32.to_le_bytes());
+                let _ = f.write_all(&1u16.to_le_bytes());
+                let _ = f.write_all(&2u16.to_le_bytes());
+                let _ = f.write_all(&48_000u32.to_le_bytes());
+                let _ = f.write_all(&(48_000u32 * 4).to_le_bytes());
+                let _ = f.write_all(&4u16.to_le_bytes());
+                let _ = f.write_all(&16u16.to_le_bytes());
+                let _ = f.write_all(b"data");
+                let _ = f.write_all(&data_bytes.to_le_bytes());
+                let zeros = vec![0u8; 32_768];
+                let mut rem = data_bytes as usize;
+                while rem > 0 {
+                    let c = rem.min(zeros.len());
+                    let _ = f.write_all(&zeros[..c]);
+                    rem -= c;
+                }
+                let _ = f.flush();
+            }
+            let worker = DecodeWorker::spawn();
+            for _ in 0..16 {
+                let t0 = Instant::now();
+                if let Ok(dec) = TrackDecoder::open(&wav_str, None, None, Some(16)) {
+                    let stream = worker.attach(dec, 2);
+                    stream.wait_prefill(512, Duration::from_millis(50));
+                    if stream.cons.slots() >= 512 {
+                        lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+            drop(worker);
+            let _ = std::fs::remove_file(&wav_path);
+        }
+        lat_ms.sort_by(|a, b| a.total_cmp(b));
+        let p99 = if lat_ms.is_empty() {
+            999.0
+        } else {
+            lat_ms[(lat_ms.len() * 99) / 100]
+        };
+        (!lat_ms.is_empty() && p99 < 25.0, p99)
+    };
+
+    // 6. Guardrail: pinned_256f_48khz_rt_deadline_misses_zero
+    let rt_report = if skip_hw_rt {
+        json!({ "gate": "pinned_256f_48khz_rt_deadline_misses_zero", "pass": false, "skipped": true })
+    } else {
+        run_rt_torture_report(rt_secs)
+    };
+    let rt_ok = rt_report["pass"].as_bool() == Some(true);
+
+    let all_systems_pass = bypass_ok && click_comb_ok && ipc_burst_ok && recall_ok && hybrid_p99_ok && audition_ok && rt_ok;
+    let payload = json!({
+        "all_systems_pass": all_systems_pass,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "guardrails": {
+            "clustered_exact_recall_at_50_gte_0_90": recall_ok,
+            "hybrid_query_150k_p99_under_15ms": hybrid_p99_ok,
+            "pinned_256f_48khz_rt_deadline_misses_zero": rt_ok,
+            "keypress_to_pcm_audition_p99_under_25ms": audition_ok,
+            "unity_bypass_sha256_bit_exact": bypass_ok
+        },
+        "canaries": {
+            "tauri_50k_selection_binary_ipc_burst": ipc_burst_ok,
+            "fader_deflection_0_to_minus0_1db_click_and_comb": click_comb_ok
+        },
+        "metrics": {
+            "vector_slots": vector_slots,
+            "clustered_recall_at_50": recall_at_50,
+            "hybrid_query_p99_ms": hybrid_p99_ms,
+            "mdvc_hot_ram_bytes": hot_ram_bytes,
+            "audition_p99_ms": audition_p99_ms,
+            "ipc_50k_burst_ms": ipc_burst_ms,
+            "projection_150k_window_p99_ms": page_150k_p99_ms,
+            "fader_max_step_dbfs": max_step_dbfs,
+            "fader_max_comb_ripple_db": max_comb_ripple_db,
+            "rt_torture": rt_report
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    if all_systems_pass { 0 } else { 1 }
 }
 

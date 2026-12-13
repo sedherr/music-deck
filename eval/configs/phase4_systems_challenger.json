@@ -1,0 +1,15 @@
+{
+  "challenger_id": "phase4_systems_challenger",
+  "description": "RFC-001 Phase 4 systems verification challenger (awaiting Slice 4C 4-head ONNX stem checkpoint and holdout_v1)",
+  "stem_backend": {
+    "kind": "BandSplitColaBackend",
+    "model_path": null,
+    "pretraining_datasets": [],
+    "cutoff_utc": "2026-12-13T00:00:00Z"
+  },
+  "audio_encoder": {
+    "kind": "unprovisioned",
+    "pretraining_datasets": [],
+    "cutoff_utc": "2026-12-13T00:00:00Z"
+  }
+}

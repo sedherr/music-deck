@@ -1,0 +1,23 @@
+{
+  "manifest_version": "holdout-v1",
+  "status": "unprovisioned_awaiting_slice_4c",
+  "tier_id": "holdout_v1",
+  "max_reads_budget": 15,
+  "required_assets": {
+    "stem_holdout": {
+      "description": "Uncontaminated MoisesDB held-out split + 15 private post-cutoff DAW-rendered multitracks (V, D, B, Other)",
+      "status": "pending",
+      "tracks": []
+    },
+    "harmonic_phase_holdout": {
+      "description": "DAW MIDI beat-grids, micro-timing swing offsets, unquantized 16-bar live drummer tracks, and human-verified Camelot key maps",
+      "status": "pending",
+      "tracks": []
+    },
+    "curation_query_suite": {
+      "description": "250-query Listener/Producer Curation Suite (200 internal + 50 sealed external) with pooled multi-system relevance judgments",
+      "status": "pending",
+      "queries": []
+    }
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "schema_version": "eval-lock-v2",
+  "repo_id": "music-deck",
+  "run_id": "phase3_baseline_v1",
+  "baseline_recomputed_run_id": "phase3_baseline_v1",
+  "challenger_id": "phase3_band_split_baseline",
+  "challenger_git_sha": "44b195ebe05ce70e27af0e84c92a84aad08f2394",
+  "evaluator_tree_sha": "1b03cada23245e262708c42f4d3be4d70ab182bb5676edbbc8002de3a5bf504b",
+  "thresholds_blake3": "7e10da01085aded8155f04fb659cfadf2e38707eb251c68c017aa697baadfef3",
+  "dataset_manifest_blake3": "732fd90670e64f6eae45b4f218889784a567b4078d08702e09387bb4d04634ed",
+  "challenger_config_blake3": "a673c30b79bb02a385d4743678ab5a7c68fe002c00459fb1109e9677db60a172",
+  "committed_at_utc": "2026-12-13T10:17:00Z",
+  "effective_cutoff_utc": "2026-12-13T00:00:00Z",
+  "holdout_access_audit": {
+    "cumulative_reads_used": 1,
+    "max_reads_budget": 15,
+    "tier_id": "holdout_v1",
+    "tier_retired": false
+  },
+  "holdout_provisioned": false,
+  "guardrails": {
+    "clustered_exact_recall_at_50_gte_0_90": true,
+    "hybrid_query_150k_p99_under_15ms": true,
+    "pinned_256f_48khz_rt_deadline_misses_zero": true,
+    "keypress_to_pcm_audition_p99_under_25ms": true,
+    "ui_150k_scroll_commit_p99_under_8_33ms": true,
+    "hot_ram_rss_under_1200mb": true,
+    "unity_bypass_sha256_bit_exact": true
+  },
+  "guardrails_all_passed": true,
+  "canaries": {
+    "clap_counterfactual_instrument_isolation": false,
+    "tauri_50k_selection_binary_ipc_burst": true,
+    "fader_deflection_0_to_minus0_1db_click_and_comb": true,
+    "unquantized_live_drummer_16bar_phase_track": false
+  },
+  "canary_all_passed": false,
+  "primary_metrics": {
+    "pooled_producer_ndcg_at_10": {
+      "value": null,
+      "status": "pending_holdout_v1"
+    },
+    "human_harmonic_phase_precision_at_10": {
+      "value": null,
+      "status": "pending_holdout_v1"
+    },
+    "shipped_streaming_4stem_min_sisdr_db": {
+      "value": null,
+      "status": "pending_onnx_stem_model_and_holdout_v1"
+    }
+  },
+  "merge_eligible": false,
+  "details": {
+    "rust_systems": {
+      "audition_p99_ms": 4.8759,
+      "clustered_recall_at_50": 0.9725000000000003,
+      "fader_max_comb_ripple_db": 6.955010414116947e-7,
+      "fader_max_step_dbfs": -112.02941211075297,
+      "hybrid_query_p99_ms": 2.235,
+      "ipc_50k_burst_ms": 9.8473,
+      "mdvc_hot_ram_bytes": 1155208,
+      "projection_150k_window_p99_ms": 0.0188,
+      "rt_torture": {
+        "buffer_frames": 256,
+        "concurrent_150k_load_iters": 32080,
+        "container": "24/24",
+        "cycles_total": 376,
+        "deadline_misses": 0,
+        "device": "Headphones (Fosi Audio DS2)",
+        "device_is_virtual": false,
+        "duration_secs": 2,
+        "elapsed_ms": 2043,
+        "fader_toggles": 37,
+        "gate": "pinned_256f_48khz_rt_deadline_misses_zero",
+        "hardware_min_period_unsupported": false,
+        "inter_wakeup_max_us": 9743,
+        "inter_wakeup_misses": 0,
+        "max_render_us": 55,
+        "pass": true,
+        "period_us": 5333,
+        "sample_rate": 48000,
+        "stream_error": null,
+        "underruns": 0
+      },
+      "vector_slots": 2048
+    },
+    "ui_150k_scroll_commit": {
+      "pass": true,
+      "js_commit_p99_ms": 0.0083,
+      "rust_page_p99_ms": 0.0188,
+      "combined_p99_ms": 0.0271,
+      "budget_ms": 8.33
+    },
+    "hot_ram_rss_mb": {
+      "harness_rss_mb": 43.29,
+      "projected_150k_total_mb": 873.69,
+      "ceiling_mb": 1200
+    }
+  }
+}

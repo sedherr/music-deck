@@ -101,6 +101,10 @@ button:disabled {
   overflow: hidden;
 }
 
+#app:has(#stem-strip:not([hidden])) {
+  grid-template-rows: var(--topbar-h) minmax(0, 1fr) 36px var(--player-h);
+}
+
 /* ============================================================== top bar */
 
 .topbar {
@@ -6253,10 +6257,11 @@ input[type="range"].rd-slider:focus-visible {
 
 .stem-val {
   font-variant-numeric: tabular-nums lining-nums;
-  min-inline-size: 5.5ch;
+  inline-size: 7.5ch;
+  flex: 0 0 7.5ch;
+  white-space: nowrap;
   text-align: right;
   color: var(--text-3, #9a9aa4);
-  flex-shrink: 0;
 }
 
 .stem-ch.is-deflected .stem-val {
