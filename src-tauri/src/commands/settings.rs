@@ -193,6 +193,7 @@ pub struct AiReadiness {
     pub uv_available: bool,
     pub core_detected: bool,
     pub core_reachable: bool,
+    pub detected_core_dir: Option<String>,
     pub ableton_detected: bool,
     pub ableton_path: Option<String>,
     pub m4l_bridge_installed: bool,
@@ -329,11 +330,9 @@ pub async fn detect_ai_readiness(state: State<'_, AppState>) -> R<AiReadiness> {
         };
         let uv_available = command_stdout("uv", &["--version"]).is_some();
         let ableton_path = detect_ableton_path();
-        let managed_core = crate::config::local_data_dir().join("sidecar").join("music-core");
-        let core_detected = core_reachable
-            || managed_core.is_dir()
-            || crate::config::get().core_dir.as_deref().is_some_and(|p| std::path::Path::new(p).is_dir())
-            || std::env::var("MUSIC_CORE_DIR").ok().is_some_and(|p| std::path::Path::new(&p).is_dir());
+        let detected_core_dir = crate::core_client::resolve_core_dir()
+            .map(|p| p.to_string_lossy().to_string());
+        let core_detected = core_reachable || detected_core_dir.is_some();
 
         AiReadiness {
             platform: std::env::consts::OS.to_string(),
@@ -342,6 +341,7 @@ pub async fn detect_ai_readiness(state: State<'_, AppState>) -> R<AiReadiness> {
             uv_available,
             core_detected,
             core_reachable,
+            detected_core_dir,
             ableton_detected: ableton_path.is_some(),
             ableton_path,
             m4l_bridge_installed: detect_m4l_bridge_installed(),

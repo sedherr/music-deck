@@ -50,7 +50,15 @@ import { codecLabel, fmtRate } from "../format";
 import { esc } from "../html";
 import { pathKey, samePath } from "../pathKey";
 
-export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "diag";
+export type SettingsTab = "audio" | "playback" | "library" | "shortcuts" | "core" | "mobile" | "diag";
+
+function normalizeTab(tab: SettingsTab): Exclude<SettingsTab, "playback"> {
+  return tab === "playback" ? "audio" : tab;
+}
+
+function statusDot(tone: "ok" | "warn" | "err" | "muted"): string {
+  return `<span class="settings-status-dot is-${tone}" aria-hidden="true"></span>`;
+}
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -128,12 +136,12 @@ export class SettingsController {
       </div>
       <div class="settings-shell">
         <nav class="settings-nav" role="tablist" aria-label="Settings sections">
-          <button type="button" role="tab" class="stab" data-stab="audio" aria-selected="true">Audio &amp; Output</button>
-          <button type="button" role="tab" class="stab" data-stab="playback" aria-selected="false">Playback &amp; Surprise Me</button>
-          <button type="button" role="tab" class="stab" data-stab="library" aria-selected="false">Library &amp; Folders</button>
+          <button type="button" role="tab" class="stab" data-stab="audio" aria-selected="true">Audio &amp; Playback</button>
+          <button type="button" role="tab" class="stab" data-stab="library" aria-selected="false">Library &amp; Files</button>
           <button type="button" role="tab" class="stab" data-stab="shortcuts" aria-selected="false">Shortcuts</button>
-          <button type="button" role="tab" class="stab" data-stab="core" aria-selected="false">AI Engine &amp; Studio</button>
-          <button type="button" role="tab" class="stab" data-stab="diag" aria-selected="false">Diagnostics <span id="stab-diag-count" class="muted">(0)</span></button>
+          <button type="button" role="tab" class="stab" data-stab="core" aria-selected="false">AI Engine</button>
+          <button type="button" role="tab" class="stab" data-stab="mobile" aria-selected="false">Mobile Stream</button>
+          <button type="button" role="tab" class="stab" data-stab="diag" aria-selected="false">Updates &amp; Diagnostics <span id="stab-diag-count" class="muted">(0)</span></button>
         </nav>
         <div class="settings-body" id="settings-body"></div>
       </div>
@@ -272,11 +280,18 @@ export class SettingsController {
       if (this.dialog.open && this.activeTab === "library") this.renderBody();
     });
     store.sub("prefs", () => {
-      if (this.dialog.open && this.activeTab === "playback") this.renderBody();
+      if (this.dialog.open && this.activeTab === "audio") this.renderBody();
     });
     store.sub("config", () => {
       this.renderHotkeySheet();
-      if (this.dialog.open && (this.activeTab === "library" || this.activeTab === "core" || this.activeTab === "shortcuts")) {
+      if (
+        this.dialog.open &&
+        (this.activeTab === "audio" ||
+          this.activeTab === "library" ||
+          this.activeTab === "core" ||
+          this.activeTab === "mobile" ||
+          this.activeTab === "shortcuts")
+      ) {
         this.renderBody();
       }
     });
@@ -467,7 +482,8 @@ export class SettingsController {
   }
 
   async open(tab: SettingsTab = this.activeTab, trigger?: HTMLElement | null) {
-    this.activeTab = tab;
+    const resolved = normalizeTab(tab);
+    this.activeTab = resolved;
     this.pendingMode = null;
     this.syncTabs();
     this.renderBody();
@@ -475,7 +491,7 @@ export class SettingsController {
       this.dialog.showModal();
       escapeStack.push("settings-dialog", () => this.close(), trigger ?? null);
     }
-    await this.loadTabData(tab);
+    await this.loadTabData(resolved);
   }
 
   /** Opens Move Files pre-loaded with external/incoming source paths and runs preview immediately. */
@@ -516,12 +532,13 @@ export class SettingsController {
   }
 
   private selectTab(tab: SettingsTab) {
+    const resolved = normalizeTab(tab);
     this.stopRecording();
-    this.activeTab = tab;
+    this.activeTab = resolved;
     this.pendingMode = null;
     this.syncTabs();
     this.renderBody();
-    void this.loadTabData(tab);
+    void this.loadTabData(resolved);
   }
 
   private syncTabs() {
@@ -532,14 +549,27 @@ export class SettingsController {
   }
 
   private async loadTabData(tab: SettingsTab) {
-    if (tab === "audio") {
+    const resolved = normalizeTab(tab);
+    if (resolved === "audio") {
       try {
-        this.devices = await api.listAudioDevices();
+        const [devs, st, sidecar, taste] = await Promise.all([
+          api.listAudioDevices().catch((e) => {
+            toast(`Could not list audio devices: ${e}`, "error");
+            return this.devices;
+          }),
+          api.getStemCacheStats().catch(() => null),
+          api.localSidecarStatus().catch(() => null),
+          api.getTasteHeadStatus().catch(() => null),
+        ]);
+        this.devices = devs;
+        this.stemStats = st;
+        this.localSidecar = sidecar;
+        this.tasteHead = taste;
         if (this.dialog.open && this.activeTab === "audio") this.renderBody();
-      } catch (e) {
-        toast(`Could not list audio devices: ${e}`, "error");
+      } catch {
+        /* ignore */
       }
-    } else if (tab === "library") {
+    } else if (resolved === "library") {
       void api
         .discogsTokenStatus()
         .then((saved) => {
@@ -553,26 +583,25 @@ export class SettingsController {
       } catch {
         /* ignore */
       }
-    } else if (tab === "core") {
+    } else if (resolved === "core") {
       try {
-        const [st, hw, ts, sidecar, taste] = await Promise.all([
-          api.getStemCacheStats().catch(() => null),
+        const [hw] = await Promise.all([
           api.detectAiReadiness().catch(() => null),
-          api.detectTailscaleStatus().catch(() => null),
-          api.localSidecarStatus().catch(() => null),
-          api.getTasteHeadStatus().catch(() => null),
           refreshCoreHealth(),
         ]);
-        this.stemStats = st;
         this.aiReadiness = hw;
-        this.tailscaleStatus = ts;
-        this.localSidecar = sidecar;
-        this.tasteHead = taste;
         if (this.dialog.open && this.activeTab === "core") this.renderBody();
       } catch {
         /* ignore */
       }
-    } else if (tab === "diag") {
+    } else if (resolved === "mobile") {
+      try {
+        this.tailscaleStatus = await api.detectTailscaleStatus().catch(() => null);
+        if (this.dialog.open && this.activeTab === "mobile") this.renderBody();
+      } catch {
+        /* ignore */
+      }
+    } else if (resolved === "diag") {
       await this.refreshDiagnostics();
       if (this.dialog.open && this.activeTab === "diag") this.renderBody();
     }
@@ -595,14 +624,13 @@ export class SettingsController {
   private renderBody() {
     const body = this.dialog.querySelector<HTMLElement>("#settings-body");
     if (!body) return;
-    if (this.activeTab === "audio") this.renderAudio(body);
-    else if (this.activeTab === "playback") this.renderPlayback(body);
+    if (this.activeTab === "audio" || this.activeTab === "playback") this.renderAudio(body);
     else if (this.activeTab === "library") {
       this.renderLibrary(body);
       this.appendTaggingSection(body);
-    }
-    else if (this.activeTab === "shortcuts") this.renderShortcuts(body);
+    } else if (this.activeTab === "shortcuts") this.renderShortcuts(body);
     else if (this.activeTab === "core") this.renderCore(body);
+    else if (this.activeTab === "mobile") this.renderMobile(body);
     else this.renderDiag(body);
   }
 
@@ -613,20 +641,22 @@ export class SettingsController {
     const saved = this.discogsTokenSaved;
     sec.innerHTML = `
       <h3>Tagging</h3>
-      <div class="settings-hint">Find Tags (right-click tracks, or Incoming → Find Tags…) looks up MusicBrainz, and Discogs when a token is set. Tags are edited in place; files are never renamed or moved.</div>
-      <label class="settings-field">
-        <span class="settings-label">Discogs personal access token</span>
-        <input type="password" id="set-discogs-token" class="settings-input" autocomplete="off" spellcheck="false"
-          placeholder="${saved ? "Saved in the system credential store (enter a new one to replace)" : "Paste your token"}" />
-        <span class="settings-hint">Stored in ${navigator.userAgent.includes("Mac") ? "the macOS Keychain" : "the system credential store"}, never in config.json. Status: ${
-          saved == null ? "checking…" : saved ? "saved" : "not set"
-        }.</span>
-      </label>
-      <div class="settings-row" style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" class="settings-btn" id="set-discogs-save">Save</button>
-        <button type="button" class="settings-btn" id="set-discogs-test" ${saved ? "" : "disabled"}>Test</button>
-        <button type="button" class="settings-btn" id="set-discogs-clear" ${saved ? "" : "disabled"}>Remove</button>
-        <button type="button" class="settings-btn" id="set-discogs-link">Get a token…</button>
+      <div class="settings-info-card">
+        <div class="settings-hint settings-hint-top">Find Tags (right-click tracks, or Incoming → Find Tags…) looks up MusicBrainz, and Discogs when a token is set. Tags are edited in place; files are never renamed or moved.</div>
+        <label class="settings-field">
+          <span class="settings-label">Discogs personal access token</span>
+          <input type="password" id="set-discogs-token" class="settings-input" autocomplete="off" spellcheck="false"
+            placeholder="${saved ? "Saved in the system credential store (enter a new one to replace)" : "Paste your token"}" />
+          <span class="settings-hint">Stored in ${navigator.userAgent.includes("Mac") ? "the macOS Keychain" : "the system credential store"}, never in config.json. Status: ${
+            saved == null ? "checking…" : saved ? "saved" : "not set"
+          }.</span>
+        </label>
+        <div class="settings-row">
+          <button type="button" class="settings-btn" id="set-discogs-save">Save</button>
+          <button type="button" class="settings-btn" id="set-discogs-test" ${saved ? "" : "disabled"}>Test</button>
+          <button type="button" class="settings-btn" id="set-discogs-clear" ${saved ? "" : "disabled"}>Remove</button>
+          <button type="button" class="settings-btn" id="set-discogs-link">Get a token…</button>
+        </div>
       </div>`;
     body.append(sec);
     const input = sec.querySelector<HTMLInputElement>("#set-discogs-token")!;
@@ -668,6 +698,7 @@ export class SettingsController {
 
   private renderAudio(body: HTMLElement) {
     const s = store.status;
+    const cfg = store.appConfig?.config;
     const supportsExcl = store.appConfig?.supports_wasapi_exclusive ?? true;
     const pref = uiPrefs.load().preferredDevice ?? s?.preferred_device ?? "";
     const devOpts = [
@@ -679,32 +710,168 @@ export class SettingsController {
       }),
     ].join("");
 
+    const st = this.stemStats;
+    const stemPct = st && st.cap_bytes > 0 ? Math.min(100, Math.round((st.bytes / st.cap_bytes) * 100)) : 0;
+    const curCap = cfg?.stem_cache_cap_gb ?? 2;
+    const capPresets: [number, string][] = [
+      [1, "1 GB (~12–16 songs)"],
+      [2, "2 GB (~25–35 songs · Recommended)"],
+      [5, "5 GB (~65–85 songs)"],
+      [10, "10 GB (~125–170 songs)"],
+      [25, "25 GB (~300–425 songs)"],
+      [50, "50 GB (~625–850 songs)"],
+    ];
+    const capOpts = (capPresets.some(([gb]) => gb === curCap)
+      ? capPresets
+      : [...capPresets, [curCap, `${curCap} GB (custom)`] as [number, string]].sort((a, b) => a[0] - b[0]))
+      .map(([gb, label]) => `<option value="${gb}"${gb === curCap ? " selected" : ""}>${label}</option>`)
+      .join("");
+
+    const sidecarTone: "ok" | "muted" = this.localSidecar?.loaded ? "ok" : "muted";
+    const tasteTone: "ok" | "warn" | "muted" = !this.tasteHead
+      ? "muted"
+      : this.tasteHead.paused
+        ? "warn"
+        : this.tasteHead.active
+          ? "ok"
+          : "muted";
+
     body.innerHTML = `
       <div class="settings-section">
-        <h3>${supportsExcl ? "Windows WASAPI Output" : "Native Audio Output"}</h3>
-        <label class="settings-field">
-          <span class="settings-label">Output Device</span>
-          <div class="settings-row-inline">
-            <select id="set-device" class="settings-select">${devOpts}</select>
-            <button type="button" id="set-device-refresh" class="settings-btn">Refresh</button>
-          </div>
-          <span class="settings-hint">Active endpoint: <strong>${esc(s?.device ?? "Default")}</strong> · ${esc(s?.mode ?? "Shared")}</span>
-        </label>
+        <h3>Audio Output</h3>
+        <div class="settings-info-card">
+          <label class="settings-field">
+            <span class="settings-label">Output Device</span>
+            <div class="settings-row-inline">
+              <select id="set-device" class="settings-select">${devOpts}</select>
+              <button type="button" id="set-device-refresh" class="settings-btn">Refresh</button>
+            </div>
+            <span class="settings-hint">Now using: <strong>${esc(s?.device ?? "Default")}</strong> (${esc(s?.mode ?? "Shared")})</span>
+          </label>
+        </div>
         ${
           supportsExcl
             ? `<label class="settings-toggle-card">
                 <div>
-                  <div class="settings-card-title">Exclusive Mode (Bit-Perfect DAC Lock)</div>
-                  <div class="settings-hint">Bypasses the Windows mixer and matches the hardware DAC to each track's native sample rate.</div>
+                  <div class="settings-card-title">Exclusive Mode (Bit-Perfect)</div>
+                  <div class="settings-hint">Bypasses the Windows mixer and matches your DAC to each track's native sample rate.</div>
                 </div>
                 <input type="checkbox" id="set-dac-lock" ${s?.dac_locked ? "checked" : ""} />
               </label>`
             : `<div class="settings-info-card">
                 <div class="settings-card-title">Native Shared Audio Output</div>
-                <div class="settings-hint">Uses your OS native audio stack (CoreAudio on macOS, PipeWire/ALSA on Linux). Bit-perfect WASAPI Exclusive mode is Windows-specific.</div>
+                <div class="settings-hint">Uses your OS native audio stack (CoreAudio on macOS, PipeWire/ALSA on Linux). Bit-perfect WASAPI Exclusive mode is Windows-only.</div>
               </div>`
         }
         ${s?.note ? `<p class="settings-note">${esc(s.note)}</p>` : ""}
+      </div>
+
+      <div class="settings-section">
+        <h3>Playback</h3>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Follow playing track in Library</div>
+            <div class="settings-hint">Scroll to the playing track inside your active filter without clearing filters.</div>
+          </div>
+          <input type="checkbox" id="set-follow" ${store.followPlaying ? "checked" : ""} />
+        </label>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Restore last session on startup</div>
+            <div class="settings-hint">Reopen your last playlist with the last-played track highlighted and ready to play.</div>
+          </div>
+          <input type="checkbox" id="set-restore-session" ${uiPrefs.load().restoreSession ? "checked" : ""} />
+        </label>
+      </div>
+
+      <div class="settings-section">
+        <h3>Discovery &amp; Taste</h3>
+        <div class="settings-info-card">
+          <label class="settings-field">
+            <span class="settings-label">Surprise Me Scope</span>
+            <select id="set-surprise-scope" class="settings-select">
+              <option value="library"${store.surpriseScope === "library" ? " selected" : ""}>Whole Library (unplayed &amp; high-match tracks)</option>
+              <option value="filter"${store.surpriseScope === "filter" ? " selected" : ""}>Active Library Filter (pick from currently filtered rows)</option>
+            </select>
+            <span class="settings-hint">You can also switch this in the Inspector drawer. Likes and dislikes are saved locally on this device.</span>
+          </label>
+          <div class="settings-divider"></div>
+          <div class="settings-kv-row">
+            <span class="muted">Similarity Index</span>
+            <span class="settings-kv-val">${statusDot(sidecarTone)}${
+              this.localSidecar
+                ? this.localSidecar.loaded
+                  ? `Ready · ${this.localSidecar.mapped_tracks.toLocaleString()} tracks (${fmtBytes(this.localSidecar.hot_ram_bytes)} RAM)`
+                  : "Not built yet (using fallback)"
+                : "Checking…"
+            }</span>
+          </div>
+          <div class="settings-kv-row">
+            <span class="muted">Taste Learning</span>
+            <span class="settings-kv-val">${statusDot(tasteTone)}${
+              this.tasteHead
+                ? this.tasteHead.paused
+                  ? `Paused (${this.tasteHead.anchor_count} tracks, ${this.tasteHead.event_count} listens)`
+                  : this.tasteHead.active
+                    ? `Active · ${Math.round(this.tasteHead.alpha * 100)}% (${this.tasteHead.anchor_count} tracks, ${this.tasteHead.event_count} listens)`
+                    : `Warming up · ${this.tasteHead.anchor_count} / ${this.tasteHead.min_events_gate} tracks`
+                : "Checking…"
+            }</span>
+          </div>
+          <div class="settings-kv-row">
+            <span class="muted">Saved Profile</span>
+            <span class="settings-kv-val">${this.tasteHead ? (this.tasteHead.file_bytes > 0 ? fmtBytes(this.tasteHead.file_bytes) : "Not saved yet (< 512 KB)") : "—"}</span>
+          </div>
+          <div class="settings-row">
+            <button type="button" class="settings-btn" id="set-taste-toggle-pause">${this.tasteHead?.paused ? "Resume Learning" : "Pause Learning"}</button>
+            ${
+              this.confirmingTasteReset
+                ? `<button type="button" class="settings-btn danger" id="set-taste-reset-confirm">Confirm Reset</button>
+                   <button type="button" class="settings-btn" id="set-taste-reset-cancel">Cancel</button>`
+                : `<button type="button" class="settings-btn" id="set-taste-reset">Reset Taste</button>`
+            }
+          </div>
+          <div class="settings-hint">Learns privately on this device from full listens, ratings, and feedback. Zero cloud telemetry.</div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Saved Stems (Optional)</h3>
+        <div class="settings-info-card">
+          <div class="settings-hint settings-hint-top">Saves separated instrument tracks (Vocals, Drums, Bass, Other) only when you export or pre-split songs. Live Stem Strip (S) playback runs in memory and uses 0 MB on disk.</div>
+          <div class="settings-kv-row">
+            <span class="muted">Storage used</span>
+            <span class="settings-kv-val">${st ? `${fmtBytes(st.bytes)} / ${fmtBytes(st.cap_bytes)} (${st.file_count} files)` : "Reading…"}</span>
+          </div>
+          <div class="settings-bar"><div class="settings-bar-fill" style="width:${stemPct}%"></div></div>
+          <details class="settings-disclosure"${this.confirmingStemClear ? " open" : ""}>
+            <summary>Manage save folder, storage limit &amp; cleanup</summary>
+            <div class="settings-disclosure-body">
+              <label class="settings-field">
+                <span class="settings-label">Save folder</span>
+                <div class="settings-row-inline">
+                  <input type="text" id="set-stems-root" class="settings-input" value="${esc(cfg?.stems_root ?? "")}" placeholder="Default app data stems folder" />
+                  <button type="button" id="set-pick-stems-root" class="settings-btn">Browse…</button>
+                  <button type="button" id="set-save-stems-root" class="settings-btn">Save</button>
+                </div>
+              </label>
+              <div class="settings-kv-row">
+                <span class="muted">Storage limit</span>
+                <select id="set-stem-cache-cap" class="settings-select settings-select-compact">${capOpts}</select>
+              </div>
+              <div class="settings-row">
+                <button type="button" class="settings-btn" id="set-stem-prune"${!st || st.bytes <= st.cap_bytes ? " disabled" : ""}>Trim to Limit</button>
+                ${
+                  this.confirmingStemClear
+                    ? `<button type="button" class="settings-btn danger" id="set-stem-clear-confirm">Confirm Clear (${st?.file_count ?? 0} files)</button>
+                       <button type="button" class="settings-btn" id="set-stem-clear-cancel">Cancel</button>`
+                    : `<button type="button" class="settings-btn" id="set-stem-clear"${!st || st.file_count === 0 ? " disabled" : ""}>Clear Saved Stems</button>`
+                }
+              </div>
+              <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · ~60–80 MB per saved song. Lowering the limit automatically removes the oldest saved stems first.</div>
+            </div>
+          </details>
+        </div>
       </div>
     `;
 
@@ -727,40 +894,6 @@ export class SettingsController {
         toast(`Exclusive mode failed: ${err}`, "error");
       }
     });
-  }
-
-  private renderPlayback(body: HTMLElement) {
-    body.innerHTML = `
-      <div class="settings-section">
-        <h3>Playback &amp; Surprise Me</h3>
-        <label class="settings-toggle-card">
-          <div>
-            <div class="settings-card-title">Follow playing track in Library</div>
-            <div class="settings-hint">Automatically scroll to the playing track within your active filter without clearing filters.</div>
-          </div>
-          <input type="checkbox" id="set-follow" ${store.followPlaying ? "checked" : ""} />
-        </label>
-        <label class="settings-toggle-card">
-          <div>
-            <div class="settings-card-title">Restore last session on startup</div>
-            <div class="settings-hint">Reopen the last playlist with the last-played track highlighted and stopped. Press Play to resume it.</div>
-          </div>
-          <input type="checkbox" id="set-restore-session" ${uiPrefs.load().restoreSession ? "checked" : ""} />
-        </label>
-        <label class="settings-field">
-          <span class="settings-label">Surprise Me Scope</span>
-          <select id="set-surprise-scope" class="settings-select">
-            <option value="library"${store.surpriseScope === "library" ? " selected" : ""}>Whole Library (all unplayed &amp; high-match tracks)</option>
-            <option value="filter"${store.surpriseScope === "filter" ? " selected" : ""}>Active Library Filter (pick from currently filtered rows)</option>
-          </select>
-          <span class="settings-hint">You can also toggle this on the fly from the Surprise Me card in the Inspector drawer.</span>
-        </label>
-        <div class="settings-info-card">
-          <div class="settings-card-title">Likes &amp; Dislikes</div>
-          <div class="settings-hint">Thumbs Up (Like) and Thumbs Down (Dislike) are stored locally in telemetry.sqlite and carry over automatically if you enable AI mapping later.</div>
-        </div>
-      </div>
-    `;
 
     body.querySelector<HTMLInputElement>("#set-follow")?.addEventListener("change", (e) => {
       setFollowPlaying((e.target as HTMLInputElement).checked);
@@ -771,6 +904,100 @@ export class SettingsController {
     body.querySelector<HTMLSelectElement>("#set-surprise-scope")?.addEventListener("change", (e) => {
       const val = (e.target as HTMLSelectElement).value === "filter" ? "filter" : "library";
       setSurpriseScope(val);
+    });
+
+    body.querySelector("#set-taste-toggle-pause")?.addEventListener("click", async () => {
+      const nextPaused = !(this.tasteHead?.paused ?? false);
+      try {
+        this.tasteHead = await api.setTasteHeadPaused(nextPaused);
+        toast(nextPaused ? "Taste learning paused" : "Taste learning resumed");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not update taste learning: ${e}`, "error");
+      }
+    });
+    body.querySelector("#set-taste-reset")?.addEventListener("click", () => {
+      this.confirmingTasteReset = true;
+      this.renderBody();
+    });
+    body.querySelector("#set-taste-reset-cancel")?.addEventListener("click", () => {
+      this.confirmingTasteReset = false;
+      this.renderBody();
+    });
+    body.querySelector("#set-taste-reset-confirm")?.addEventListener("click", async () => {
+      try {
+        this.confirmingTasteReset = false;
+        this.tasteHead = await api.resetTasteHead();
+        toast("Taste profile reset");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not reset taste profile: ${e}`, "error");
+      }
+    });
+
+    const saveStemsRoot = async (raw: string) => {
+      const next = raw.trim() || null;
+      const ok = await this.saveConfigPatch({ stems_root: next });
+      if (ok) {
+        this.stemStats = await api.getStemCacheStats().catch(() => this.stemStats);
+        toast(next ? `Saved stems folder set to ${next}` : "Saved stems folder reset to default");
+        this.renderBody();
+      }
+    };
+    body.querySelector("#set-pick-stems-root")?.addEventListener("click", async () => {
+      const picked = await api.pickMusicFolder().catch(() => null);
+      if (picked) {
+        const inp = body.querySelector<HTMLInputElement>("#set-stems-root");
+        if (inp) inp.value = picked;
+        await saveStemsRoot(picked);
+      }
+    });
+    body.querySelector("#set-save-stems-root")?.addEventListener("click", async () => {
+      const raw = body.querySelector<HTMLInputElement>("#set-stems-root")?.value ?? "";
+      await saveStemsRoot(raw);
+    });
+    body.querySelector<HTMLSelectElement>("#set-stem-cache-cap")?.addEventListener("change", async (ev) => {
+      const gb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(gb) || gb < 1) return;
+      const prevCap = store.appConfig?.config.stem_cache_cap_gb ?? gb;
+      const ok = await this.saveConfigPatch({ stem_cache_cap_gb: gb });
+      if (ok) {
+        this.confirmingStemClear = false;
+        this.stemStats =
+          gb < prevCap
+            ? await api.pruneStemCache(false).catch(() => this.stemStats)
+            : await api.getStemCacheStats().catch(() => this.stemStats);
+        toast(gb < prevCap ? `Saved stems limit set to ${gb} GB and trimmed` : `Saved stems limit set to ${gb} GB`);
+        this.renderBody();
+      }
+    });
+    body.querySelector("#set-stem-prune")?.addEventListener("click", async () => {
+      try {
+        this.confirmingStemClear = false;
+        this.stemStats = await api.pruneStemCache(false);
+        toast("Trimmed saved stems to limit");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not trim saved stems: ${e}`, "error");
+      }
+    });
+    body.querySelector("#set-stem-clear")?.addEventListener("click", () => {
+      this.confirmingStemClear = true;
+      this.renderBody();
+    });
+    body.querySelector("#set-stem-clear-cancel")?.addEventListener("click", () => {
+      this.confirmingStemClear = false;
+      this.renderBody();
+    });
+    body.querySelector("#set-stem-clear-confirm")?.addEventListener("click", async () => {
+      try {
+        this.confirmingStemClear = false;
+        this.stemStats = await api.pruneStemCache(true);
+        toast("Saved stems cleared");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not clear saved stems: ${e}`, "error");
+      }
     });
   }
 
@@ -847,15 +1074,15 @@ export class SettingsController {
 
     body.innerHTML = `
       <div class="settings-section">
-        <h3>Input / Library Folders</h3>
+        <h3>Music Folders</h3>
         <div class="settings-info-card">
           ${
             isExt
-              ? `<div class="settings-kv-row"><span class="muted">Active Mode</span><span>External Engine (music-core)</span></div>
-                 <div class="settings-kv-row"><span class="muted">Index Directory</span><span>${esc(store.appConfig?.index_root ?? "—")}</span></div>
-                 <div class="settings-hint">In External Engine mode, music-core owns catalog.sqlite. Switch to Standalone Mode under AI Engine &amp; Studio to scan folders directly in music-deck.</div>`
+              ? `<div class="settings-kv-row"><span class="muted">Library Source</span><span class="settings-kv-val">Managed by music-core</span></div>
+                 <div class="settings-kv-row"><span class="muted">Index Directory</span><span class="settings-kv-val">${esc(store.appConfig?.index_root ?? "—")}</span></div>
+                 <div class="settings-hint">Switch to Standalone Player under AI Engine to scan local folders directly in music-deck.</div>`
               : `<div class="settings-folder-list">${folderRows}</div>
-                 <div class="settings-row-inline" style="margin-top:8px">
+                 <div class="settings-row">
                    <button type="button" id="set-add-folder" class="settings-btn">+ Add Music Folder</button>
                    <button type="button" id="set-rescan" class="settings-btn" ${!folders.length || scanning ? "disabled" : ""}>${scanning ? "Scanning…" : "Rescan Library Now"}</button>
                  </div>
@@ -867,19 +1094,46 @@ export class SettingsController {
                  }`
           }
         </div>
+      </div>
 
-        <h3>Target / Output Folder — Move Files to Library</h3>
+      <div class="settings-section">
+        <h3>Table Appearance</h3>
+        <div class="settings-info-card">
+          <div class="settings-field">
+            <span class="settings-label">Row Density</span>
+            <div class="settings-seg">
+              ${densities
+                .map(
+                  (d) =>
+                    `<button type="button" class="settings-seg-btn${store.rowHeight === d.px ? " is-active" : ""}" data-rowh="${d.px}">${d.label}</button>`,
+                )
+                .join("")}
+            </div>
+            <span class="settings-hint">Adjusts vertical spacing in the Library track list.</span>
+          </div>
+        </div>
         <label class="settings-toggle-card">
           <div>
-            <div class="settings-card-title">Enable Move Files to Library (File Operations)</div>
+            <div class="settings-card-title">Show Extended Columns (BPM, Key, Dynamic Range)</div>
+            <div class="settings-hint">Adds harmonic and loudness metadata columns to the Library table.</div>
+          </div>
+          <input type="checkbox" id="set-opt-cols" ${store.optionalCols ? "checked" : ""} />
+        </label>
+      </div>
+
+      <div class="settings-section">
+        <h3>Move Files to Library</h3>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Enable Move Files to Library</div>
             <div class="settings-hint">Off by default so music-deck never moves files unless you opt in. Includes dry-run preview, confirmation, and Undo.</div>
           </div>
           <input type="checkbox" id="set-move-enabled" ${moveEnabled ? "checked" : ""} />
         </label>
         ${
           moveEnabled
-            ? `<div class="settings-info-card" style="margin-top:8px">
-          <div class="settings-hint" style="margin-bottom:8px">Choose a dedicated output folder for verified Undo, or explicitly select D:\\Music for additive-only moves (no Undo). Existing files are never replaced. D:\\Music_Canonical is always read-only.</div>
+            ? `<div class="settings-info-card">
+          <div class="settings-hint settings-hint-top">Choose a dedicated output folder for verified Undo, or explicitly select D:\\Music for additive-only moves (no Undo). Existing files are never replaced. D:\\Music_Canonical is always read-only.</div>
           <div class="settings-field">
             <span class="settings-label">Target folder for new files</span>
             <div class="settings-row-inline">
@@ -900,7 +1154,7 @@ export class SettingsController {
             <input type="text" id="set-move-tpl" class="settings-input" value="${esc(activeTemplate)}" spellcheck="false" />
             <div class="settings-hint">Tokens: <code>{artist}</code> <code>{album}</code> <code>{year}</code> <code>{genre}</code> <code>{disc}</code> <code>{track_num}</code> <code>{title}</code> <code>{filename}</code></div>
           </div>
-          <div class="settings-row-inline" style="margin-top:8px">
+          <div class="settings-row">
             <button type="button" id="set-move-pick-folders" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Pick Source Folders…</button>
             <button type="button" id="set-move-pick-files" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Pick Audio Files…</button>
             ${
@@ -939,7 +1193,7 @@ export class SettingsController {
                             ${totalIssues ? `<button type="button" class="settings-seg-btn move-filter-btn${this.moveFilter === "issues" ? " is-active" : ""}" data-move-filter="issues">Conflicts <span class="move-filter-cnt">${totalIssues}</span></button>` : ""}
                             ${
                               dupItems.length > 0
-                                ? `<button type="button" id="set-move-toggle-dups" class="settings-btn" style="margin-left:auto;height:26px;padding:0 9px;font-size:11.5px;white-space:nowrap" ${this.moveBusy ? "disabled" : ""}>${allDupsExcluded ? "Re-check Duplicates" : "Uncheck Duplicates"}</button>`
+                                ? `<button type="button" id="set-move-toggle-dups" class="settings-btn move-toggle-dups-btn" ${this.moveBusy ? "disabled" : ""}>${allDupsExcluded ? "Re-check Duplicates" : "Uncheck Duplicates"}</button>`
                                 : ""
                             }
                           </div>`
@@ -1012,7 +1266,7 @@ export class SettingsController {
                               <button type="button" id="set-move-cancel" class="settings-btn" ${this.moveBusy ? "disabled" : ""}>Cancel</button>
                             </div>
                           </div>`
-                       : `<div class="settings-row-inline" style="margin-top:8px">
+                       : `<div class="settings-row">
                             <button type="button" id="set-move-review" class="settings-btn settings-btn-primary" ${this.moveBusy || selectedReadyCount === 0 ? "disabled" : ""}>
                               Review &amp; Move ${selectedReadyCount} File${selectedReadyCount === 1 ? "" : "s"}…
                             </button>
@@ -1054,34 +1308,16 @@ export class SettingsController {
         </div>`
             : ""
         }
+      </div>
 
-        <h3>OS File Manager Context Menu</h3>
+      <div class="settings-section">
+        <h3>OS Right-Click Menu</h3>
         <label class="settings-toggle-card">
           <div>
             <div class="settings-card-title">Right-click "Play in music-deck" &amp; "Add to current playlist"</div>
             <div class="settings-hint">${esc(sm?.detail ?? "Registers on audio files and folders without admin privileges.")}</div>
           </div>
           <input type="checkbox" id="set-shell-menu" ${sm?.enabled ? "checked" : ""} ${sm && !sm.supported ? "disabled" : ""} />
-        </label>
-
-        <h3>Library Table &amp; Row Density</h3>
-        <div class="settings-field">
-          <span class="settings-label">Row Height (integer-locked for smooth scrolling)</span>
-          <div class="settings-seg">
-            ${densities
-              .map(
-                (d) =>
-                  `<button type="button" class="settings-seg-btn${store.rowHeight === d.px ? " is-active" : ""}" data-rowh="${d.px}">${d.label}</button>`,
-              )
-              .join("")}
-          </div>
-        </div>
-        <label class="settings-toggle-card">
-          <div>
-            <div class="settings-card-title">Show Extended Columns (BPM, Key, Dynamic Range)</div>
-            <div class="settings-hint">Adds harmonic and loudness metadata columns to the Library table.</div>
-          </div>
-          <input type="checkbox" id="set-opt-cols" ${store.optionalCols ? "checked" : ""} />
         </label>
       </div>
     `;
@@ -1520,20 +1756,32 @@ export class SettingsController {
         </div>`;
     };
 
+    const playbackActions = SHORTCUT_ACTIONS.filter((a) => a.group === "Playback");
+    const navActions = SHORTCUT_ACTIONS.filter((a) => a.group === "Navigation & Workbench");
+
     body.innerHTML = `
       <div class="settings-section">
         <div class="settings-head-inline">
-          <h3>System-Wide Global Transport Hotkeys</h3>
+          <h3>System-Wide Hotkeys</h3>
           <button type="button" class="settings-btn" id="set-reset-shortcuts">Reset All to Defaults</button>
         </div>
-        <p class="settings-hint">Work even when music-deck is minimized or in the background (Windows, macOS, Linux). Click any shortcut to rebind.</p>
+        <p class="settings-hint settings-hint-top">Work even when music-deck is minimized or in the background. Click any shortcut to rebind.</p>
         <div class="settings-info-card">
           ${globalDefs.map(renderGlobalRow).join("")}
         </div>
+      </div>
 
-        <h3>In-Window Shortcuts</h3>
+      <div class="settings-section">
+        <h3>Playback</h3>
         <div class="settings-info-card">
-          ${SHORTCUT_ACTIONS.map((a) => renderWinRow(a.id, a.label)).join("")}
+          ${playbackActions.map((a) => renderWinRow(a.id, a.label)).join("")}
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Navigation &amp; Workbench</h3>
+        <div class="settings-info-card">
+          ${navActions.map((a) => renderWinRow(a.id, a.label)).join("")}
         </div>
       </div>
     `;
@@ -1616,25 +1864,30 @@ export class SettingsController {
         ? "Checking…"
         : enrich.running
           ? enrich.stage === "indexing"
-            ? "Rebuilding CLAP similarity index… (100%)"
+            ? "Updating similarity index… (100%)"
             : enrich.total && enrich.total > 0
-              ? `Running CLAP extraction · ${(enrich.done ?? 0).toLocaleString()} / ${enrich.total.toLocaleString()} (${enrichPct ?? 0}%)`
-              : `Running CLAP extraction (${enrich.pending.toLocaleString()} pending)…`
+              ? `Analyzing tracks · ${(enrich.done ?? 0).toLocaleString()} / ${enrich.total.toLocaleString()} (${enrichPct ?? 0}%)`
+              : `Analyzing tracks (${enrich.pending.toLocaleString()} pending)…`
           : enrich.deferred_gpu_busy
             ? `Paused: GPU busy (>2 GB VRAM in use) · ${enrich.pending.toLocaleString()} pending`
             : enrich.pending > 0
-              ? `${enrich.pending.toLocaleString()} track${enrich.pending === 1 ? "" : "s"} awaiting CLAP vectors`
-              : "All tracks indexed for Semantic Search & 3D Galaxy";
+              ? `${enrich.pending.toLocaleString()} track${enrich.pending === 1 ? "" : "s"} awaiting analysis`
+              : "All tracks analyzed for Search & 3D Galaxy";
     const canRunEnrich = Boolean(isExt && d.status === "online" && enrich && !enrich.running && enrich.pending > 0);
-    const statusText = !isExt
-      ? "Disabled (Running in Standalone Local Mode)"
+    const statusTone: "ok" | "warn" | "err" | "muted" = !isExt
+      ? "muted"
       : d.status === "online"
-        ? `Online${d.wsConnected ? " (Live WebSocket)" : " (HTTP)"}${d.lastSyncAt ? ` · synced ${d.lastSyncAt.slice(11, 19)}` : ""}`
+        ? "ok"
+        : d.status === "connecting"
+          ? "warn"
+          : "err";
+    const statusText = !isExt
+      ? "Off (Standalone Player)"
+      : d.status === "online"
+        ? `Online${d.wsConnected ? " (Live)" : " (HTTP)"}${d.lastSyncAt ? ` · synced ${d.lastSyncAt.slice(11, 19)}` : ""}`
         : d.status === "connecting"
           ? "Connecting…"
           : `Offline${d.lastError ? ` · ${d.lastError}` : ""}`;
-    const st = this.stemStats;
-    const pct = st && st.cap_bytes > 0 ? Math.min(100, Math.round((st.bytes / st.cap_bytes) * 100)) : 0;
 
     const hwLabel = hw
       ? hw.accelerator === "cuda"
@@ -1644,11 +1897,6 @@ export class SettingsController {
           : "CPU Mode"
       : "Detecting…";
 
-    const tsIpResolved = cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? null;
-    const mobileUrl = this.tailscaleStatus?.mobile_url ?? (tsIpResolved ? `http://${tsIpResolved}:7700/mobile` : null);
-    const step1Done = Boolean(tsIpResolved);
-    const step2Done = Boolean(cfg?.core_tailscale_enabled && cfg?.core_bearer_token && tsIpResolved);
-
     body.innerHTML = `
       <div class="settings-section">
         <h3>Library &amp; AI Mode</h3>
@@ -1657,202 +1905,82 @@ export class SettingsController {
           <button type="button" class="settings-seg-btn${isExt ? " is-active" : ""}${this.pendingMode === "external_core" ? " is-pending" : ""}" data-mode="external_core">AI Engine (music-core)</button>
         </div>
         ${this.modeSwitchCard()}
+      </div>
 
+      <div class="settings-section">
+        <h3>Engine Status &amp; Audio Analysis</h3>
         <div class="settings-info-card">
-          <div class="settings-kv-row"><span class="muted">AI Engine Status</span><span>${esc(statusText)}</span></div>
-          <div class="settings-kv-row"><span class="muted">Hardware Acceleration</span><span>${esc(hwLabel)}</span></div>
-          <div class="settings-kv-row"><span class="muted">uv Python Manager</span><span>${hw ? (hw.uv_available ? "Detected on PATH" : "Not installed") : "Checking…"}</span></div>
-          <div class="settings-kv-row"><span class="muted">Ableton Live</span><span>${hw ? (hw.ableton_detected ? esc(hw.ableton_path) : "Not detected") : "Checking…"}</span></div>
-          <div class="settings-kv-row"><span class="muted">M4L Bridge Device</span><span>${hw ? (hw.m4l_bridge_installed ? "Installed (Music Core Bridge.amxd)" : "Not installed") : "Checking…"}</span></div>
-          <div class="settings-kv-row"><span class="muted">Tracks Indexed</span><span>${store.tracks.length.toLocaleString()}</span></div>
+          <div class="settings-kv-row"><span class="muted">AI Engine Status</span><span class="settings-kv-val">${statusDot(statusTone)}${esc(statusText)}</span></div>
+          <div class="settings-kv-row"><span class="muted">Hardware Acceleration</span><span class="settings-kv-val">${esc(hwLabel)}</span></div>
+          <div class="settings-kv-row"><span class="muted">Tracks Indexed</span><span class="settings-kv-val">${store.tracks.length.toLocaleString()}</span></div>
           ${
             isExt
-              ? `<div class="settings-kv-row"><span class="muted">Library Sync</span><span>${esc(syncText)}</span></div>
-                 <div class="settings-kv-row"><span class="muted">CLAP Embeddings</span><span>${esc(enrichText)}</span></div>
+              ? `<div class="settings-kv-row"><span class="muted">Library Sync</span><span class="settings-kv-val">${esc(syncText)}</span></div>
+                 <div class="settings-kv-row"><span class="muted">Audio Analysis</span><span class="settings-kv-val">${esc(enrichText)}</span></div>
                  ${
                    enrich?.running
-                     ? `<div class="settings-bar" style="margin-top:4px"><div class="settings-bar-fill${enrichPct == null ? " is-indeterminate" : ""}" style="width:${enrichPct == null ? "35" : enrichPct}%"></div></div>`
+                     ? `<div class="settings-bar"><div class="settings-bar-fill${enrichPct == null ? " is-indeterminate" : ""}" style="width:${enrichPct == null ? "35" : enrichPct}%"></div></div>`
                      : ""
                  }
-                 ${enrich?.last_error && !enrich.deferred_gpu_busy ? `<div class="settings-hint" style="color:#f07a7a">${esc(enrich.last_error)}</div>` : ""}
-                 <div class="settings-row-inline" style="margin-top:8px">
-                   <button type="button" id="set-run-enrich" class="settings-btn" ${canRunEnrich ? "" : "disabled"}>${enrich?.running ? "Enriching CLAP…" : "Run CLAP Enrichment Now"}</button>
+                 ${enrich?.last_error && !enrich.deferred_gpu_busy ? `<div class="settings-hint settings-err-text">${esc(enrich.last_error)}</div>` : ""}
+                 <div class="settings-row">
+                   <button type="button" id="set-run-enrich" class="settings-btn" ${canRunEnrich ? "" : "disabled"}>${enrich?.running ? "Analyzing…" : "Analyze New Tracks"}</button>
+                   <button type="button" id="set-sync-now" class="settings-btn">Sync Library Now</button>
                    <button type="button" id="set-refresh-core-health" class="settings-btn" ${d.status === "online" ? "" : "disabled"}>Refresh Status</button>
                  </div>`
               : ""
           }
         </div>
-
-        <h3>Tailscale &amp; Mobile Stream</h3>
-        <div class="settings-info-card">
-          <div class="settings-kv-row">
-            <span class="muted">Tailscale IPv4</span>
-            <span>${this.tailscaleStatus ? (this.tailscaleStatus.ipv4 ? esc(this.tailscaleStatus.ipv4) : this.tailscaleStatus.installed ? "Installed (not connected)" : "Not detected") : "Detecting…"}</span>
-          </div>
-          <label class="settings-field" style="margin-top:8px">
-            <div class="settings-row-inline" style="justify-content:space-between">
-              <span class="settings-label">Bind Tailscale &amp; Enable /mobile PWA</span>
-              <input type="checkbox" id="set-ts-enabled"${cfg?.core_tailscale_enabled ? " checked" : ""} />
-            </div>
-          </label>
-          <label class="settings-field" style="margin-top:8px">
-            <span class="settings-label">Tailscale Bind IP</span>
-            <input type="text" id="set-ts-ip" class="settings-input" value="${esc(cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? "")}" placeholder="e.g. 100.x.y.z" />
-          </label>
-          <label class="settings-field" style="margin-top:8px">
-            <span class="settings-label">Capability Bearer Token (required for non-loopback bind)</span>
-            <div class="settings-row-inline">
-              <input type="${this.showCoreToken ? "text" : "password"}" id="set-core-token" class="settings-input" value="${esc(cfg?.core_bearer_token ?? "")}" placeholder="64-char hex secret token" autocomplete="off" />
-              <button type="button" id="set-toggle-token" class="settings-btn">${this.showCoreToken ? "Hide" : "Reveal"}</button>
-              <button type="button" id="set-gen-token" class="settings-btn">Generate</button>
-              <button type="button" id="set-copy-token" class="settings-btn">Copy</button>
-            </div>
-          </label>
-          <div class="settings-row-inline" style="margin-top:10px">
-            <button type="button" id="set-save-ts" class="settings-btn">Save &amp; Restart Engine</button>
-            <button type="button" id="set-copy-mobile-url" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy /mobile URL</button>
-            <button type="button" id="set-copy-phone-setup" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy Phone Setup</button>
-          </div>
-          <div class="settings-hint">Mobile URL: ${esc(mobileUrl ?? "Detect Tailscale IP to enable")}</div>
-
-          <div class="settings-steps">
-            <div class="settings-steps-title">iPhone &amp; Android Quick-Start</div>
-            <ol class="settings-steps-list">
-              <li class="${step1Done ? "is-done" : ""}">
-                <span class="settings-step-badge">${step1Done ? "✓" : "1"}</span>
-                <span><strong>Install Tailscale</strong> on this PC and your phone, and sign into the same Tailscale account${tsIpResolved ? ` (detected <code>${esc(tsIpResolved)}</code>)` : ""}.</span>
-              </li>
-              <li class="${step2Done ? "is-done" : ""}">
-                <span class="settings-step-badge">${step2Done ? "✓" : "2"}</span>
-                <span><strong>Enable &amp; Save here:</strong> check <em>Bind Tailscale &amp; Enable /mobile PWA</em> above (auto-generates a secure Bearer Token) and click <em>Save &amp; Restart Engine</em>.</span>
-              </li>
-              <li>
-                <span class="settings-step-badge">3</span>
-                <span><strong>Open on your phone:</strong> visit <code>${esc(mobileUrl ?? "http://<tailscale-ip>:7700/mobile")}</code> in Safari (iPhone) or Chrome (Android) and paste your Bearer Token once to sign in.</span>
-              </li>
-              <li>
-                <span class="settings-step-badge">4</span>
-                <span><strong>Add to Home Screen:</strong> in Safari tap <em>Share → Add to Home Screen</em> for full-screen playback, lock-screen controls, and automatic AAC 160k / Opus / FLAC streaming.</span>
-              </li>
-            </ol>
-          </div>
-        </div>
-
-        <div class="settings-info-card">
-          <label class="settings-field">
-            <span class="settings-label">External music-core Index Folder</span>
-            <div class="settings-row-inline">
-              <input type="text" id="set-ext-root" class="settings-input" value="${esc(cfg?.external_index_root ?? "")}" placeholder="e.g. D:\\Music_Index or ~/Music_Index" />
-              <button type="button" id="set-pick-ext" class="settings-btn">Browse…</button>
-            </div>
-          </label>
-          <label class="settings-field" style="margin-top:8px">
-            <span class="settings-label">music-core Checkout Folder (optional, for auto-start)</span>
-            <div class="settings-row-inline">
-              <input type="text" id="set-core-dir" class="settings-input" value="${esc(cfg?.core_dir ?? "")}" placeholder="e.g. C:\\path\\to\\music-core (or set MUSIC_CORE_DIR)" />
-              <button type="button" id="set-pick-core-dir" class="settings-btn">Browse…</button>
-            </div>
-          </label>
-          <label class="settings-field" style="margin-top:8px">
-            <span class="settings-label">music-core Server URL (optional)</span>
-            <input type="text" id="set-core-url" class="settings-input" value="${esc(cfg?.core_url ?? "")}" placeholder="Leave blank for default local server" />
-          </label>
-          <div class="settings-row-inline" style="margin-top:10px">
-            <button type="button" id="set-save-core" class="settings-btn">Save &amp; Apply</button>
-            ${isExt ? `<button type="button" id="set-sync-now" class="settings-btn">Sync Library Now</button>` : ""}
-          </div>
-          <div class="settings-hint">Tracks use identical content-addressed IDs in both modes, so your likes, play counts, and crates carry over seamlessly.</div>
-        </div>
-
-        <h3>Saved Stems (Optional)</h3>
-        <div class="settings-info-card">
-          <div class="settings-hint" style="margin-top:0;margin-bottom:8px;">Stores separated instrument tracks (Vocals, Drums, Bass, Other) only when you export or pre-split songs for remixing or DAW use. Live playback with the Stem Strip (S) runs in memory and uses 0 MB on disk.</div>
-          <div class="settings-kv-row">
-            <span class="muted">Storage used</span>
-            <span>${st ? `${fmtBytes(st.bytes)} / ${fmtBytes(st.cap_bytes)} (${st.file_count} files)` : "Reading…"}</span>
-          </div>
-          <div class="settings-bar"><div class="settings-bar-fill" style="width:${pct}%"></div></div>
-          <label class="settings-field" style="margin-top:8px">
-            <span class="settings-label">Save folder</span>
-            <div class="settings-row-inline">
-              <input type="text" id="set-stems-root" class="settings-input" value="${esc(cfg?.stems_root ?? "")}" placeholder="Default app data stems folder" />
-              <button type="button" id="set-pick-stems-root" class="settings-btn">Browse…</button>
-              <button type="button" id="set-save-stems-root" class="settings-btn">Save</button>
-            </div>
-          </label>
-          <div class="settings-kv-row" style="margin-top:8px">
-            <span class="muted">Storage limit</span>
-            <select id="set-stem-cache-cap" class="settings-select">
-              ${(() => {
-                const curCap = cfg?.stem_cache_cap_gb ?? 2;
-                const presets: [number, string][] = [
-                  [1, "1 GB (~12–16 songs)"],
-                  [2, "2 GB (~25–35 songs · Recommended)"],
-                  [5, "5 GB (~65–85 songs)"],
-                  [10, "10 GB (~125–170 songs)"],
-                  [25, "25 GB (~300–425 songs)"],
-                  [50, "50 GB (~625–850 songs)"],
-                ];
-                const hasCur = presets.some(([gb]) => gb === curCap);
-                const opts = hasCur ? presets : [...presets, [curCap, `${curCap} GB (custom)`] as [number, string]].sort((a, b) => a[0] - b[0]);
-                return opts
-                  .map(([gb, label]) => `<option value="${gb}"${gb === curCap ? " selected" : ""}>${label}</option>`)
-                  .join("");
-              })()}
-            </select>
-          </div>
-          <div class="settings-row" style="margin-top:8px;gap:8px;">
-            <button type="button" class="settings-btn" id="set-stem-prune"${!st || st.bytes <= st.cap_bytes ? " disabled" : ""}>Trim to Limit</button>
-            ${
-              this.confirmingStemClear
-                ? `<button type="button" class="settings-btn danger" id="set-stem-clear-confirm">Confirm Clear (${st?.file_count ?? 0} files)</button>
-                   <button type="button" class="settings-btn" id="set-stem-clear-cancel">Cancel</button>`
-                : `<button type="button" class="settings-btn" id="set-stem-clear"${!st || st.file_count === 0 ? " disabled" : ""}>Clear Saved Stems</button>`
-            }
-          </div>
-          <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · ~60–80 MB per saved song (4 lossless stems). Lowering the limit automatically removes the oldest saved stems first.</div>
-        </div>
       </div>
+
       <div class="settings-section">
-        <h3>On-Device Similarity &amp; Taste</h3>
-        <div class="settings-info-card">
-          <div class="settings-kv-row">
-            <span class="muted">Audio Index</span>
-            <span>${
-              this.localSidecar
-                ? this.localSidecar.loaded
-                  ? `Ready · ${this.localSidecar.mapped_tracks.toLocaleString()} / ${this.localSidecar.num_slots.toLocaleString()} tracks (${fmtBytes(this.localSidecar.hot_ram_bytes)} RAM)`
-                  : "Not built yet (using fallback)"
-                : "Checking…"
-            }</span>
+        <details class="settings-disclosure">
+          <summary>Advanced Paths &amp; Studio Tools (Ableton / M4L)</summary>
+          <div class="settings-disclosure-body">
+            <div class="settings-kv-row"><span class="muted">Python Manager (uv)</span><span class="settings-kv-val">${hw ? (hw.uv_available ? "Detected on PATH" : "Not installed") : "Checking…"}</span></div>
+            <div class="settings-kv-row"><span class="muted">Ableton Live</span><span class="settings-kv-val">${hw ? (hw.ableton_detected ? esc(hw.ableton_path) : "Not detected") : "Checking…"}</span></div>
+            <div class="settings-kv-row"><span class="muted">M4L Bridge Device</span><span class="settings-kv-val">${hw ? (hw.m4l_bridge_installed ? "Installed (Music Core Bridge.amxd)" : "Not installed") : "Checking…"}</span></div>
+            <div class="settings-divider"></div>
+            <label class="settings-field">
+              <span class="settings-label">AI Engine Index Folder</span>
+              <div class="settings-row-inline">
+                <input type="text" id="set-ext-root" class="settings-input" value="${esc(cfg?.external_index_root ?? "")}" placeholder="${esc(store.appConfig?.index_root ? `Auto-detected: ${store.appConfig.index_root}` : "e.g. D:\\Music_Index or ~/Music_Index")}" />
+                <button type="button" id="set-pick-ext" class="settings-btn">Browse…</button>
+                ${cfg?.external_index_root ? `<button type="button" id="set-auto-ext" class="settings-btn">Use Auto</button>` : ""}
+              </div>
+              <span class="settings-hint">${
+                cfg?.external_index_root
+                  ? "Using custom folder. Clear or click Use Auto to return to auto-detection."
+                  : store.appConfig?.index_root
+                    ? `Auto-detected: ${esc(store.appConfig.index_root)}`
+                    : "Leave blank to use the default index folder."
+              }</span>
+            </label>
+            <label class="settings-field">
+              <span class="settings-label">music-core Folder (optional, for auto-start)</span>
+              <div class="settings-row-inline">
+                <input type="text" id="set-core-dir" class="settings-input" value="${esc(cfg?.core_dir ?? "")}" placeholder="${esc(hw?.detected_core_dir ? `Auto-detected: ${hw.detected_core_dir}` : "e.g. C:\\path\\to\\music-core (or set MUSIC_CORE_DIR)")}" />
+                <button type="button" id="set-pick-core-dir" class="settings-btn">Browse…</button>
+                ${cfg?.core_dir ? `<button type="button" id="set-auto-core-dir" class="settings-btn">Use Auto</button>` : ""}
+              </div>
+              <span class="settings-hint">${
+                cfg?.core_dir
+                  ? "Using custom folder. Clear or click Use Auto to return to auto-detection."
+                  : hw?.detected_core_dir
+                    ? `Auto-detected: ${esc(hw.detected_core_dir)} · Leave blank to keep auto-detecting.`
+                    : "Not auto-detected yet — browse to your music-core folder or set MUSIC_CORE_DIR."
+              }</span>
+            </label>
+            <label class="settings-field">
+              <span class="settings-label">Custom Server URL (optional)</span>
+              <input type="text" id="set-core-url" class="settings-input" value="${esc(cfg?.core_url ?? "")}" placeholder="Leave blank for default local server" />
+            </label>
+            <div class="settings-row">
+              <button type="button" id="set-save-core" class="settings-btn">Save &amp; Apply</button>
+            </div>
+            <div class="settings-hint">Your likes, play counts, and crates stay in sync in both modes.</div>
           </div>
-          <div class="settings-kv-row">
-            <span class="muted">Taste Learning</span>
-            <span>${
-              this.tasteHead
-                ? this.tasteHead.paused
-                  ? `Paused (${this.tasteHead.anchor_count} unique tracks, ${this.tasteHead.event_count} listens)`
-                  : this.tasteHead.active
-                    ? `Active · ${Math.round(this.tasteHead.alpha * 100)}% weight (${this.tasteHead.anchor_count} / ${this.tasteHead.ramp_full_events} unique tracks, ${this.tasteHead.event_count} listens)`
-                    : `Warming up · ${this.tasteHead.anchor_count} / ${this.tasteHead.min_events_gate} unique tracks (${this.tasteHead.event_count} listens)`
-                : "Checking…"
-            }</span>
-          </div>
-          <div class="settings-kv-row">
-            <span class="muted">Saved Profile</span>
-            <span>${this.tasteHead ? (this.tasteHead.file_bytes > 0 ? fmtBytes(this.tasteHead.file_bytes) : "Not saved yet (< 512 KB)") : "—"}</span>
-          </div>
-          <div class="settings-row" style="margin-top:8px;gap:8px;">
-            <button type="button" class="settings-btn" id="set-taste-toggle-pause">${this.tasteHead?.paused ? "Resume Learning" : "Pause Learning"}</button>
-            ${
-              this.confirmingTasteReset
-                ? `<button type="button" class="settings-btn danger" id="set-taste-reset-confirm">Confirm Reset</button>
-                   <button type="button" class="settings-btn" id="set-taste-reset-cancel">Cancel</button>`
-                : `<button type="button" class="settings-btn" id="set-taste-reset">Reset Taste</button>`
-            }
-          </div>
-          <div class="settings-hint">Learns privately on-device from full listens, ratings, and your feedback. Zero cloud telemetry.</div>
-        </div>
+        </details>
       </div>
     `;
 
@@ -1864,123 +1992,19 @@ export class SettingsController {
           store.emit("core-health");
         }
         if (res.triggered) {
-          toast("Started background CLAP enrichment");
+          toast("Started background audio analysis");
         } else if (res.enrich?.deferred_gpu_busy) {
-          toast("CLAP enrichment paused: GPU busy (>2 GB VRAM in use)", "error");
+          toast("Audio analysis paused: GPU busy (>2 GB VRAM in use)", "error");
         } else {
-          toast("No tracks currently awaiting CLAP enrichment");
+          toast("No tracks currently awaiting analysis");
         }
       } catch (e) {
-        toast(`Could not start CLAP enrichment: ${e}`, "error");
+        toast(`Could not start audio analysis: ${e}`, "error");
       }
     });
 
     body.querySelector("#set-refresh-core-health")?.addEventListener("click", () => {
       void refreshCoreHealth();
-    });
-
-    const saveStemsRoot = async (raw: string) => {
-      const next = raw.trim() || null;
-      const ok = await this.saveConfigPatch({ stems_root: next });
-      if (ok) {
-        this.stemStats = await api.getStemCacheStats().catch(() => this.stemStats);
-        toast(next ? `Stem cache folder set to ${next}` : "Stem cache folder reset to default");
-        this.renderBody();
-      }
-    };
-
-    body.querySelector("#set-pick-stems-root")?.addEventListener("click", async () => {
-      const picked = await api.pickMusicFolder().catch(() => null);
-      if (picked) {
-        const inp = body.querySelector<HTMLInputElement>("#set-stems-root");
-        if (inp) inp.value = picked;
-        await saveStemsRoot(picked);
-      }
-    });
-
-    body.querySelector("#set-save-stems-root")?.addEventListener("click", async () => {
-      const raw = body.querySelector<HTMLInputElement>("#set-stems-root")?.value ?? "";
-      await saveStemsRoot(raw);
-    });
-
-    body.querySelector<HTMLSelectElement>("#set-stem-cache-cap")?.addEventListener("change", async (ev) => {
-      const gb = Number((ev.target as HTMLSelectElement).value);
-      if (!Number.isFinite(gb) || gb < 1) return;
-      const prevCap = store.appConfig?.config.stem_cache_cap_gb ?? gb;
-      const ok = await this.saveConfigPatch({ stem_cache_cap_gb: gb });
-      if (ok) {
-        this.confirmingStemClear = false;
-        this.stemStats =
-          gb < prevCap
-            ? await api.pruneStemCache(false).catch(() => this.stemStats)
-            : await api.getStemCacheStats().catch(() => this.stemStats);
-        toast(gb < prevCap ? `Stem cache limit set to ${gb} GB and trimmed` : `Stem cache limit set to ${gb} GB`);
-        this.renderBody();
-      }
-    });
-
-    body.querySelector("#set-stem-prune")?.addEventListener("click", async () => {
-      try {
-        this.confirmingStemClear = false;
-        this.stemStats = await api.pruneStemCache(false);
-        toast("Pruned stem cache to limit");
-        this.renderBody();
-      } catch (e) {
-        toast(`Could not prune stem cache: ${e}`, "error");
-      }
-    });
-
-    body.querySelector("#set-stem-clear")?.addEventListener("click", () => {
-      this.confirmingStemClear = true;
-      this.renderBody();
-    });
-
-    body.querySelector("#set-stem-clear-cancel")?.addEventListener("click", () => {
-      this.confirmingStemClear = false;
-      this.renderBody();
-    });
-
-    body.querySelector("#set-stem-clear-confirm")?.addEventListener("click", async () => {
-      try {
-        this.confirmingStemClear = false;
-        this.stemStats = await api.pruneStemCache(true);
-        toast("Stem cache cleared");
-        this.renderBody();
-      } catch (e) {
-        toast(`Could not clear stem cache: ${e}`, "error");
-      }
-    });
-
-    body.querySelector("#set-taste-toggle-pause")?.addEventListener("click", async () => {
-      const nextPaused = !(this.tasteHead?.paused ?? false);
-      try {
-        this.tasteHead = await api.setTasteHeadPaused(nextPaused);
-        toast(nextPaused ? "Taste learning paused" : "Taste learning resumed");
-        this.renderBody();
-      } catch (e) {
-        toast(`Could not update taste learning: ${e}`, "error");
-      }
-    });
-
-    body.querySelector("#set-taste-reset")?.addEventListener("click", () => {
-      this.confirmingTasteReset = true;
-      this.renderBody();
-    });
-
-    body.querySelector("#set-taste-reset-cancel")?.addEventListener("click", () => {
-      this.confirmingTasteReset = false;
-      this.renderBody();
-    });
-
-    body.querySelector("#set-taste-reset-confirm")?.addEventListener("click", async () => {
-      try {
-        this.confirmingTasteReset = false;
-        this.tasteHead = await api.resetTasteHead();
-        toast("Taste profile reset");
-        this.renderBody();
-      } catch (e) {
-        toast(`Could not reset taste profile: ${e}`, "error");
-      }
     });
 
     body.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
@@ -2026,12 +2050,24 @@ export class SettingsController {
       }
     });
 
+    body.querySelector("#set-auto-ext")?.addEventListener("click", () => {
+      const inp = body.querySelector<HTMLInputElement>("#set-ext-root");
+      if (inp) inp.value = "";
+      toast("Cleared custom index folder — click Save & Apply to use auto-detection");
+    });
+
     body.querySelector("#set-pick-core-dir")?.addEventListener("click", async () => {
       const picked = await api.pickMusicFolder().catch(() => null);
       if (picked) {
         const inp = body.querySelector<HTMLInputElement>("#set-core-dir");
         if (inp) inp.value = picked;
       }
+    });
+
+    body.querySelector("#set-auto-core-dir")?.addEventListener("click", () => {
+      const inp = body.querySelector<HTMLInputElement>("#set-core-dir");
+      if (inp) inp.value = "";
+      toast("Cleared custom music-core folder — click Save & Apply to use auto-detection");
     });
 
     body.querySelector("#set-save-core")?.addEventListener("click", async () => {
@@ -2059,6 +2095,99 @@ export class SettingsController {
       const ok = await reconnectDaemon();
       if (ok) toast("Library sync complete");
     });
+  }
+
+  private renderMobile(body: HTMLElement) {
+    const cfg = store.appConfig?.config;
+    const tsIpResolved = cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? null;
+    const mobileUrl = this.tailscaleStatus?.mobile_url ?? (tsIpResolved ? `http://${tsIpResolved}:7700/mobile` : null);
+    const prefs = uiPrefs.load();
+    const step1Done = Boolean(tsIpResolved);
+    const step2Done = Boolean(cfg?.core_tailscale_enabled && cfg?.core_bearer_token && tsIpResolved);
+    const step3Done = Boolean(prefs.mobileStep3Done);
+    const step4Done = Boolean(prefs.mobileStep4Done);
+    const allStepsDone = step1Done && step2Done && step3Done && step4Done;
+    const tsTone: "ok" | "warn" | "muted" = tsIpResolved
+      ? "ok"
+      : this.tailscaleStatus?.installed
+        ? "warn"
+        : "muted";
+
+    body.innerHTML = `
+      <div class="settings-section">
+        <h3>Tailscale &amp; Mobile Streaming</h3>
+        <label class="settings-toggle-card">
+          <div>
+            <div class="settings-card-title">Enable Mobile Streaming (Tailscale)</div>
+            <div class="settings-hint">Stream your library to iPhone or Android over your private Tailscale network.</div>
+          </div>
+          <input type="checkbox" id="set-ts-enabled"${cfg?.core_tailscale_enabled ? " checked" : ""} />
+        </label>
+
+        <div class="settings-info-card">
+          <div class="settings-kv-row">
+            <span class="muted">Tailscale IPv4</span>
+            <span class="settings-kv-val">${statusDot(tsTone)}${
+              this.tailscaleStatus
+                ? this.tailscaleStatus.ipv4
+                  ? esc(this.tailscaleStatus.ipv4)
+                  : this.tailscaleStatus.installed
+                    ? "Installed (not connected)"
+                    : "Not detected"
+                : "Detecting…"
+            }</span>
+          </div>
+          <div class="settings-divider"></div>
+          <label class="settings-field">
+            <span class="settings-label">Tailscale Bind IP</span>
+            <input type="text" id="set-ts-ip" class="settings-input" value="${esc(cfg?.core_tailscale_ip ?? this.tailscaleStatus?.ipv4 ?? "")}" placeholder="e.g. 100.x.y.z" />
+          </label>
+          <label class="settings-field">
+            <span class="settings-label">Access Token</span>
+            <div class="settings-row-inline">
+              <input type="${this.showCoreToken ? "text" : "password"}" id="set-core-token" class="settings-input" value="${esc(cfg?.core_bearer_token ?? "")}" placeholder="64-char secret token" autocomplete="off" />
+              <button type="button" id="set-toggle-token" class="settings-btn">${this.showCoreToken ? "Hide" : "Reveal"}</button>
+              <button type="button" id="set-gen-token" class="settings-btn">Generate</button>
+              <button type="button" id="set-copy-token" class="settings-btn">Copy</button>
+            </div>
+            <span class="settings-hint">Required to sign in from your phone.</span>
+          </label>
+          <div class="settings-row">
+            <button type="button" id="set-save-ts" class="settings-btn settings-btn-primary">Save &amp; Restart Engine</button>
+            <button type="button" id="set-copy-mobile-url" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy Mobile URL</button>
+            <button type="button" id="set-copy-phone-setup" class="settings-btn"${tsIpResolved ? "" : " disabled"}>Copy Phone Setup</button>
+          </div>
+          <div class="settings-hint">Mobile URL: ${esc(mobileUrl ?? "Connect Tailscale to generate your mobile link")}</div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <details class="settings-disclosure"${allStepsDone ? "" : " open"}>
+          <summary>iPhone &amp; Android Quick-Start${allStepsDone ? ` <span class="muted">(completed)</span>` : ""}</summary>
+          <div class="settings-disclosure-body">
+            <ol class="settings-steps-list">
+              <li class="${step1Done ? "is-done" : ""}">
+                <span class="settings-step-badge">${step1Done ? "✓" : "1"}</span>
+                <span><strong>Install Tailscale</strong> on this PC and your phone, and sign into the same Tailscale account${tsIpResolved ? ` (detected <code>${esc(tsIpResolved)}</code>)` : ""}.</span>
+              </li>
+              <li class="${step2Done ? "is-done" : ""}">
+                <span class="settings-step-badge">${step2Done ? "✓" : "2"}</span>
+                <span><strong>Enable &amp; Save here:</strong> turn on <em>Enable Mobile Streaming (Tailscale)</em> above (auto-generates an Access Token) and click <em>Save &amp; Restart Engine</em>.</span>
+              </li>
+              <li class="settings-step-checkable${step3Done ? " is-done" : ""}" data-mobile-step="3" role="button" tabindex="0" aria-pressed="${step3Done}">
+                <span class="settings-step-badge">${step3Done ? "✓" : "3"}</span>
+                <span><strong>Open on your phone:</strong> visit <code>${esc(mobileUrl ?? "http://<tailscale-ip>:7700/mobile")}</code> in Safari (iPhone) or Chrome (Android) and paste your Access Token once to sign in.</span>
+              </li>
+              <li class="settings-step-checkable${step4Done ? " is-done" : ""}" data-mobile-step="4" role="button" tabindex="0" aria-pressed="${step4Done}">
+                <span class="settings-step-badge">${step4Done ? "✓" : "4"}</span>
+                <span><strong>Add to Home Screen:</strong> in Safari tap <em>Share → Add to Home Screen</em> for full-screen playback, lock-screen controls, and adaptive AAC / Opus / FLAC streaming.</span>
+              </li>
+            </ol>
+            <div class="settings-hint">Steps 1–2 detect automatically. Click steps 3–4 to check them off once done on your phone.</div>
+          </div>
+        </details>
+      </div>
+    `;
 
     body.querySelector("#set-toggle-token")?.addEventListener("click", () => {
       this.showCoreToken = !this.showCoreToken;
@@ -2073,7 +2202,7 @@ export class SettingsController {
         const tok = await api.generateCoreToken();
         const inp = body.querySelector<HTMLInputElement>("#set-core-token");
         if (inp) inp.value = tok;
-        toast("Generated 64-char bearer token (click Save & Restart Engine to apply)");
+        toast("Generated access token (click Save & Restart Engine to apply)");
       } catch (e) {
         toast(`Could not generate token: ${e}`, "error");
       }
@@ -2082,11 +2211,11 @@ export class SettingsController {
     body.querySelector("#set-copy-token")?.addEventListener("click", async () => {
       const tok = body.querySelector<HTMLInputElement>("#set-core-token")?.value.trim() ?? "";
       if (!tok) {
-        toast("No bearer token to copy", "error");
+        toast("No access token to copy", "error");
         return;
       }
       await navigator.clipboard.writeText(tok).catch(() => {});
-      toast("Bearer token copied");
+      toast("Access token copied");
     });
 
     body.querySelector("#set-ts-enabled")?.addEventListener("change", async (e) => {
@@ -2117,7 +2246,7 @@ export class SettingsController {
         core_bearer_token: token,
       });
       if (ok) {
-        toast(enabled ? "Tailscale & Bearer auth saved — restarting music-core" : "Auth settings saved — restarting music-core");
+        toast(enabled ? "Mobile streaming saved — restarting music-core" : "Mobile settings saved — restarting music-core");
       }
     });
 
@@ -2143,11 +2272,30 @@ export class SettingsController {
       const text = [
         "Music Deck Mobile Setup",
         `URL: ${url}`,
-        tok ? `Token: ${tok}` : "Token: (generate & save in Settings -> AI Engine & Studio first)",
+        tok ? `Token: ${tok}` : "Token: (generate & save in Settings -> Mobile Stream first)",
         "iPhone: Open URL in Safari -> paste Token -> Share -> Add to Home Screen",
       ].join("\n");
       await navigator.clipboard.writeText(text).catch(() => {});
       toast("Copied mobile URL & setup instructions");
+    });
+
+    body.querySelectorAll<HTMLElement>("[data-mobile-step]").forEach((el) => {
+      const toggle = () => {
+        const cur = uiPrefs.load();
+        if (el.dataset.mobileStep === "3") {
+          uiPrefs.save({ mobileStep3Done: !cur.mobileStep3Done });
+        } else if (el.dataset.mobileStep === "4") {
+          uiPrefs.save({ mobileStep4Done: !cur.mobileStep4Done });
+        }
+        this.renderBody();
+      };
+      el.addEventListener("click", toggle);
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggle();
+        }
+      });
     });
   }
 
@@ -2188,67 +2336,92 @@ export class SettingsController {
           ? `Downloading update (${updPct}%)…`
           : "Downloading update…"
       : null;
+    const updTone: "ok" | "warn" | "muted" = upd?.update_available ? "warn" : upd?.latest_version ? "ok" : "muted";
+    const gapCount = (d.taste_gaps ?? []).length;
 
     body.innerHTML = `
-      <div class="diag-body">
-        <section>
-          <h3>App Version &amp; Updates</h3>
-          <div class="settings-info-card">
-            <div class="settings-kv-row"><span class="muted">Installed version</span><span>v${esc(store.appConfig?.app_version ?? "0.5.3")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
-            <div class="settings-kv-row"><span class="muted">Update status</span><span>${
-              updStageLabel
-                ? esc(updStageLabel)
-                : upd?.update_available
-                  ? `Update available: v${esc(upd.latest_version)}${upd.can_auto_install ? " (signed)" : ""}`
-                  : upd?.note ?? (upd?.latest_version ? `Up to date (v${esc(upd.latest_version)})` : "Not checked yet")
-            }</span></div>
+      <div class="settings-section">
+        <h3>App Updates</h3>
+        <div class="settings-info-card">
+          <div class="settings-kv-row"><span class="muted">Installed version</span><span class="settings-kv-val">v${esc(store.appConfig?.app_version ?? "0.5.3")} (${esc(store.appConfig?.platform ?? "desktop")})</span></div>
+          <div class="settings-kv-row"><span class="muted">Update status</span><span class="settings-kv-val">${statusDot(updTone)}${
+            updStageLabel
+              ? esc(updStageLabel)
+              : upd?.update_available
+                ? `Update available: v${esc(upd.latest_version)}${upd.can_auto_install ? " (signed)" : ""}`
+                : upd?.note ?? (upd?.latest_version ? `Up to date (v${esc(upd.latest_version)})` : "Not checked yet")
+          }</span></div>
+          ${
+            store.updateInstalling
+              ? `<div class="settings-bar"><div class="settings-bar-fill" style="width:${updPct ?? 100}%"></div></div>`
+              : ""
+          }
+          ${
+            upd?.update_available && upd.release_notes
+              ? `<div class="settings-hint settings-release-notes">${esc(upd.release_notes.slice(0, 280))}</div>`
+              : ""
+          }
+          <div class="settings-row">
             ${
-              store.updateInstalling
-                ? `<div class="settings-bar"><div class="settings-bar-fill" style="width:${updPct ?? 100}%"></div></div>`
-                : ""
+              upd?.update_available && upd.can_auto_install
+                ? `<button type="button" id="set-install-update" class="settings-btn settings-btn-primary"${store.updateInstalling ? " disabled" : ""}>${
+                    store.updateInstalling ? esc(updStageLabel ?? "Updating…") : `Update &amp; Relaunch (v${esc(upd.latest_version)})`
+                  }</button>`
+                : upd?.update_available && upd.release_url
+                  ? `<button type="button" id="set-open-release" class="settings-btn">Open Release Page</button>`
+                  : ""
             }
-            ${
-              upd?.update_available && upd.release_notes
-                ? `<div class="settings-hint" style="margin-top:6px;white-space:pre-line">${esc(upd.release_notes.slice(0, 280))}</div>`
-                : ""
-            }
-            <div class="settings-row-inline" style="margin-top:8px">
-              ${
-                upd?.update_available && upd.can_auto_install
-                  ? `<button type="button" id="set-install-update" class="settings-btn settings-btn-primary"${store.updateInstalling ? " disabled" : ""}>${
-                      store.updateInstalling ? esc(updStageLabel ?? "Updating…") : `Update &amp; Relaunch (v${esc(upd.latest_version)})`
-                    }</button>`
-                  : upd?.update_available && upd.release_url
-                    ? `<button type="button" id="set-open-release" class="settings-btn">Open Release Page</button>`
-                    : ""
-              }
-              <button type="button" id="set-check-updates" class="settings-btn"${store.updateInstalling ? " disabled" : ""}>Check for Updates</button>
-              <label style="display:flex;align-items:center;gap:6px;font-size:12px">
-                <input type="checkbox" id="set-auto-updates" ${cfg?.check_updates !== false ? "checked" : ""} />
-                <span>Check on startup</span>
-              </label>
-            </div>
+            <button type="button" id="set-check-updates" class="settings-btn"${store.updateInstalling ? " disabled" : ""}>Check for Updates</button>
+            <label class="settings-inline-check">
+              <input type="checkbox" id="set-auto-updates" ${cfg?.check_updates !== false ? "checked" : ""} />
+              <span>Check on startup</span>
+            </label>
           </div>
-        </section>
-        <section><h3>Audio engine</h3>${kv({
-          mode: e.mode,
-          device: e.device,
-          container: e.container,
-          source: e.sample_rate ? `${codecLabel(e.codec)} ${e.bit_depth}-bit / ${fmtRate(e.sample_rate)}` : "—",
-          dac_locked: e.dac_locked,
-          note: e.note ?? "—",
-        })}</section>
-        <section><h3>music-core</h3>${kv({
-          reachable: d.core.reachable,
-          events_ws: d.core.ws_connected,
-          last_sync_at: d.core.last_sync_at ?? "—",
-          last_error: d.core.last_error ?? "—",
-        })}</section>
-        <section><h3>Catalog</h3>${kv(d.catalog)}</section>
-        <section><h3>Telemetry</h3>${kv(d.telemetry)}</section>
-        <section><h3>Favorites Lossless Gaps <span class="muted">(${(d.taste_gaps ?? []).length})</span></h3>${tasteGaps}</section>
-        <section><h3>Quarantine anomalies <span class="muted">(${d.anomalies.length})</span></h3>${anomalies}</section>
-        <section><h3>Runtime log <span class="muted">(${d.log.length})</span></h3>${log}</section>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>System Details</h3>
+        <details class="settings-disclosure">
+          <summary>Audio Engine</summary>
+          <div class="settings-disclosure-body">${kv({
+            Mode: e.mode || "—",
+            Device: e.device || "—",
+            Format: e.container || "—",
+            Source: e.sample_rate ? `${codecLabel(e.codec)} ${e.bit_depth}-bit / ${fmtRate(e.sample_rate)}` : "—",
+            "Exclusive Lock": e.dac_locked ? "Yes" : "No",
+            Note: e.note || "—",
+          })}</div>
+        </details>
+        <details class="settings-disclosure">
+          <summary>AI Engine Connection</summary>
+          <div class="settings-disclosure-body">${kv({
+            Reachable: d.core.reachable ? "Yes" : "No",
+            "Live Events": d.core.ws_connected ? "Connected" : "Disconnected",
+            "Last Sync": d.core.last_sync_at ?? "—",
+            "Last Error": d.core.last_error ?? "—",
+          })}</div>
+        </details>
+        <details class="settings-disclosure">
+          <summary>Library &amp; Telemetry</summary>
+          <div class="settings-disclosure-body">
+            ${kv(d.catalog)}
+            <div class="settings-divider"></div>
+            ${kv(d.telemetry)}
+          </div>
+        </details>
+        <details class="settings-disclosure">
+          <summary>Favorites Lossless Gaps <span class="muted">(${gapCount})</span></summary>
+          <div class="settings-disclosure-body">${tasteGaps}</div>
+        </details>
+        <details class="settings-disclosure"${d.anomalies.length > 0 ? " open" : ""}>
+          <summary>Quarantine Anomalies <span class="muted">(${d.anomalies.length})</span></summary>
+          <div class="settings-disclosure-body">${anomalies}</div>
+        </details>
+        <details class="settings-disclosure"${d.log.length > 0 ? " open" : ""}>
+          <summary>Runtime Log <span class="muted">(${d.log.length})</span></summary>
+          <div class="settings-disclosure-body">${log}</div>
+        </details>
         ${IS_TAURI ? "" : `<p class="muted">Browser preview — data is synthetic and transport is simulated.</p>`}
       </div>
     `;

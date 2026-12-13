@@ -80,7 +80,7 @@ pub fn core_ws() -> String {
     format!("{ws_base}/events")
 }
 
-fn resolve_core_dir() -> Option<std::path::PathBuf> {
+pub fn resolve_core_dir() -> Option<std::path::PathBuf> {
     if let Ok(v) = std::env::var("MUSIC_CORE_DIR") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {

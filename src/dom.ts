@@ -203,6 +203,8 @@ export interface UiPrefs {
   galaxyAudition: boolean;
   /** Reopen the last playlist/track (stopped) on startup, like foobar2000. */
   restoreSession: boolean;
+  mobileStep3Done?: boolean;
+  mobileStep4Done?: boolean;
   [key: string]: unknown;
 }
 

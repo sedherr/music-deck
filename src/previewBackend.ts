@@ -1214,6 +1214,7 @@ export function createPreviewBackend(): Backend {
       uv_available: true,
       core_detected: true,
       core_reachable: true,
+      detected_core_dir: "C:\\Users\\demo\\music-core",
       ableton_detected: false,
       ableton_path: null,
       m4l_bridge_installed: false,
