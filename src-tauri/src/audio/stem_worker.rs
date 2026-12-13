@@ -316,6 +316,47 @@ impl ChunkStemSeparator for OnnxHtDemucsSession {
     }
 }
 
+/// Runs the shipped streaming guarded-OLA HTDemucs pipeline (reflect tiling, 512-phase
+/// Kaiser-sinc resampling, and 3-band energy-weighted time-domain mixture-consistency
+/// projection) over interleaved `f32` PCM, returning exact-length `[Vocals, Drums, Bass, Other]`.
+pub fn separate_interleaved_f32_streaming_onnx(
+    session: &mut OnnxHtDemucsSession,
+    input: &[f32],
+    channels: usize,
+    sample_rate: u32,
+) -> Result<Vec<[f32; STEM_COUNT]>, String> {
+    let ch = channels.max(1);
+    if input.is_empty() || input.len() % ch != 0 {
+        return Err(format!("invalid interleaved input len {} for ch={ch}", input.len()));
+    }
+    let mut state = HtDemucsStreamState::new(ch, sample_rate);
+    let mut out = Vec::with_capacity(input.len());
+    state.process_interleaved_f32(session, input, &mut out)?;
+    state.flush(session, &mut out)?;
+    out.truncate(input.len());
+    Ok(out)
+}
+
+/// Runs the deterministic `BandSplitColaBackend` COLA STFT baseline over interleaved `f32` PCM,
+/// absorbing `STFT_GROUP_DELAY_FRAMES` lookahead so output aligns frame-for-frame with `input`.
+pub fn separate_interleaved_f32_cola_baseline(
+    input: &[f32],
+    channels: usize,
+    sample_rate: u32,
+) -> Vec<[f32; STEM_COUNT]> {
+    let ch = channels.max(1);
+    let frames = input.len() / ch;
+    let pad_samples = (STFT_GROUP_DELAY_FRAMES + N_FFT) * ch;
+    let mut padded = Vec::with_capacity(input.len() + pad_samples);
+    padded.extend_from_slice(input);
+    padded.resize(input.len() + pad_samples, 0.0);
+    let mut proc = ColaStemProcessor::new(ch, sample_rate, Box::new(BandSplitColaBackend));
+    let mut out = Vec::with_capacity(input.len());
+    proc.process_interleaved_f32(&padded, &mut out);
+    out.truncate(frames * ch);
+    out
+}
+
 /// Streaming guarded overlap-add chunk processor for time-domain 4-stem HTDemucs (`343,980` @ 44.1 kHz).
 ///
 /// - **Guarded OLA (`W = 7.8s, G = 0.5s, C = 1.0s, H = 5.8s`):** discards 0.5 s boundary guards

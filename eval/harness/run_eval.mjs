@@ -32,6 +32,8 @@ const rtSecs = getFlag("--rt-secs", "2");
 const vectorSlots = getFlag("--vector-slots", "2048");
 const skipHwRt = hasFlag("--skip-hw-rt");
 const recordLedger = hasFlag("--record-ledger");
+const smokeSyntheticStems = hasFlag("--smoke-synthetic-stems");
+const stemBackendFlag = getFlag("--stem-backend", null);
 
 const isWin = process.platform === "win32";
 const exeExt = isWin ? ".exe" : "";
@@ -85,6 +87,29 @@ function runRustSystems() {
   return JSON.parse(stdout);
 }
 
+function runRustEvalStems(stemArgs) {
+  const fullArgs = ["--eval-stems-sisdr", ...stemArgs];
+  let stdout;
+  try {
+    if (fs.existsSync(releaseBin)) {
+      stdout = execFileSync(releaseBin, fullArgs, { cwd: root, encoding: "utf8" });
+    } else {
+      stdout = execFileSync(
+        "cargo",
+        ["run", "--release", "--manifest-path", "src-tauri/Cargo.toml", "--", ...fullArgs],
+        { cwd: root, encoding: "utf8" }
+      );
+    }
+  } catch (err) {
+    if (err && typeof err.stdout === "string" && err.stdout.trim().startsWith("{")) {
+      stdout = err.stdout;
+    } else {
+      throw err;
+    }
+  }
+  return JSON.parse(stdout);
+}
+
 // Deterministic 150k-row scroll commit benchmark (JS virtual window slice decode + layout math).
 function benchUi150kScrollCommit(rustPageP99Ms) {
   const rowCount = 150_000;
@@ -117,7 +142,16 @@ function benchUi150kScrollCommit(rustPageP99Ms) {
 }
 
 const sha = gitSha();
+const challengerCfgObj = JSON.parse(fs.readFileSync(path.resolve(root, challengerConfig), "utf8"));
+const stemBackend =
+  stemBackendFlag ??
+  (challengerCfgObj?.stem_backend?.kind === "BandSplitColaBackend" ? "cola" : "onnx");
+
 const rust = runRustSystems();
+const stemEval = runRustEvalStems(["--manifest", manifestPath, "--backend", stemBackend]);
+const stemSmoke = smokeSyntheticStems
+  ? runRustEvalStems(["--smoke-synthetic", "--backend", stemBackend])
+  : null;
 const uiBench = benchUi150kScrollCommit(rust.metrics?.projection_150k_window_p99_ms ?? 999);
 
 // Estimate hot RSS: live harness RSS + projected 150k×24 MDVC hot RAM (230.4 MB) + SQLite/audio/WebView2 budget.
@@ -196,15 +230,24 @@ const guardrails = {
   unity_bypass_sha256_bit_exact: Boolean(rust.guardrails?.unity_bypass_sha256_bit_exact),
 };
 
+const faderCanaryOk =
+  Boolean(rust.canaries?.fader_deflection_0_to_minus0_1db_click_and_comb) &&
+  (stemSmoke ? Boolean(stemSmoke.fader_deflection_onnx_ok) : true);
+
 const canaries = {
   clap_counterfactual_instrument_isolation: false,
   tauri_50k_selection_binary_ipc_burst: Boolean(rust.canaries?.tauri_50k_selection_binary_ipc_burst),
-  fader_deflection_0_to_minus0_1db_click_and_comb: Boolean(rust.canaries?.fader_deflection_0_to_minus0_1db_click_and_comb),
+  fader_deflection_0_to_minus0_1db_click_and_comb: faderCanaryOk,
   unquantized_live_drummer_16bar_phase_track: false,
 };
 
 const guardrailsAllPassed = Object.values(guardrails).every(Boolean);
 const canaryAllPassed = Object.values(canaries).every(Boolean);
+
+const sisdrMetric =
+  stemEval.status === "ok" && typeof stemEval.shipped_streaming_4stem_min_sisdr_db === "number"
+    ? { value: stemEval.shipped_streaming_4stem_min_sisdr_db, status: "measured" }
+    : { value: null, status: stemEval.status ?? "pending_holdout_v1" };
 
 const scorecard = {
   schema_version: "eval-lock-v2",
@@ -228,11 +271,13 @@ const scorecard = {
   primary_metrics: {
     pooled_producer_ndcg_at_10: { value: null, status: "pending_holdout_v1" },
     human_harmonic_phase_precision_at_10: { value: null, status: "pending_holdout_v1" },
-    shipped_streaming_4stem_min_sisdr_db: { value: null, status: "pending_onnx_stem_model_and_holdout_v1" },
+    shipped_streaming_4stem_min_sisdr_db: sisdrMetric,
   },
   merge_eligible: false,
   details: {
     rust_systems: rust.metrics,
+    stem_sisdr_eval: stemEval,
+    ...(stemSmoke ? { stem_onnx_smoke: stemSmoke } : {}),
     ui_150k_scroll_commit: uiBench,
     hot_ram_rss_mb: {
       harness_rss_mb: Number(rssMb.toFixed(2)),
@@ -242,7 +287,7 @@ const scorecard = {
   },
 };
 
-const absOut = path.join(root, outPath);
+const absOut = path.resolve(root, outPath);
 fs.mkdirSync(path.dirname(absOut), { recursive: true });
 fs.writeFileSync(absOut, JSON.stringify(scorecard, null, 2) + "\n", "utf8");
 console.log(JSON.stringify({ scorecard_path: outPath, guardrails_all_passed: guardrailsAllPassed, canary_all_passed: canaryAllPassed, guardrails, canaries }, null, 2));

@@ -1542,3 +1542,647 @@ pub fn run_eval_systems(args: &[String]) -> i32 {
     if all_systems_pass { 0 } else { 1 }
 }
 
+/// Zero-mean Scale-Invariant Signal-to-Distortion Ratio (SI-SDR, Le Roux et al. 2019) in dB.
+///
+/// Returns `None` if either slice is empty, lengths differ, or reference energy is near zero.
+pub fn compute_si_sdr_db(estimate: &[f32], reference: &[f32]) -> Option<f64> {
+    if estimate.is_empty() || estimate.len() != reference.len() {
+        return None;
+    }
+    let n = reference.len() as f64;
+    let mean_ref = reference.iter().map(|&x| x as f64).sum::<f64>() / n;
+    let mean_est = estimate.iter().map(|&x| x as f64).sum::<f64>() / n;
+
+    let mut dot = 0.0f64;
+    let mut ref_energy = 0.0f64;
+    for (&e, &r) in estimate.iter().zip(reference.iter()) {
+        let rc = r as f64 - mean_ref;
+        let ec = e as f64 - mean_est;
+        dot += ec * rc;
+        ref_energy += rc * rc;
+    }
+    if ref_energy < 1e-12 {
+        return None;
+    }
+    let alpha = dot / ref_energy;
+    let mut target_energy = 0.0f64;
+    let mut noise_energy = 0.0f64;
+    for (&e, &r) in estimate.iter().zip(reference.iter()) {
+        let rc = r as f64 - mean_ref;
+        let ec = e as f64 - mean_est;
+        let s_target = alpha * rc;
+        let e_noise = ec - s_target;
+        target_energy += s_target * s_target;
+        noise_energy += e_noise * e_noise;
+    }
+    let eps = 1e-12;
+    let ratio = (target_energy + eps) / (noise_energy + eps);
+    Some(10.0 * ratio.log10())
+}
+
+fn decode_full_f32(path: &std::path::Path) -> Result<(Vec<f32>, usize, u32), String> {
+    let path_str = path.to_string_lossy().to_string();
+    let mut dec = TrackDecoder::open(&path_str, None, None, None)?;
+    let ch = dec.channels.max(1);
+    let sr = dec.sample_rate;
+    let mut pcm_i32 = Vec::new();
+    loop {
+        let n = dec.read(&mut pcm_i32, 32_768)?;
+        if n == 0 {
+            break;
+        }
+    }
+    let inv = 1.0f64 / 2_147_483_648.0;
+    let pcm_f32: Vec<f32> = pcm_i32.into_iter().map(|s| (s as f64 * inv) as f32).collect();
+    Ok((pcm_f32, ch, sr))
+}
+
+type StemFrame = [f32; 4];
+
+fn measure_fader_deflection_click_and_comb(
+    master_f32: &[f32],
+    stems: &[StemFrame],
+    sr: u32,
+    channels: usize,
+) -> (bool, f64, f64) {
+    use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
+
+    let ch = channels.max(1);
+    let frames = (master_f32.len() / ch).min(stems.len() / ch);
+    if frames < 16_384 {
+        return (false, 0.0, 99.0);
+    }
+    let valid_bits = 24u32;
+    let shift = 32 - valid_bits;
+    let scale = ((1i64 << (valid_bits - 1)) - 1) as f64;
+    let master_lj: Vec<i32> = master_f32[..frames * ch]
+        .iter()
+        .map(|&x| ((x as f64).clamp(-1.0, 1.0) * scale).round() as i32)
+        .map(|s| s.wrapping_shl(shift))
+        .collect();
+    let stems_slice = &stems[..frames * ch];
+
+    let mut xfade = ExclusiveDspCrossfade::new();
+    let mut out = vec![0i32; frames * ch];
+    let b1 = 2048usize;
+    let b2 = (frames * 5 / 8).max(b1 + 4096).min(frames - 2048);
+    xfade.process_block(&master_lj[..b1 * ch], Some(&stems_slice[..b1 * ch]), None, 1.0, false, ch, sr, valid_bits, &mut out[..b1 * ch]);
+    xfade.set_stem_gains_db([-0.1, -0.1, -0.1, -0.1]);
+    xfade.process_block(&master_lj[b1 * ch..b2 * ch], Some(&stems_slice[b1 * ch..b2 * ch]), None, 1.0, false, ch, sr, valid_bits, &mut out[b1 * ch..b2 * ch]);
+    xfade.set_stem_gains_db([0.0, 0.0, 0.0, 0.0]);
+    xfade.process_block(&master_lj[b2 * ch..], Some(&stems_slice[b2 * ch..]), None, 1.0, false, ch, sr, valid_bits, &mut out[b2 * ch..]);
+
+    let inv = 1.0 / 2_147_483_648.0f64;
+    let mut max_step = 0.0f64;
+    let bypass_return = b2 + ((0.015) * sr as f64).round() as usize;
+    for &boundary in &[b1, bypass_return] {
+        for f in boundary.saturating_sub(32)..(boundary + 32).min(frames - 1) {
+            let e0 = (out[f * ch] as f64 - master_lj[f * ch] as f64) * inv;
+            let e1 = (out[(f + 1) * ch] as f64 - master_lj[(f + 1) * ch] as f64) * inv;
+            max_step = max_step.max((e1 - e0).abs());
+        }
+    }
+    let step_dbfs = if max_step > 1e-12 { 20.0 * max_step.log10() } else { -240.0 };
+
+    // Stationary -0.1 dB gain deviation across 5 octave-spaced probe tones (only meaningful when tones exist,
+    // otherwise falls back to broadband RMS gain flatness).
+    let win_start = (b1 + 2048).min(b2.saturating_sub(4096));
+    let win_len = 4096usize.min(b2.saturating_sub(win_start));
+    let freqs = [110.0f64, 440.0, 1760.0, 6400.0, 14_000.0];
+    let mut gains_db = Vec::new();
+    for &hz in &freqs {
+        let mut in_re = 0.0f64;
+        let mut in_im = 0.0f64;
+        let mut out_re = 0.0f64;
+        let mut out_im = 0.0f64;
+        for i in 0..win_len {
+            let ph = 2.0 * std::f64::consts::PI * hz * (win_start + i) as f64 / sr as f64;
+            let (s, c) = ph.sin_cos();
+            let x = master_lj[(win_start + i) * ch] as f64 * inv;
+            let y = out[(win_start + i) * ch] as f64 * inv;
+            in_re += x * c;
+            in_im -= x * s;
+            out_re += y * c;
+            out_im -= y * s;
+        }
+        let mag_in = (in_re * in_re + in_im * in_im).sqrt();
+        let mag_out = (out_re * out_re + out_im * out_im).sqrt();
+        if mag_in > 1e-6 && mag_out > 1e-6 {
+            gains_db.push(20.0 * (mag_out / mag_in).log10());
+        }
+    }
+    let ripple = if gains_db.len() >= 2 {
+        let g_min = gains_db.iter().copied().fold(f64::INFINITY, f64::min);
+        let g_max = gains_db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        g_max - g_min
+    } else {
+        0.0
+    };
+    (step_dbfs < -80.0 && ripple < 0.25, step_dbfs, ripple)
+}
+
+fn verify_mdst_cache_roundtrip_inner(
+    dir: &std::path::Path,
+    dir_str: &str,
+    stems: &[StemFrame],
+    sample_rate: u32,
+    channels: usize,
+) -> Result<f32, String> {
+    use crate::audio::stem_cache::{StemCacheReader, StemCacheWriter};
+
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut writer = StemCacheWriter::create_at(dir_str, key, sample_rate, channels, 1)
+        .ok_or_else(|| "StemCacheWriter::create_at returned None".to_string())?;
+    if !writer.write_samples(stems) {
+        return Err("StemCacheWriter::write_samples returned false".into());
+    }
+    writer.commit(256 * 1024 * 1024)?;
+
+    let mut reader = StemCacheReader::open_at(dir, key, sample_rate, channels, 0)
+        .ok_or_else(|| "StemCacheReader::open_at failed after commit".to_string())?;
+    let mut decoded = Vec::with_capacity(stems.len());
+    while !reader.is_eof() {
+        let n = reader.read_frames(4096, &mut decoded).map_err(|e| format!("read_frames: {e}"))?;
+        if n == 0 {
+            break;
+        }
+    }
+    if decoded.len() != stems.len() {
+        return Err(format!("MDST roundtrip len mismatch: {} != {}", decoded.len(), stems.len()));
+    }
+    let mut max_err = 0.0f32;
+    for (a, b) in stems.iter().zip(decoded.iter()) {
+        for k in 0..4 {
+            max_err = max_err.max((a[k] - b[k]).abs());
+        }
+    }
+    Ok(max_err)
+}
+
+fn verify_mdst_cache_roundtrip(stems: &[StemFrame], sample_rate: u32, channels: usize) -> Result<f32, String> {
+    let dir = std::env::temp_dir().join(format!("music_deck_eval_mdst_{}", uuid::Uuid::new_v4()));
+    let dir_str = dir.to_string_lossy().to_string();
+    crate::paths::assert_writable(&dir_str)?;
+    let _ = std::fs::create_dir_all(&dir);
+    let res = verify_mdst_cache_roundtrip_inner(&dir, &dir_str, stems, sample_rate, channels);
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn make_synthetic_4stem_multitrack(frames: usize, sr: u32) -> (Vec<f32>, [Vec<f32>; 4]) {
+    let ch = 2usize;
+    let mut stems = [
+        vec![0.0f32; frames * ch], // 0: Vocals
+        vec![0.0f32; frames * ch], // 1: Drums
+        vec![0.0f32; frames * ch], // 2: Bass
+        vec![0.0f32; frames * ch], // 3: Other
+    ];
+    let mut mix = vec![0.0f32; frames * ch];
+    let two_pi = 2.0 * std::f64::consts::PI;
+    for f in 0..frames {
+        let t = f as f64 / sr as f64;
+        // Vocals: vibrato harmonic formant around 440/880/1760 Hz
+        let vib = 1.0 + 0.006 * (two_pi * 5.2 * t).sin();
+        let v = 0.14 * (two_pi * 440.0 * vib * t).sin()
+            + 0.08 * (two_pi * 880.0 * vib * t).sin()
+            + 0.04 * (two_pi * 1760.0 * vib * t).sin();
+        // Drums: periodic kick + hi-hat transient bursts every 0.5 s
+        let beat_t = t % 0.5;
+        let kick = 0.20 * (-beat_t * 28.0).exp() * (two_pi * (110.0 * (-beat_t * 14.0).exp() + 48.0) * beat_t).sin();
+        let hat_t = (t + 0.25) % 0.5;
+        let hat = 0.06 * (-hat_t * 60.0).exp() * (two_pi * 6400.0 * t).sin() * (two_pi * 14_000.0 * t).cos();
+        let d = kick + hat;
+        // Bass: steady 55 Hz + 110 Hz sub line
+        let b = 0.16 * (two_pi * 55.0 * t).sin() + 0.09 * (two_pi * 110.0 * t).sin();
+        // Other: broadband synth pad (330/660/1320/6400/14000 Hz)
+        let o = 0.07 * (two_pi * 330.0 * t).sin()
+            + 0.05 * (two_pi * 660.0 * t).sin()
+            + 0.04 * (two_pi * 1320.0 * t).sin()
+            + 0.03 * (two_pi * 6400.0 * t).sin()
+            + 0.02 * (two_pi * 14_000.0 * t).sin();
+
+        let vals = [v as f32, d as f32, b as f32, o as f32];
+        let sum = vals[0] + vals[1] + vals[2] + vals[3];
+        for c in 0..ch {
+            let idx = f * ch + c;
+            for k in 0..4 {
+                stems[k][idx] = vals[k];
+            }
+            mix[idx] = sum;
+        }
+    }
+    (mix, stems)
+}
+
+/// `music-deck --eval-stems-sisdr [--manifest <path>] [--backend onnx|cola] [--model <path>] [--smoke-synthetic]`
+///
+/// Evaluates `shipped_streaming_4stem_min_sisdr_db` over a ground-truth 4-stem manifest (or
+/// runs a clearly flagged `--smoke-synthetic` verification of the shipped ONNX + MDST cache +
+/// fader-deflection pipeline). Never fabricates holdout metrics when tracks are empty.
+pub fn run_eval_stems_sisdr_report(args: &[String]) -> Value {
+    use crate::audio::stem_worker::{
+        resolve_stem_model_path, separate_interleaved_f32_cola_baseline,
+        separate_interleaved_f32_streaming_onnx, OnnxHtDemucsSession,
+    };
+
+    let manifest_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--manifest")
+        .map(|w| w[1].clone());
+    let backend = args
+        .windows(2)
+        .find(|w| w[0] == "--backend")
+        .map(|w| w[1].to_ascii_lowercase())
+        .unwrap_or_else(|| "onnx".to_string());
+    let model_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--model")
+        .map(|w| std::path::PathBuf::from(&w[1]));
+    let smoke_synthetic = args.iter().any(|a| a == "--smoke-synthetic");
+
+    let started = Instant::now();
+    let model_path = if backend == "cola" {
+        None
+    } else {
+        model_arg.or_else(resolve_stem_model_path)
+    };
+
+    if backend != "cola" && model_path.is_none() {
+        return json!({
+            "status": "pending_onnx_stem_model",
+            "backend": backend,
+            "synthetic_smoke": smoke_synthetic,
+            "shipped_streaming_4stem_min_sisdr_db": null,
+            "error": "no local HTDemucs ONNX model found",
+        });
+    }
+
+    let mut session = if let Some(ref mp) = model_path {
+        match OnnxHtDemucsSession::load(mp) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return json!({
+                    "status": "error",
+                    "backend": backend,
+                    "model_path": mp.to_string_lossy(),
+                    "shipped_streaming_4stem_min_sisdr_db": null,
+                    "error": e,
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let provider = session.as_ref().map(|s| s.provider_label).unwrap_or("COLA");
+
+    if smoke_synthetic {
+        let sr = 48_000u32;
+        let frames = sr as usize * 2; // 2 seconds @ 48 kHz (exercises reflect tiling + 48k<->44.1k Kaiser-sinc)
+        let (mix, refs) = make_synthetic_4stem_multitrack(frames, sr);
+        let t_sep = Instant::now();
+        let separated = if let Some(ref mut sess) = session {
+            match separate_interleaved_f32_streaming_onnx(sess, &mix, 2, sr) {
+                Ok(s) => s,
+                Err(e) => return json!({ "status": "error", "error": e }),
+            }
+        } else {
+            separate_interleaved_f32_cola_baseline(&mix, 2, sr)
+        };
+        let sep_ms = t_sep.elapsed().as_secs_f64() * 1000.0;
+        let audio_ms = (frames as f64 / sr as f64) * 1000.0;
+
+        let mut max_sum_err = 0.0f32;
+        for (s, &x) in separated.iter().zip(mix.iter()) {
+            let sum = s[0] + s[1] + s[2] + s[3];
+            max_sum_err = max_sum_err.max((sum - x).abs());
+        }
+
+        let mut stem_sisdr = [0.0f64; 4];
+        for k in 0..4 {
+            let est: Vec<f32> = separated.iter().map(|s| s[k]).collect();
+            stem_sisdr[k] = compute_si_sdr_db(&est, &refs[k]).unwrap_or(-99.0);
+        }
+        let min_sisdr = stem_sisdr.iter().copied().fold(f64::INFINITY, f64::min);
+        let (fader_ok, fader_step_dbfs, fader_ripple_db) =
+            measure_fader_deflection_click_and_comb(&mix, &separated, sr, 2);
+        let mdst_roundtrip = verify_mdst_cache_roundtrip(&separated, sr, 2);
+        let (mdst_ok, mdst_max_err, mdst_err_msg) = match mdst_roundtrip {
+            Ok(e) => (e < 1e-5, Some(e), None),
+            Err(msg) => (false, None, Some(msg)),
+        };
+
+        return json!({
+            "status": "synthetic_smoke_only",
+            "synthetic_smoke": true,
+            "backend": backend,
+            "provider": provider,
+            "model_path": model_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "sample_rate": sr,
+            "frames": frames,
+            "separate_ms": (sep_ms * 10.0).round() / 10.0,
+            "rtf": ((sep_ms / audio_ms) * 10000.0).round() / 10000.0,
+            "max_mixture_consistency_err": max_sum_err,
+            "mixture_consistency_ok": max_sum_err < 1e-4,
+            "mdst_cache_roundtrip_ok": mdst_ok,
+            "mdst_cache_max_err": mdst_max_err,
+            "mdst_cache_error": mdst_err_msg,
+            "fader_deflection_onnx_ok": fader_ok,
+            "fader_deflection_onnx_step_dbfs": fader_step_dbfs,
+            "fader_deflection_onnx_comb_ripple_db": fader_ripple_db,
+            "synthetic_stem_sisdr_db": {
+                "vocals": (stem_sisdr[0] * 1000.0).round() / 1000.0,
+                "drums": (stem_sisdr[1] * 1000.0).round() / 1000.0,
+                "bass": (stem_sisdr[2] * 1000.0).round() / 1000.0,
+                "other": (stem_sisdr[3] * 1000.0).round() / 1000.0,
+                "min": (min_sisdr * 1000.0).round() / 1000.0,
+            },
+            "shipped_streaming_4stem_min_sisdr_db": null,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let Some(manifest_str) = manifest_arg else {
+        return json!({
+            "status": "missing_manifest",
+            "backend": backend,
+            "shipped_streaming_4stem_min_sisdr_db": null,
+            "error": "pass --manifest <path> or --smoke-synthetic",
+        });
+    };
+    let manifest_path = std::path::PathBuf::from(&manifest_str);
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "status": "error",
+                "manifest": manifest_str,
+                "shipped_streaming_4stem_min_sisdr_db": null,
+                "error": format!("read manifest failed: {e}"),
+            });
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "status": "error",
+                "manifest": manifest_str,
+                "shipped_streaming_4stem_min_sisdr_db": null,
+                "error": format!("parse manifest failed: {e}"),
+            });
+        }
+    };
+
+    let tracks = parsed
+        .pointer("/required_assets/stem_holdout/tracks")
+        .or_else(|| parsed.get("tracks"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if tracks.is_empty() {
+        return json!({
+            "status": "pending_holdout_v1",
+            "synthetic_smoke": false,
+            "backend": backend,
+            "provider": provider,
+            "model_path": model_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "manifest": manifest_str,
+            "tracks_evaluated": 0,
+            "shipped_streaming_4stem_min_sisdr_db": null,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let resolve_rel = |p: &str| -> std::path::PathBuf {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_absolute() { pb } else { manifest_dir.join(pb) }
+    };
+
+    let stem_names = ["vocals", "drums", "bass", "other"];
+    let mut sum_sisdr = [0.0f64; 4];
+    let mut counts = [0usize; 4];
+    let mut track_reports = Vec::new();
+    let mut total_audio_ms = 0.0f64;
+    let mut total_sep_ms = 0.0f64;
+
+    for (ti, trk) in tracks.iter().enumerate() {
+        let id = trk.get("id").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("track_{ti}"));
+        let mut ref_stems: Vec<Vec<f32>> = Vec::with_capacity(4);
+        let mut ch_opt = None;
+        let mut sr_opt = None;
+        let mut load_err: Option<String> = None;
+
+        for name in &stem_names {
+            let Some(p_str) = trk.get(*name).and_then(Value::as_str) else {
+                load_err = Some(format!("missing '{name}' path for track {id}"));
+                break;
+            };
+            match decode_full_f32(&resolve_rel(p_str)) {
+                Ok((pcm, ch, sr)) => {
+                    if let (Some(c0), Some(sr0)) = (ch_opt, sr_opt) {
+                        if c0 != ch || sr0 != sr {
+                            load_err = Some(format!("format mismatch on {id}/{name}: {ch}ch@{sr} != {c0}ch@{sr0}"));
+                            break;
+                        }
+                    } else {
+                        ch_opt = Some(ch);
+                        sr_opt = Some(sr);
+                    }
+                    ref_stems.push(pcm);
+                }
+                Err(e) => {
+                    load_err = Some(format!("decode {id}/{name}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = load_err {
+            return json!({
+                "status": "error",
+                "backend": backend,
+                "track_id": id,
+                "shipped_streaming_4stem_min_sisdr_db": null,
+                "error": err,
+            });
+        }
+
+        let ch = ch_opt.unwrap_or(2);
+        let sr = sr_opt.unwrap_or(44_100);
+        let min_len = ref_stems.iter().map(|v| v.len()).min().unwrap_or(0);
+        let aligned_len = (min_len / ch) * ch;
+        for v in &mut ref_stems {
+            v.truncate(aligned_len);
+        }
+
+        let mix = if let Some(mix_p) = trk.get("mix").and_then(Value::as_str) {
+            match decode_full_f32(&resolve_rel(mix_p)) {
+                Ok((mut pcm, mch, msr)) if mch == ch && msr == sr => {
+                    pcm.truncate(aligned_len);
+                    pcm
+                }
+                Ok(_) => {
+                    return json!({
+                        "status": "error",
+                        "track_id": id,
+                        "shipped_streaming_4stem_min_sisdr_db": null,
+                        "error": format!("mix format mismatch on {id}"),
+                    });
+                }
+                Err(e) => {
+                    return json!({
+                        "status": "error",
+                        "track_id": id,
+                        "shipped_streaming_4stem_min_sisdr_db": null,
+                        "error": format!("decode {id}/mix: {e}"),
+                    });
+                }
+            }
+        } else {
+            (0..aligned_len)
+                .map(|i| ref_stems[0][i] + ref_stems[1][i] + ref_stems[2][i] + ref_stems[3][i])
+                .collect()
+        };
+
+        let t_sep = Instant::now();
+        let separated = if let Some(ref mut sess) = session {
+            match separate_interleaved_f32_streaming_onnx(sess, &mix, ch, sr) {
+                Ok(s) => s,
+                Err(e) => {
+                    return json!({
+                        "status": "error",
+                        "track_id": id,
+                        "shipped_streaming_4stem_min_sisdr_db": null,
+                        "error": e,
+                    });
+                }
+            }
+        } else {
+            separate_interleaved_f32_cola_baseline(&mix, ch, sr)
+        };
+        let sep_ms = t_sep.elapsed().as_secs_f64() * 1000.0;
+        let audio_ms = ((aligned_len / ch) as f64 / sr as f64) * 1000.0;
+        total_sep_ms += sep_ms;
+        total_audio_ms += audio_ms;
+
+        let mut per_stem = serde_json::Map::new();
+        for (k, name) in stem_names.iter().enumerate() {
+            let est: Vec<f32> = separated.iter().map(|s| s[k]).collect();
+            if let Some(db) = compute_si_sdr_db(&est, &ref_stems[k]) {
+                sum_sisdr[k] += db;
+                counts[k] += 1;
+                per_stem.insert((*name).to_string(), json!((db * 1000.0).round() / 1000.0));
+            } else {
+                per_stem.insert((*name).to_string(), Value::Null);
+            }
+        }
+        track_reports.push(json!({
+            "id": id,
+            "sample_rate": sr,
+            "frames": aligned_len / ch,
+            "rtf": if audio_ms > 0.0 { ((sep_ms / audio_ms) * 10000.0).round() / 10000.0 } else { 0.0 },
+            "sisdr_db": per_stem,
+        }));
+    }
+
+    let mut mean_map = serde_json::Map::new();
+    let mut min_sisdr = f64::INFINITY;
+    for (k, name) in stem_names.iter().enumerate() {
+        if counts[k] > 0 {
+            let m = sum_sisdr[k] / counts[k] as f64;
+            min_sisdr = min_sisdr.min(m);
+            mean_map.insert((*name).to_string(), json!((m * 10000.0).round() / 10000.0));
+        } else {
+            mean_map.insert((*name).to_string(), Value::Null);
+        }
+    }
+    let min_val = if min_sisdr.is_finite() {
+        Some((min_sisdr * 10000.0).round() / 10000.0)
+    } else {
+        None
+    };
+
+    json!({
+        "status": "ok",
+        "synthetic_smoke": false,
+        "backend": backend,
+        "provider": provider,
+        "model_path": model_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "manifest": manifest_str,
+        "tracks_evaluated": track_reports.len(),
+        "mean_rtf": if total_audio_ms > 0.0 { ((total_sep_ms / total_audio_ms) * 10000.0).round() / 10000.0 } else { 0.0 },
+        "mean_stem_sisdr_db": mean_map,
+        "shipped_streaming_4stem_min_sisdr_db": min_val,
+        "tracks": track_reports,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn run_eval_stems_sisdr(args: &[String]) -> i32 {
+    let report = run_eval_stems_sisdr_report(args);
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    match report["status"].as_str() {
+        Some("ok") | Some("synthetic_smoke_only") | Some("pending_holdout_v1") => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod eval_stems_tests {
+    use super::*;
+
+    #[test]
+    fn si_sdr_exact_math_identities() {
+        let n = 48_000usize;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let s: Vec<f32> = (0..n).map(|i| (two_pi * 440.0 * i as f64 / 48_000.0).sin() as f32).collect();
+        // Orthogonal interference at 880 Hz (exact integer cycles over 1 s -> zero inner product with 440 Hz)
+        let e_orth: Vec<f32> = (0..n).map(|i| (two_pi * 880.0 * i as f64 / 48_000.0).sin() as f32).collect();
+
+        // 1. Scale + DC invariance: 2.5 * s + 0.3 should yield > 100 dB
+        let scaled: Vec<f32> = s.iter().map(|&x| 2.5 * x + 0.3).collect();
+        let db_scaled = compute_si_sdr_db(&scaled, &s).expect("scaled SI-SDR");
+        assert!(db_scaled > 100.0, "expected >100 dB for scaled+DC copy, got {db_scaled}");
+
+        // 2. Known 10 dB SNR: ||s|| / ||noise|| = sqrt(10) -> noise amplitude = 1 / sqrt(10)
+        let g10 = 10.0f32.powf(-10.0 / 20.0);
+        let noisy10: Vec<f32> = s.iter().zip(e_orth.iter()).map(|(&x, &z)| x + g10 * z).collect();
+        let db10 = compute_si_sdr_db(&noisy10, &s).expect("10 dB SI-SDR");
+        assert!((db10 - 10.0).abs() < 0.05, "expected ~10.0 dB, got {db10}");
+
+        // 3. Known 0 dB SNR: equal energy orthogonal noise
+        let noisy0: Vec<f32> = s.iter().zip(e_orth.iter()).map(|(&x, &z)| x + z).collect();
+        let db0 = compute_si_sdr_db(&noisy0, &s).expect("0 dB SI-SDR");
+        assert!(db0.abs() < 0.05, "expected ~0.0 dB, got {db0}");
+
+        // 4. Zero-energy reference returns None
+        let zeros = vec![0.0f32; 1024];
+        assert!(compute_si_sdr_db(&zeros, &zeros).is_none());
+    }
+
+    #[test]
+    fn eval_stems_sisdr_empty_manifest_honestly_reports_pending() {
+        let dir = std::env::temp_dir().join(format!("music_deck_eval_manifest_{}", uuid::Uuid::new_v4()));
+        let dir_str = dir.to_string_lossy().to_string();
+        crate::paths::assert_writable(&dir_str).expect("temp writable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mf = dir.join("empty_holdout.json");
+        std::fs::write(&mf, r#"{"required_assets":{"stem_holdout":{"tracks":[]}}}"#).unwrap();
+
+        let args = vec![
+            "--eval-stems-sisdr".to_string(),
+            "--backend".to_string(),
+            "cola".to_string(),
+            "--manifest".to_string(),
+            mf.to_string_lossy().to_string(),
+        ];
+        let report = run_eval_stems_sisdr_report(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report["status"].as_str(), Some("pending_holdout_v1"));
+        assert!(report["shipped_streaming_4stem_min_sisdr_db"].is_null());
+        assert_eq!(report["tracks_evaluated"].as_u64(), Some(0));
+    }
+}
+

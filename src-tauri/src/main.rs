@@ -81,6 +81,12 @@ fn main() {
         let code = verify::run_eval_systems(&cli_args);
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--eval-stems-sisdr") {
+        attach_parent_console();
+        let cli_args: Vec<String> = std::env::args().skip(1).collect();
+        let code = verify::run_eval_stems_sisdr(&cli_args);
+        std::process::exit(code);
+    }
     if std::env::args().any(|a| a == "--build-sidecar") {
         attach_parent_console();
         let cli_args: Vec<String> = std::env::args().skip(1).collect();
