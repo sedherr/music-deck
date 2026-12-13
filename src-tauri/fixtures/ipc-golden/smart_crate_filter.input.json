@@ -1,0 +1,43 @@
+{
+  "full": {
+    "parsed": {
+      "album": "Waveform Transmission",
+      "artist": "Jeff Mills",
+      "camelot_key": "8A",
+      "genre": "Techno",
+      "max_bpm": 132.0,
+      "max_delta_camelot": 1,
+      "min_bpm": 124.0,
+      "min_rating": 4.5,
+      "scene": "Berlin",
+      "unplayed_only": true
+    },
+    "send": {
+      "album": "Waveform Transmission",
+      "artist": "Jeff Mills",
+      "camelot_key": "8A",
+      "genre": "Techno",
+      "max_bpm": 132.0,
+      "max_delta_camelot": 1,
+      "min_bpm": 124.0,
+      "min_rating": 4.5,
+      "scene": "Berlin",
+      "unplayed_only": true
+    }
+  },
+  "min": {
+    "parsed": {
+      "album": null,
+      "artist": null,
+      "camelot_key": null,
+      "genre": null,
+      "max_bpm": null,
+      "max_delta_camelot": null,
+      "min_bpm": null,
+      "min_rating": null,
+      "scene": null,
+      "unplayed_only": false
+    },
+    "send": {}
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "full": {
+    "hot_ram_bytes": 251000000,
+    "loaded": true,
+    "mapped_tracks": 149820,
+    "num_slots": 150000,
+    "num_vecs": 3600000
+  },
+  "min": {
+    "hot_ram_bytes": 0,
+    "loaded": false,
+    "mapped_tracks": 0,
+    "num_slots": 0,
+    "num_vecs": 0
+  }
+}

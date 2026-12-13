@@ -22,9 +22,11 @@ use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, PlaylistDetail, PlaylistMutationOp, PlaylistMutationResult, PlaylistSummary};
 use crate::db::projection::{self, BulkSelectionSummary, LibraryProjection, ProjectionMeta, ProjectionQuery};
 use crate::db::taste::{self, TasteProfile};
+use crate::db::taste_head::MdthTasteHead;
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
+use crate::db::vector_sidecar::MdvcIndex;
 use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
-use crate::paths::{catalog_db, telemetry_db};
+use crate::paths::{catalog_db, index_root, telemetry_db};
 use crate::scout::{self, PreviewResolved, RabbitHoleInput, ScoutRefreshInput, ScoutSnapshot};
 use crate::shell_menu::{self, ShellIngress, ShellMenuStatus, ShellOpenPayload};
 
@@ -44,6 +46,8 @@ pub struct AppState {
     pub radio_intent_gen: AtomicU64,
     pub active_move: Mutex<Option<(String, Arc<AtomicBool>)>>,
     pub projection: Mutex<LibraryProjection>,
+    pub vector_sidecar: Mutex<Option<Arc<MdvcIndex>>>,
+    pub taste_head: Mutex<Option<MdthTasteHead>>,
 }
 
 impl AppState {
@@ -62,6 +66,8 @@ impl AppState {
             radio_intent_gen: AtomicU64::new(0),
             active_move: Mutex::new(None),
             projection: Mutex::new(LibraryProjection::default()),
+            vector_sidecar: Mutex::new(None),
+            taste_head: Mutex::new(None),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -70,6 +76,49 @@ impl AppState {
             st.push_log("telemetry", &e);
         }
         st
+    }
+
+    /// Lazily loads `vectors_v1.bin` (read-only in `index_root`) and `taste_head_v1.bin`
+    /// (writable app data dir next to `telemetry.sqlite`) when present on disk.
+    pub fn get_or_load_vector_sidecar(&self) -> Option<Arc<MdvcIndex>> {
+        if let Ok(guard) = self.vector_sidecar.lock() {
+            if let Some(ref idx) = *guard {
+                return Some(idx.clone());
+            }
+        }
+        let sidecar_path = std::path::PathBuf::from(index_root()).join("vectors_v1.bin");
+        if !sidecar_path.is_file() {
+            return None;
+        }
+        match MdvcIndex::open(&sidecar_path) {
+            Ok(idx) => {
+                let arc = Arc::new(idx);
+                if let Ok(mut proj) = self.projection.lock() {
+                    proj.bind_sidecar_ids(arc.slot_ids().to_vec());
+                }
+                if let Ok(mut guard) = self.vector_sidecar.lock() {
+                    *guard = Some(arc.clone());
+                }
+                // Load optional taste head bound to the same encoder.
+                let th_path = std::path::PathBuf::from(telemetry_db())
+                    .parent()
+                    .map(|p| p.join("taste_head_v1.bin"));
+                if let Some(p) = th_path.filter(|p| p.is_file()) {
+                    if let Ok(head) = MdthTasteHead::load(&p) {
+                        if head.encoder_id_blake3 == arc.encoder_id_blake3() {
+                            if let Ok(mut th_guard) = self.taste_head.lock() {
+                                *th_guard = Some(head);
+                            }
+                        }
+                    }
+                }
+                Some(arc)
+            }
+            Err(e) => {
+                self.push_log("sidecar", &e);
+                None
+            }
+        }
     }
 
     pub fn next_radio_intent(&self) -> u64 {
@@ -246,6 +295,10 @@ impl LogEntry {
 }
 
 fn playable(t: &Track, omakase_session: Option<String>) -> PlayableTrack {
+    playable_with_mode(t, omakase_session, None)
+}
+
+fn playable_with_mode(t: &Track, omakase_session: Option<String>, listen_mode: Option<String>) -> PlayableTrack {
     PlayableTrack {
         id: t.id.clone(),
         path: t.path.clone(),
@@ -258,6 +311,7 @@ fn playable(t: &Track, omakase_session: Option<String>) -> PlayableTrack {
         rg_peak: t.rg_track_peak,
         catalog_bit_depth: t.bit_depth.map(|b| b as u32),
         omakase_session,
+        listen_mode,
     }
 }
 

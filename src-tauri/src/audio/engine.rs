@@ -55,6 +55,7 @@ pub struct PlayableTrack {
     pub rg_peak: Option<f64>,
     pub catalog_bit_depth: Option<u32>,
     pub omakase_session: Option<String>,
+    pub listen_mode: Option<String>,
 }
 
 pub enum EngineCmd {
@@ -124,10 +125,18 @@ pub enum EngineEvent {
         title: Option<String>,
         artist: Option<String>,
         output_mode: String,
+        listen_mode: Option<String>,
         omakase_session: Option<String>,
         varispeed_ratio: f64,
     },
-    TrackEnded { playback_seq: u64, track_id: String, listened_ms: u64, duration_ms: u64, completed: bool },
+    TrackEnded {
+        playback_seq: u64,
+        track_id: String,
+        listened_ms: u64,
+        duration_ms: u64,
+        completed: bool,
+        seek_count: u32,
+    },
     Spectrum(Vec<f32>),
     RadioState(RadioStatePayload),
     RadioNeedReplenish {
@@ -315,6 +324,7 @@ struct Current {
     stream: DecodeStream,
     cursor_frames: u64,
     listened_frames: u64,
+    seek_count: u32,
 }
 
 struct PreviewVoice {
@@ -830,6 +840,7 @@ impl Engine {
         stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
         cur.stream = stream;
         cur.cursor_frames = frame;
+        cur.seek_count = cur.seek_count.saturating_add(1);
         self.src.clear();
         self.src_off = 0;
         self.rfrac = 0.0;
@@ -866,6 +877,7 @@ impl Engine {
             stream,
             cursor_frames: 0,
             listened_frames: 0,
+            seek_count: 0,
         });
         self.reconfigure_output(false)?;
         if let Some(o) = self.out.as_mut() {
@@ -886,6 +898,7 @@ impl Engine {
             title: Some(cur.track.title.clone()),
             artist: Some(cur.track.artist.clone()),
             output_mode: self.mode_label(),
+            listen_mode: cur.track.listen_mode.clone(),
             omakase_session: cur.track.omakase_session.clone(),
             varispeed_ratio: 1.0 + self.pitch as f64 / 100.0,
         });
@@ -901,6 +914,7 @@ impl Engine {
                 listened_ms: cur.listened_frames * 1000 / sr,
                 duration_ms: cur.meta.total_frames.map(|f| f * 1000 / sr).unwrap_or(0),
                 completed,
+                seek_count: cur.seek_count,
             });
         }
     }
@@ -1136,6 +1150,7 @@ impl Engine {
             stream,
             cursor_frames: 0,
             listened_frames: 0,
+            seek_count: 0,
         });
         self.announce_started();
         self.publish_status();
@@ -1255,6 +1270,7 @@ impl Engine {
                     listened_ms: l_ms,
                     duration_ms: d_ms,
                     completed: true,
+                    seek_count: 0,
                 });
                 let next_radio_info = self.radio_bus.as_ref().and_then(|bus| {
                     let active_voice = if bus.active_deck == 'B' { &bus.deck_b } else { &bus.deck_a };
@@ -1282,6 +1298,7 @@ impl Engine {
                         title: Some(title),
                         artist: Some(artist),
                         output_mode: "32f DJ".into(),
+                        listen_mode: Some("pirate_radio".into()),
                         omakase_session: None,
                         varispeed_ratio: ratio,
                     });
@@ -1408,6 +1425,7 @@ impl Engine {
                 title: Some(a.meta.title.clone()),
                 artist: Some(a.meta.artist.clone()),
                 output_mode: "32f DJ".into(),
+                listen_mode: Some("pirate_radio".into()),
                 omakase_session: None,
                 varispeed_ratio: bus.deck_a.ratio(),
             });
@@ -1519,6 +1537,7 @@ impl Engine {
                     listened_ms,
                     duration_ms: t.duration_ms,
                     completed: false,
+                    seek_count: 0,
                 });
             }
         }
@@ -2448,6 +2467,7 @@ mod tests {
             cue_end: None,
             catalog_bit_depth: None,
             omakase_session: None,
+            listen_mode: None,
             rg_gain_db: None,
             rg_peak: None,
         };

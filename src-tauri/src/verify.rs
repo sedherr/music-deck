@@ -587,6 +587,7 @@ fn gate_s3_hover_preview_zero_wasapi_conflict() -> Value {
         rg_peak: t.rg_track_peak,
         catalog_bit_depth: t.bit_depth.map(|b| b as u32),
         omakase_session: None,
+        listen_mode: Some("verify".into()),
     };
 
     let (evt_tx, _evt_rx) = std::sync::mpsc::channel();

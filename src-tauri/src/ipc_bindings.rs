@@ -31,6 +31,10 @@ fn export_all(out_dir: &Path) {
         crate::db::projection::ProjectionQuery,
         crate::db::projection::ProjectionMeta,
         crate::db::projection::BulkSelectionSummary,
+        crate::db::smart_crate::SmartCrateFilter,
+        crate::db::taste_head::ProvenanceChip,
+        crate::db::taste_head::TasteHeadStatus,
+        crate::db::taste_head::LocalSidecarStatus,
         crate::db::playlists::PlaylistMutationOp,        // tag = "op", input optionals
         crate::file_ops::MovePreviewItem,                // skip_serializing_if -> optional
         crate::commands::MoveExecuteResponse,            // flatten

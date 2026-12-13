@@ -46,6 +46,8 @@ url = "2"
 # Secret Service). Never stored in config.json.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
+roaring = "0.10"
+half = "2"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"

@@ -182,6 +182,7 @@ pub fn play_local_pack_audio(
         rg_peak: None,
         catalog_bit_depth: Some(16),
         omakase_session: None,
+        listen_mode: Some("audition_clip".into()),
     };
     state.engine.send(EngineCmd::Load { track, autoplay: true })
 }

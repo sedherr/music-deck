@@ -356,8 +356,16 @@ export const api = {
   loadWaveformPeaks: (trackId: string) => backend.call("load_waveform_peaks", { trackId }),
   diagnostics: () => backend.call("get_diagnostics"),
 
-  playTrack: (trackId: string, opts: { autoplay?: boolean; omakaseSession?: string } = {}) =>
-    backend.call("play_track", { trackId, autoplay: opts.autoplay ?? true, omakaseSession: opts.omakaseSession ?? null }),
+  playTrack: (
+    trackId: string,
+    opts: { autoplay?: boolean; omakaseSession?: string; listenMode?: string } = {},
+  ) =>
+    backend.call("play_track", {
+      trackId,
+      autoplay: opts.autoplay ?? true,
+      omakaseSession: opts.omakaseSession ?? null,
+      listenMode: opts.listenMode ?? null,
+    }),
   queueNext: (trackId: string | null) => backend.call("queue_next", { trackId }),
   transport: (action: "play" | "pause" | "toggle" | "stop") => backend.call("transport", { action }),
   seek: (positionMs: number) => backend.call("seek", { positionMs: Math.max(0, Math.round(positionMs)) }),

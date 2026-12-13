@@ -1,0 +1,12 @@
+{
+  "full": {
+    "kind": "pole",
+    "label": "Taste Pole #1",
+    "weight": 0.7200000286102295
+  },
+  "min": {
+    "kind": "",
+    "label": "",
+    "weight": 0.0
+  }
+}

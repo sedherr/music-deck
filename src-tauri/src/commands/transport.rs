@@ -8,10 +8,14 @@ pub fn play_track(
     track_id: String,
     autoplay: Option<bool>,
     omakase_session: Option<String>,
+    listen_mode: Option<String>,
 ) -> R<()> {
     state.next_radio_intent();
     let t = lookup(&state, &track_id)?;
-    state.engine.send(EngineCmd::Load { track: playable(&t, omakase_session), autoplay: autoplay.unwrap_or(true) })
+    state.engine.send(EngineCmd::Load {
+        track: playable_with_mode(&t, omakase_session, listen_mode),
+        autoplay: autoplay.unwrap_or(true),
+    })
 }
 
 #[tauri::command]

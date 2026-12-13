@@ -238,6 +238,7 @@ pub async fn scout_play_preview(
         rg_peak: None,
         catalog_bit_depth: None,
         omakase_session: None,
+        listen_mode: Some("scout_preview".into()),
     };
     state.engine.send(EngineCmd::Load {
         track: playable,

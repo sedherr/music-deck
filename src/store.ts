@@ -426,7 +426,10 @@ export function insertIntoQueueAt(ids: string[], beforeIndex: number | null) {
   store.emit("queue");
 }
 
-export async function jumpToQueueIndex(index: number): Promise<void> {
+export async function jumpToQueueIndex(
+  index: number,
+  opts: { listenMode?: string } = {},
+): Promise<void> {
   if (index < 0 || index >= store.queue.length) return;
   const run = playbackRunner.next();
   const seek = store.pendingSeek?.index === index ? store.pendingSeek.ms : 0;
@@ -435,7 +438,7 @@ export async function jumpToQueueIndex(index: number): Promise<void> {
   store.queueIndex = index;
   store.omakase = null;
   store.emit("queue");
-  const ok = await api.playTrack(store.queue[index]).then(
+  const ok = await api.playTrack(store.queue[index], { listenMode: opts.listenMode }).then(
     () => true,
     (e) => {
       if (run.isCurrent()) toast(String(e), "error");
@@ -460,10 +463,11 @@ export async function seekTo(ms: number): Promise<void> {
 }
 
 /** Seeks and makes sure playback runs (clip audition); loads a restored track first. */
-export async function seekAndPlay(ms: number): Promise<void> {
+export async function seekAndPlay(ms: number, opts: { listenMode?: string } = {}): Promise<void> {
+  const listenMode = opts.listenMode ?? "audition_clip";
   if (store.restorePending && store.queueIndex >= 0) {
     store.pendingSeek = { index: store.queueIndex, ms: Math.max(0, ms) };
-    await jumpToQueueIndex(store.queueIndex);
+    await jumpToQueueIndex(store.queueIndex, { listenMode });
     return;
   }
   await api.seek(ms);

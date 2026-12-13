@@ -1796,5 +1796,126 @@ mod projection_ipc {
             ],
         );
     }
+
+    #[test]
+    fn smart_crate_filter() {
+        use crate::db::smart_crate::SmartCrateFilter;
+        assert_input(
+            "smart_crate_filter",
+            via_serde::<SmartCrateFilter>,
+            vec![
+                ("min", json!({})),
+                (
+                    "full",
+                    json!({
+                        "unplayed_only": true,
+                        "min_rating": 4.5,
+                        "min_bpm": 124.0,
+                        "max_bpm": 132.0,
+                        "genre": "Techno",
+                        "scene": "Berlin",
+                        "artist": "Jeff Mills",
+                        "album": "Waveform Transmission",
+                        "camelot_key": "8A",
+                        "max_delta_camelot": 1
+                    }),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn provenance_chip() {
+        use crate::db::taste_head::ProvenanceChip;
+        assert_output(
+            "provenance_chip",
+            vec![
+                (
+                    "min",
+                    ProvenanceChip {
+                        kind: String::new(),
+                        label: String::new(),
+                        weight: 0.0,
+                    },
+                ),
+                (
+                    "full",
+                    ProvenanceChip {
+                        kind: "pole".into(),
+                        label: "Taste Pole #1".into(),
+                        weight: 0.72,
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn taste_head_status() {
+        use crate::db::taste_head::TasteHeadStatus;
+        assert_output(
+            "taste_head_status",
+            vec![
+                (
+                    "min",
+                    TasteHeadStatus {
+                        active: false,
+                        paused: false,
+                        event_count: 0,
+                        min_events_gate: 25,
+                        ramp_full_events: 75,
+                        alpha: 0.0,
+                        anchor_count: 0,
+                        encoder_matched: true,
+                        file_bytes: 0,
+                    },
+                ),
+                (
+                    "full",
+                    TasteHeadStatus {
+                        active: true,
+                        paused: false,
+                        event_count: 142,
+                        min_events_gate: 25,
+                        ramp_full_events: 75,
+                        alpha: 1.0,
+                        anchor_count: 2048,
+                        encoder_matched: true,
+                        file_bytes: 215_040,
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn local_sidecar_status() {
+        use crate::db::taste_head::LocalSidecarStatus;
+        assert_output(
+            "local_sidecar_status",
+            vec![
+                (
+                    "min",
+                    LocalSidecarStatus {
+                        loaded: false,
+                        num_slots: 0,
+                        num_vecs: 0,
+                        hot_ram_bytes: 0,
+                        mapped_tracks: 0,
+                    },
+                ),
+                (
+                    "full",
+                    LocalSidecarStatus {
+                        loaded: true,
+                        num_slots: 150_000,
+                        num_vecs: 3_600_000,
+                        hot_ram_bytes: 251_000_000,
+                        mapped_tracks: 149_820,
+                    },
+                ),
+            ],
+        );
+    }
 }
 

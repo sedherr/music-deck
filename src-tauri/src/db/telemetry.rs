@@ -101,7 +101,8 @@ CREATE TABLE IF NOT EXISTS play_events (
     completion_ratio REAL NOT NULL DEFAULT 0.0,
     skipped_at_ms   INTEGER,
     listen_mode     TEXT NOT NULL DEFAULT 'library',
-    varispeed_ratio REAL NOT NULL DEFAULT 1.0
+    varispeed_ratio REAL NOT NULL DEFAULT 1.0,
+    seek_count      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
 CREATE INDEX IF NOT EXISTS idx_play_events_started ON play_events(started_at DESC);
@@ -287,6 +288,20 @@ impl Telemetry {
             conn.execute("ALTER TABLE staged_roulette_items ADD COLUMN end_ms INTEGER", [])
                 .map_err(|e| format!("telemetry migrate end_ms: {e}"))?;
         }
+        // Safe idempotent migration for existing telemetry.sqlite files missing play_events.seek_count.
+        let mut pe_st = conn
+            .prepare("PRAGMA table_info(play_events)")
+            .map_err(|e| e.to_string())?;
+        let pe_cols: Vec<String> = pe_st
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(pe_st);
+        if !pe_cols.iter().any(|c| c == "seek_count") {
+            conn.execute("ALTER TABLE play_events ADD COLUMN seek_count INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("telemetry migrate seek_count: {e}"))?;
+        }
         Ok(Self { conn, journal_mode })
     }
 
@@ -315,13 +330,25 @@ impl Telemetry {
         Ok(id)
     }
 
+    #[allow(dead_code)]
     pub fn finish_play(&self, event_id: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> Result<(), String> {
+        self.finish_play_with_seeks(event_id, listened_ms, duration_ms, completed, 0)
+    }
+
+    pub fn finish_play_with_seeks(
+        &self,
+        event_id: &str,
+        listened_ms: u64,
+        duration_ms: u64,
+        completed: bool,
+        seek_count: u32,
+    ) -> Result<(), String> {
         let ratio = if duration_ms > 0 { (listened_ms as f64 / duration_ms as f64).min(1.0) } else { 0.0 };
         let skipped_at = if completed { None } else { Some(listened_ms as i64) };
         self.conn
             .execute(
-                "UPDATE play_events SET ended_at = ?2, listened_ms = ?3, completion_ratio = ?4, skipped_at_ms = ?5 WHERE event_id = ?1",
-                params![event_id, now(), listened_ms as i64, ratio, skipped_at],
+                "UPDATE play_events SET ended_at = ?2, listened_ms = ?3, completion_ratio = ?4, skipped_at_ms = ?5, seek_count = ?6 WHERE event_id = ?1",
+                params![event_id, now(), listened_ms as i64, ratio, skipped_at, seek_count as i64],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -332,7 +359,9 @@ impl Telemetry {
             .conn
             .prepare(
                 "SELECT track_id, COUNT(*) FROM play_events
-                 WHERE skipped_at_ms IS NULL OR listened_ms >= 30000 OR completion_ratio >= 0.5
+                 WHERE ended_at IS NOT NULL
+                   AND listen_mode NOT IN ('verify', 'audition_clip')
+                   AND (skipped_at_ms IS NULL OR listened_ms >= 30000 OR completion_ratio >= 0.5)
                  GROUP BY track_id",
             )
             .map_err(|e| e.to_string())?;
@@ -550,14 +579,25 @@ impl Telemetry {
         let mut st = self
             .conn
             .prepare(
-                "SELECT track_id,
+                "SELECT p.track_id,
                         COUNT(*) AS plays,
-                        SUM(CASE WHEN completion_ratio >= 0.75 THEN 1 ELSE 0 END) AS completed,
-                        SUM(CASE WHEN skipped_at_ms IS NOT NULL AND skipped_at_ms < 20000 AND completion_ratio < 0.25 THEN 1 ELSE 0 END) AS early_skips,
-                        SUM(COALESCE(completion_ratio, 0.0)) AS comp_sum
-                 FROM play_events
-                 WHERE listen_mode != 'verify'
-                 GROUP BY track_id",
+                        SUM(CASE WHEN p.completion_ratio >= 0.75 THEN 1 ELSE 0 END) AS completed,
+                        SUM(CASE
+                            WHEN p.skipped_at_ms IS NOT NULL
+                             AND p.skipped_at_ms < 20000
+                             AND p.completion_ratio < 0.25
+                             AND COALESCE(p.seek_count, 0) < 2
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM staged_roulette_items s
+                                 WHERE s.track_id = p.track_id
+                                   AND ABS(strftime('%s', s.created_at) - strftime('%s', COALESCE(p.ended_at, p.started_at))) <= 60
+                             )
+                            THEN 1 ELSE 0 END) AS early_skips,
+                        SUM(COALESCE(p.completion_ratio, 0.0)) AS comp_sum
+                 FROM play_events p
+                 WHERE p.ended_at IS NOT NULL
+                   AND p.listen_mode NOT IN ('verify', 'audition_clip')
+                 GROUP BY p.track_id",
             )
             .map_err(|e| e.to_string())?;
         let rows = st
@@ -886,5 +926,93 @@ impl Telemetry {
         let pat = format!("verify_probe_{run_id}_%");
         self.conn.execute("DELETE FROM play_events WHERE event_id LIKE ?1", params![pat])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod telemetry_leak_tests {
+    use super::*;
+
+    fn temp_telemetry(name: &str) -> (Telemetry, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "music_deck_tel_{name}_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("telemetry.sqlite");
+        let db = Telemetry::open_at(db_path.to_str().unwrap()).unwrap();
+        (db, dir)
+    }
+
+    #[test]
+    fn telemetry_leak_orphan_audition_seek_and_sample_jar() {
+        let (db, dir) = temp_telemetry("leaks");
+
+        // 1. Orphaned play (ended_at IS NULL) must NOT count in play_counts or play_behavior_stats.
+        let _orphan = db.begin_play_with_ratio("t_orphan", "library", 1.0, None).unwrap();
+        assert!(!db.play_counts().unwrap().contains_key("t_orphan"));
+        assert!(!db.play_behavior_stats().unwrap().contains_key("t_orphan"));
+
+        // 2. audition_clip mode must NOT count in play_counts or play_behavior_stats.
+        let aud = db.begin_play_with_ratio("t_audition", "audition_clip", 1.0, None).unwrap();
+        db.finish_play_with_seeks(&aud, 45_000, 180_000, false, 0).unwrap();
+        assert!(!db.play_counts().unwrap().contains_key("t_audition"));
+        assert!(!db.play_behavior_stats().unwrap().contains_key("t_audition"));
+
+        // 3. Normal early skip (0 seeks, no sample jar) DOES record an early_skip.
+        let skip = db.begin_play_with_ratio("t_skip", "library", 1.0, None).unwrap();
+        db.finish_play_with_seeks(&skip, 5_000, 180_000, false, 0).unwrap();
+        let stats = db.play_behavior_stats().unwrap();
+        assert_eq!(stats["t_skip"].early_skips, 1);
+        assert!(!db.play_counts().unwrap().contains_key("t_skip"));
+
+        // 4. Scrubbing (>=2 seeks) suppresses early_skip.
+        let scrub = db.begin_play_with_ratio("t_scrub", "library", 1.0, None).unwrap();
+        db.finish_play_with_seeks(&scrub, 5_000, 180_000, false, 2).unwrap();
+        let stats = db.play_behavior_stats().unwrap();
+        assert_eq!(stats["t_scrub"].early_skips, 0);
+
+        // 5. Sample-Jar staging within 60s suppresses early_skip.
+        let jar = db.begin_play_with_ratio("t_jar", "library", 1.0, None).unwrap();
+        db.finish_play_with_seeks(&jar, 6_000, 180_000, false, 0).unwrap();
+        db.stage_roulette("t_jar", "loop", Some(0), Some(8), Some(1000), Some(9000)).unwrap();
+        let stats = db.play_behavior_stats().unwrap();
+        assert_eq!(stats["t_jar"].early_skips, 0);
+
+        // 6. Completed library play counts in play_counts.
+        let done = db.begin_play_with_ratio("t_done", "library", 1.0, None).unwrap();
+        db.finish_play_with_seeks(&done, 180_000, 180_000, true, 0).unwrap();
+        assert_eq!(db.play_counts().unwrap().get("t_done").copied(), Some(1));
+
+        // 7. try_delta_camelot null-safety + listen_mode separation.
+        assert_eq!(crate::audio::radio::try_delta_camelot("", "8A"), None);
+        assert_eq!(crate::audio::radio::try_delta_camelot("8A", "invalid"), None);
+        assert_eq!(crate::audio::radio::try_delta_camelot("8A", "8A"), Some(0));
+        assert_eq!(crate::audio::radio::try_delta_camelot("8A", "8B"), Some(1));
+        assert_eq!(crate::audio::radio::try_delta_camelot("12A", "1A"), Some(1));
+        assert_eq!(crate::audio::radio::try_delta_camelot("8A", "10A"), Some(2));
+
+        assert_eq!(
+            crate::commands::resolve_listen_mode(None, Some("om-1"), "Bit-Perfect"),
+            "omakase"
+        );
+        assert_eq!(
+            crate::commands::resolve_listen_mode(Some("audition_clip"), None, "Shared"),
+            "audition_clip"
+        );
+        assert_eq!(
+            crate::commands::resolve_listen_mode(None, None, "32f DJ"),
+            "pirate_radio"
+        );
+        assert_eq!(
+            crate::commands::resolve_listen_mode(None, None, "Bit-Perfect"),
+            "library"
+        );
+        assert!(!crate::commands::qualifies_for_play_count("audition_clip", 60_000, 180_000, true));
+        assert!(!crate::commands::qualifies_for_play_count("library", 5_000, 180_000, false));
+        assert!(crate::commands::qualifies_for_play_count("library", 35_000, 180_000, false));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

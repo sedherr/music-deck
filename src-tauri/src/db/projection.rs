@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::db::catalog::Track;
+use crate::db::smart_crate::{SidecarSlotBridge, SmartCrateFilter, SmartCrateIndex};
 use crate::db::playlists::PlaylistItemInput;
 
 pub const MDPG_MAGIC: [u8; 4] = *b"MDPG";
@@ -66,6 +67,9 @@ pub struct LibraryProjection {
     last_query: Option<ProjectionQuery>,
     projected: Vec<u32>,
     projection_id: u64,
+    smart_crate: SmartCrateIndex,
+    sidecar_bridge: Option<SidecarSlotBridge>,
+    sidecar_ids: Vec<[u8; 16]>,
 }
 
 impl LibraryProjection {
@@ -79,6 +83,8 @@ impl LibraryProjection {
         self.id_to_dense.clear();
         self.projected.clear();
         self.last_query = None;
+        self.smart_crate.clear();
+        self.sidecar_bridge = None;
     }
 
     pub fn load_tracks(&mut self, tracks: Vec<Track>) {
@@ -89,7 +95,13 @@ impl LibraryProjection {
                 self.id_to_dense.insert(t.id.clone(), dense);
             }
         }
+        self.smart_crate.rebuild(&tracks);
         self.tracks = tracks;
+        if !self.sidecar_ids.is_empty() {
+            self.sidecar_bridge = Some(SidecarSlotBridge::build(&self.tracks, &self.sidecar_ids));
+        } else {
+            self.sidecar_bridge = None;
+        }
         self.loaded = true;
         self.last_query = None;
         self.projected = (0..self.tracks.len() as u32).collect();
@@ -99,7 +111,9 @@ impl LibraryProjection {
     pub fn update_rating(&mut self, track_id: &str, stars: Option<f64>) {
         if let Some(&idx) = self.id_to_dense.get(track_id) {
             if let Some(t) = self.tracks.get_mut(idx as usize) {
+                let old = t.rating;
                 t.rating = stars;
+                self.smart_crate.on_rating_changed(idx, old, stars);
                 self.last_query = None;
             }
         }
@@ -109,9 +123,41 @@ impl LibraryProjection {
         if let Some(&idx) = self.id_to_dense.get(track_id) {
             if let Some(t) = self.tracks.get_mut(idx as usize) {
                 t.play_count = t.play_count.saturating_add(1);
+                self.smart_crate.on_play_count_incremented(idx, t.play_count);
                 self.last_query = None;
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn smart_crate(&self) -> &SmartCrateIndex {
+        &self.smart_crate
+    }
+
+    #[allow(dead_code)]
+    pub fn evaluate_smart_crate(&self, filter: &SmartCrateFilter) -> roaring::RoaringBitmap {
+        self.smart_crate.evaluate(filter)
+    }
+
+    pub fn bind_sidecar_ids(&mut self, sidecar_ids: Vec<[u8; 16]>) {
+        self.sidecar_ids = sidecar_ids;
+        if self.loaded && !self.sidecar_ids.is_empty() {
+            self.sidecar_bridge = Some(SidecarSlotBridge::build(&self.tracks, &self.sidecar_ids));
+        } else {
+            self.sidecar_bridge = None;
+        }
+    }
+
+    pub fn sidecar_bridge(&self) -> Option<&SidecarSlotBridge> {
+        self.sidecar_bridge.as_ref()
+    }
+
+    pub fn track_by_dense(&self, dense_id: u32) -> Option<&Track> {
+        self.tracks.get(dense_id as usize)
+    }
+
+    pub fn dense_id(&self, track_id: &str) -> Option<u32> {
+        self.id_to_dense.get(track_id).copied()
     }
 
     pub fn query(&mut self, q: ProjectionQuery) -> ProjectionMeta {

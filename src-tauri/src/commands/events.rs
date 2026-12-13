@@ -16,7 +16,31 @@ enum TelemetryJob {
         listened_ms: u64,
         duration_ms: u64,
         completed: bool,
+        seek_count: u32,
     },
+}
+
+pub(crate) fn resolve_listen_mode(
+    explicit_listen_mode: Option<&str>,
+    omakase_session: Option<&str>,
+    output_mode: &str,
+) -> String {
+    if omakase_session.is_some() {
+        "omakase".to_string()
+    } else if let Some(m) = explicit_listen_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        m.to_string()
+    } else if output_mode == "32f DJ" {
+        "pirate_radio".to_string()
+    } else {
+        "library".to_string()
+    }
+}
+
+pub(crate) fn qualifies_for_play_count(mode: &str, listened_ms: u64, duration_ms: u64, completed: bool) -> bool {
+    if matches!(mode, "verify" | "audition_clip") {
+        return false;
+    }
+    completed || listened_ms >= 30_000 || (duration_ms > 0 && (listened_ms as f64 / duration_ms as f64) >= 0.5)
 }
 
 /// Forwards engine events to the WebView and records play/skip/retention telemetry on a
@@ -28,7 +52,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
         let _ = std::thread::Builder::new()
             .name("telemetry-writer".into())
             .spawn(move || {
-                let mut open_events: std::collections::HashMap<u64, (String, String)> =
+                let mut open_events: std::collections::HashMap<u64, (String, String, String)> =
                     std::collections::HashMap::new();
                 for job in tel_rx {
                     match job {
@@ -49,10 +73,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                                 )
                             }) {
                                 Ok(id) => {
-                                    if let Ok(mut proj) = state.projection.lock() {
-                                        proj.increment_play_count(&track_id);
-                                    }
-                                    open_events.insert(playback_seq, (track_id, id));
+                                    open_events.insert(playback_seq, (track_id, id, mode));
                                     if open_events.len() > 64 {
                                         if let Some(&oldest) = open_events.keys().min() {
                                             open_events.remove(&oldest);
@@ -68,14 +89,19 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                             listened_ms,
                             duration_ms,
                             completed,
+                            seek_count,
                         } => {
-                            if let Some((tid, eid)) = open_events.remove(&playback_seq) {
+                            if let Some((tid, eid, mode)) = open_events.remove(&playback_seq) {
                                 if tid == track_id {
                                     let state = app_tel.state::<AppState>();
                                     if let Err(e) = state.with_telemetry(|t| {
-                                        t.finish_play(&eid, listened_ms, duration_ms, completed)
+                                        t.finish_play_with_seeks(&eid, listened_ms, duration_ms, completed, seek_count)
                                     }) {
                                         state.push_log("telemetry", &e);
+                                    } else if qualifies_for_play_count(&mode, listened_ms, duration_ms, completed) {
+                                        if let Ok(mut proj) = state.projection.lock() {
+                                            proj.increment_play_count(&track_id);
+                                        }
                                     }
                                 }
                             }
@@ -99,15 +125,16 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                 title,
                 artist,
                 output_mode,
+                listen_mode,
                 omakase_session,
                 varispeed_ratio,
             } => {
                 if !is_ephemeral_pack_id(&track_id) {
-                    let mode = if output_mode == "32f DJ" {
-                        "pirate_radio".to_string()
-                    } else {
-                        output_mode.clone()
-                    };
+                    let mode = resolve_listen_mode(
+                        listen_mode.as_deref(),
+                        omakase_session.as_deref(),
+                        &output_mode,
+                    );
                     let _ = tel_tx.send(TelemetryJob::Begin {
                         playback_seq,
                         track_id: track_id.clone(),
@@ -121,7 +148,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                     &track_started_payload(playback_seq, &track_id, &title, &artist, &output_mode, &omakase_session),
                 );
             }
-            EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed } => {
+            EngineEvent::TrackEnded { playback_seq, track_id, listened_ms, duration_ms, completed, seek_count } => {
                 if !is_ephemeral_pack_id(&track_id) {
                     let _ = tel_tx.send(TelemetryJob::Finish {
                         playback_seq,
@@ -129,6 +156,7 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                         listened_ms,
                         duration_ms,
                         completed,
+                        seek_count,
                     });
                 }
                 app.emit_event(

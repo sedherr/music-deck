@@ -2,8 +2,11 @@ pub mod catalog;
 pub mod indexer;
 pub mod playlists;
 pub mod projection;
+pub mod smart_crate;
 pub mod taste;
+pub mod taste_head;
 pub mod telemetry;
+pub mod vector_sidecar;
 
 use rusqlite::types::ValueRef;
 use serde_json::{json, Value};

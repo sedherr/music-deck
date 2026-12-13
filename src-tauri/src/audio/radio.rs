@@ -268,23 +268,28 @@ pub fn shift_camelot(base_key: &str, pitch_pct: f32) -> (String, i32) {
     (format!("{new_num}{ring}"), semis)
 }
 
-pub fn delta_camelot(k1: &str, k2: &str) -> i32 {
-    let (Some((n1, r1)), Some((n2, r2))) = (parse_camelot(k1), parse_camelot(k2)) else {
-        return 0;
-    };
+/// Null-safe Camelot distance. Returns `None` when either key is empty/unparseable
+/// (preventing missing keys from masquerading as harmonic `0`-distance matches).
+pub fn try_delta_camelot(k1: &str, k2: &str) -> Option<u8> {
+    let (n1, r1) = parse_camelot(k1)?;
+    let (n2, r2) = parse_camelot(k2)?;
     if n1 == n2 && r1 == r2 {
-        return 0;
+        return Some(0);
     }
     if n1 == n2 && r1 != r2 {
-        return 1;
+        return Some(1);
     }
     if r1 == r2 {
         let d = (n1 - n2).abs();
         if d == 1 || d == 11 {
-            return 1;
+            return Some(1);
         }
     }
-    2
+    Some(2)
+}
+
+pub fn delta_camelot(k1: &str, k2: &str) -> i32 {
+    try_delta_camelot(k1, k2).map(|d| d as i32).unwrap_or(0)
 }
 
 pub fn extract_cue_windows(row: &RadioCatalogRow) -> (u64, u64) {

@@ -37,6 +37,104 @@ pub async fn track_neighbors(state: State<'_, AppState>, track_id: String, k: Op
         }
     }
 
+    // Local hybrid MDVC v1 OPQ-RPQ64 + QD=8 cold f16 sidecar parity/fallback (offline-first).
+    if let Some(sidecar) = state.get_or_load_vector_sidecar() {
+        let _ = state.ensure_projection_loaded();
+        let seed_info = state.projection.lock().ok().and_then(|proj| {
+            let bridge = proj.sidecar_bridge()?;
+            let dense = proj.dense_id(&track_id)?;
+            let slot = bridge.proj_to_slot(crate::db::smart_crate::ProjDenseId(dense))?;
+            let src_track = proj.track_by_dense(dense)?.clone();
+            Some((slot.0, src_track))
+        });
+        if let Some((seed_slot, src_track)) = seed_info {
+            if let Ok(Some(anchor_vec)) = sidecar.read_slot_anchor_vector(seed_slot) {
+                if let Ok(res) = sidecar.search(&anchor_vec, (limit * 4).max(32), None, None, None) {
+                    let taste_head_snap = state.taste_head.lock().ok().and_then(|g| g.clone());
+                    let src_release = src_track.release_id.as_deref();
+                    let src_album_key = (
+                        src_track.artist.to_ascii_lowercase(),
+                        src_track.album.to_ascii_lowercase(),
+                    );
+                    let src_artist_key = src_track
+                        .creator
+                        .as_deref()
+                        .or(src_track.moniker.as_deref())
+                        .or(Some(src_track.artist.as_str()))
+                        .map(|s| s.to_ascii_lowercase());
+
+                    let mut scored_hits: Vec<(f32, Track)> = Vec::new();
+                    if let Ok(proj) = state.projection.lock() {
+                        if let Some(bridge) = proj.sidecar_bridge() {
+                            for h in res.hits {
+                                if h.slot_id == seed_slot {
+                                    continue;
+                                }
+                                let Some(p_id) = bridge.slot_to_proj(crate::db::smart_crate::SidecarSlotId(h.slot_id)) else {
+                                    continue;
+                                };
+                                let Some(cand) = proj.track_by_dense(p_id.0) else {
+                                    continue;
+                                };
+                                if cand.id == track_id || ratings.get(&cand.id).copied().is_some_and(|r| r <= 1.0) {
+                                    continue;
+                                }
+                                if let (Some(sr), Some(cr)) = (src_release, cand.release_id.as_deref()) {
+                                    if sr == cr {
+                                        continue;
+                                    }
+                                }
+                                if !src_album_key.1.is_empty()
+                                    && cand.artist.to_ascii_lowercase() == src_album_key.0
+                                    && cand.album.to_ascii_lowercase() == src_album_key.1
+                                {
+                                    continue;
+                                }
+                                let mut final_score = h.score;
+                                if let Some(ref th) = taste_head_snap {
+                                    if th.activation_alpha() > 0.0 {
+                                        if let Ok(Some(cand_vec)) = sidecar.read_slot_anchor_vector(h.slot_id) {
+                                            let bd = th.score_candidate(&cand_vec, Some(&anchor_vec));
+                                            final_score += 0.15 * bd.combined_boost;
+                                        }
+                                    }
+                                }
+                                scored_hits.push((final_score, cand.clone()));
+                            }
+                        }
+                    }
+                    scored_hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let mut seen_artists: HashSet<String> = HashSet::new();
+                    if let Some(sa) = src_artist_key {
+                        seen_artists.insert(sa);
+                    }
+                    let mut out: Vec<SearchHit> = Vec::with_capacity(limit);
+                    for (sc, cand) in scored_hits {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        let akey = cand
+                            .creator
+                            .as_deref()
+                            .or(cand.moniker.as_deref())
+                            .unwrap_or(cand.artist.as_str())
+                            .to_ascii_lowercase();
+                        if !akey.is_empty() && !seen_artists.insert(akey) {
+                            continue;
+                        }
+                        out.push(SearchHit {
+                            track_id: cand.id,
+                            score: Some(sc as f64),
+                        });
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+
     // Seamless offline fallback: local 3D UMAP neighborhood scorer.
     let (tracks, umap_pts) = {
         let tracks = state.with_catalog(|c| c.tracks())?;

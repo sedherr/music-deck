@@ -89,7 +89,7 @@ export interface Commands {
   load_umap_points: { args: {}; ret: UmapPoint[] };
   load_waveform_peaks: { args: { trackId: string }; ret: ArrayBuffer };
   get_diagnostics: { args: {}; ret: Diagnostics };
-  play_track: { args: { trackId: string; autoplay?: boolean | null; omakaseSession?: string | null }; ret: void };
+  play_track: { args: { trackId: string; autoplay?: boolean | null; omakaseSession?: string | null; listenMode?: string | null }; ret: void };
   queue_next: { args: { trackId?: string | null }; ret: void };
   transport: { args: { action: string }; ret: void };
   seek: { args: { positionMs: number }; ret: void };
