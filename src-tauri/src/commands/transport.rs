@@ -114,106 +114,28 @@ pub struct StemCacheStats {
 }
 
 pub fn stem_cache_cap_bytes() -> u64 {
-    let gb = crate::config::get()
-        .stem_cache_cap_gb
-        .clamp(crate::config::MIN_STEM_CACHE_CAP_GB, crate::config::MAX_STEM_CACHE_CAP_GB) as u64;
-    gb.saturating_mul(1024 * 1024 * 1024)
+    crate::audio::stem_cache::stem_cache_cap_bytes()
 }
 
 #[tauri::command]
 pub fn get_stem_cache_stats() -> R<StemCacheStats> {
-    let cap_bytes = stem_cache_cap_bytes();
-    let root = crate::paths::stems_root();
-    let unc = crate::paths::to_unc_path(&root);
-    let mut bytes = 0u64;
-    let mut file_count = 0usize;
-    if unc.is_dir() {
-        let mut stack = vec![unc];
-        while let Some(dir) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if let Ok(md) = std::fs::symlink_metadata(&p) {
-                        if md.file_type().is_symlink() {
-                            continue;
-                        }
-                        if md.is_dir() {
-                            stack.push(p);
-                        } else if md.is_file() {
-                            bytes = bytes.saturating_add(md.len());
-                            file_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(StemCacheStats { path: root, bytes, cap_bytes, file_count })
+    let s = crate::audio::stem_cache::get_stem_cache_disk_stats();
+    Ok(StemCacheStats {
+        path: s.path,
+        bytes: s.bytes,
+        cap_bytes: s.cap_bytes,
+        file_count: s.file_count,
+    })
 }
-
-fn prune_stem_cache_dir(root_unc: &std::path::Path, target_bytes: u64) -> R<()> {
-    if !root_unc.is_dir() {
-        return Ok(());
-    }
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut stack = vec![root_unc.to_path_buf()];
-    let mut total_bytes = 0u64;
-
-    while let Some(dir) = stack.pop() {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if let Ok(md) = std::fs::symlink_metadata(&p) {
-                    if md.file_type().is_symlink() {
-                        continue;
-                    }
-                    if md.is_dir() {
-                        dirs.push(p.clone());
-                        stack.push(p);
-                    } else if md.is_file() {
-                        let len = md.len();
-                        let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
-                        total_bytes = total_bytes.saturating_add(len);
-                        files.push((p, len, mtime));
-                    }
-                }
-            }
-        }
-    }
-
-    if total_bytes > target_bytes {
-        // Evict oldest-modified files first until under target cap.
-        files.sort_by_key(|(_, _, mtime)| *mtime);
-        for (path, len, _) in files {
-            if total_bytes <= target_bytes {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(len);
-            }
-        }
-        // Remove emptied child directories deepest-first (never removing root_unc itself).
-        dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-        for d in dirs {
-            if d != root_unc {
-                let _ = std::fs::remove_dir(&d);
-            }
-        }
-    }
-    Ok(())
-}
-
-static STEM_PRUNE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[tauri::command]
 pub async fn prune_stem_cache(clear_all: bool) -> R<StemCacheStats> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = STEM_PRUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::audio::stem_cache::lock_stem_cache();
         let root = crate::paths::stems_root();
         let unc = crate::paths::assert_writable(&root)?;
         let target_bytes = if clear_all { 0 } else { stem_cache_cap_bytes() };
-        prune_stem_cache_dir(&unc, target_bytes)?;
+        crate::audio::stem_cache::prune_stem_cache_dir(&unc, target_bytes, None)?;
         get_stem_cache_stats()
     })
     .await
@@ -222,8 +144,6 @@ pub async fn prune_stem_cache(clear_all: bool) -> R<StemCacheStats> {
 
 #[cfg(test)]
 mod stem_cache_tests {
-    use super::*;
-
     #[test]
     fn prune_stem_cache_dir_evicts_oldest_and_preserves_root() {
         let dir = std::env::temp_dir().join(format!("music_deck_stem_prune_{}", uuid::Uuid::new_v4()));
@@ -237,12 +157,18 @@ mod stem_cache_tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         std::fs::write(&f_new, vec![2u8; 3000]).unwrap();
 
-        prune_stem_cache_dir(&dir, 3500).unwrap();
+        {
+            let _guard = crate::audio::stem_cache::lock_stem_cache();
+            crate::audio::stem_cache::prune_stem_cache_dir(&dir, 3500, None).unwrap();
+        }
         assert!(!f_old.exists(), "oldest file should be evicted first");
         assert!(!sub_old.exists(), "emptied subdirectory should be removed");
         assert!(f_new.exists(), "newest file within cap must be kept");
 
-        prune_stem_cache_dir(&dir, 0).unwrap();
+        {
+            let _guard = crate::audio::stem_cache::lock_stem_cache();
+            crate::audio::stem_cache::prune_stem_cache_dir(&dir, 0, None).unwrap();
+        }
         assert!(!f_new.exists(), "clear_all must evict all cached stem files");
         assert!(dir.is_dir(), "root directory itself must be preserved");
         let _ = std::fs::remove_dir_all(&dir);

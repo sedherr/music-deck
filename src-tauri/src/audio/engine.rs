@@ -31,6 +31,7 @@ use serde::Serialize;
 use super::decode_worker::{DecodeStream, DecodeWorker};
 use super::decoder::TrackDecoder;
 use super::dsp_crossfade::{ExclusiveDspCrossfade, STEM_COUNT};
+use super::stem_cache::StemTrackKey;
 use super::stem_worker::{StemStream, StemWorker};
 use super::radio::{DeckId, 
     shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
@@ -173,6 +174,7 @@ struct NextLoadReq {
 pub struct PreparedNext {
     seq: u64,
     track: PlayableTrack,
+    stem_key: Arc<StemTrackKey>,
     meta: TrackMeta,
     dec: TrackDecoder,
     prefill: Vec<i32>,
@@ -561,9 +563,16 @@ fn next_loader_thread(rx: Receiver<NextLoadReq>, cmd_tx: Sender<EngineCmd>, next
         if latest.seq != next_seq.load(Ordering::Acquire) {
             continue;
         }
+        let stem_key = Arc::new(StemTrackKey {
+            track_id: latest.track.id.clone(),
+            path: latest.track.path.clone(),
+            cue_start: latest.track.cue_start,
+            cue_end: latest.track.cue_end,
+        });
         let _ = cmd_tx.send(EngineCmd::PreparedNextReady(Box::new(PreparedNext {
             seq: latest.seq,
             track: latest.track,
+            stem_key,
             meta,
             dec,
             prefill,
@@ -669,6 +678,7 @@ impl TrackMeta {
 struct Current {
     playback_seq: u64,
     track: PlayableTrack,
+    stem_key: Arc<StemTrackKey>,
     meta: TrackMeta,
     stream: DecodeStream,
     stem_stream: Option<StemStream>,
@@ -1266,6 +1276,7 @@ impl Engine {
                             stream.start_frame,
                             cur.meta.sample_rate,
                             self.fifo_ch,
+                            Some(cur.stem_key.clone()),
                             sc,
                             stream.eof.clone(),
                             stream.dropped_stem_frames.clone(),
@@ -1300,6 +1311,7 @@ impl Engine {
                 stream.start_frame,
                 cur.meta.sample_rate,
                 self.fifo_ch,
+                Some(cur.stem_key.clone()),
                 sc,
                 stream.eof.clone(),
                 stream.dropped_stem_frames.clone(),
@@ -1336,6 +1348,12 @@ impl Engine {
         self.last_wakeup_qpc = 0;
         let meta = TrackMeta::from_decoder(&dec);
         self.fifo_ch = out_channels(meta.channels);
+        let stem_key = Arc::new(StemTrackKey {
+            track_id: track.id.clone(),
+            path: track.path.clone(),
+            cue_start: track.cue_start,
+            cue_end: track.cue_end,
+        });
         let warm = self.stem_worker.is_warm();
         let mut stream = self.decode_worker.attach_with_tee(dec, self.fifo_ch, warm);
         stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
@@ -1345,6 +1363,7 @@ impl Engine {
                 stream.start_frame,
                 meta.sample_rate,
                 self.fifo_ch,
+                Some(stem_key.clone()),
                 sc,
                 stream.eof.clone(),
                 stream.dropped_stem_frames.clone(),
@@ -1360,6 +1379,7 @@ impl Engine {
         self.cur = Some(Current {
             playback_seq,
             track,
+            stem_key,
             meta,
             stream,
             stem_stream,
@@ -1677,6 +1697,7 @@ impl Engine {
                 0,
                 prep.meta.sample_rate,
                 self.fifo_ch,
+                Some(prep.stem_key.clone()),
                 sc,
                 stream.eof.clone(),
                 stream.dropped_stem_frames.clone(),
@@ -1714,6 +1735,7 @@ impl Engine {
         self.cur = Some(Current {
             playback_seq,
             track: prep.track,
+            stem_key: prep.stem_key,
             meta: prep.meta,
             stream,
             stem_stream,

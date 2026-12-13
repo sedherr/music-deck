@@ -35,6 +35,7 @@ use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
 use super::dsp_crossfade::STEM_COUNT;
+use super::stem_cache::{self, StemCacheReader, StemCacheWriter, StemTrackKey};
 
 pub const N_FFT: usize = 4096;
 pub const HOP_SIZE: usize = 1024; // 75% overlap
@@ -1180,8 +1181,10 @@ enum StemCmd {
     SetWarm(bool),
     Attach {
         epoch: u64,
+        start_frame: u64,
         sample_rate: u32,
         channels: usize,
+        cache_key: Option<Arc<StemTrackKey>>,
         pcm_in: Consumer<i32>,
         pcm_eof: Arc<AtomicBool>,
         pcm_dropped: Arc<AtomicU64>,
@@ -1245,6 +1248,7 @@ impl StemWorker {
         start_frame: u64,
         sample_rate: u32,
         channels: usize,
+        cache_key: Option<Arc<StemTrackKey>>,
         pcm_in: Consumer<i32>,
         pcm_eof: Arc<AtomicBool>,
         pcm_dropped: Arc<AtomicU64>,
@@ -1257,8 +1261,10 @@ impl StemWorker {
         let stem_eof = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(StemCmd::Attach {
             epoch,
+            start_frame,
             sample_rate,
             channels,
+            cache_key,
             pcm_in,
             pcm_eof,
             pcm_dropped: pcm_dropped.clone(),
@@ -1298,14 +1304,18 @@ impl Drop for StemWorker {
 }
 
 enum ActiveStemProcessor {
+    Cached(StemCacheReader),
     Cola(ColaStemProcessor),
     HtDemucs(Box<HtDemucsStreamState>),
 }
 
 struct ActiveStemJob {
-    _epoch: u64,
+    epoch: u64,
+    start_frame: u64,
     channels: usize,
     sample_rate: u32,
+    cache_key: Option<Arc<StemTrackKey>>,
+    cache_writer: Option<StemCacheWriter>,
     pcm_in: Consumer<i32>,
     pcm_eof: Arc<AtomicBool>,
     pcm_dropped: Arc<AtomicU64>,
@@ -1329,6 +1339,7 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         let cmd = if active {
             let has_work = job.as_ref().is_some_and(|j| {
                 j.pending_off < j.pending.len()
+                    || matches!(j.processor, Some(ActiveStemProcessor::Cached(ref r)) if !r.is_eof())
                     || j.pcm_in.slots() >= HOP_SIZE * j.channels
                     || j.pcm_eof.load(Ordering::Acquire)
             });
@@ -1383,48 +1394,81 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         if dropped > 0 {
             // Input tee overflowed: stop producing phase-shifted stems for this epoch.
             eprintln!("[stem-worker] stem tee overflowed ({dropped} frames dropped); disabling stems");
+            j.cache_writer = None;
             j.stem_eof.store(true, Ordering::Release);
             j.finished = true;
             continue;
         }
 
-        // Lazy-load ONNX session only once warmed (P1-4: 0 MB VRAM while dormant).
-        if !onnx_load_attempted {
-            onnx_load_attempted = true;
-            if let Some(model_path) = resolve_stem_model_path() {
-                match OnnxHtDemucsSession::load(&model_path) {
-                    Ok(sess) => {
-                        eprintln!(
-                            "[stem-worker] loaded HTDemucs ONNX ({}) from {}",
-                            sess.provider_label,
-                            model_path.display()
-                        );
-                        onnx_session = Some(sess);
+        // Lazy-initialize per-stream processor only once warmed.
+        // Check on-disk stem cache BEFORE loading ONNX so cached tracks start instantaneously
+        // without paying the cold ONNX session load.
+        if j.processor.is_none() {
+            let model_path = resolve_stem_model_path();
+            let model_sig = model_path.as_deref().and_then(stem_cache::model_signature);
+            let cache_hex = j.cache_key.as_deref().zip(model_sig.as_deref()).map(|(tk, sig)| {
+                stem_cache::compute_cache_key(tk, j.sample_rate, j.channels, sig)
+            });
+
+            if let Some(hex) = cache_hex.as_deref() {
+                let root_unc = crate::paths::to_unc_path(&crate::paths::stems_root());
+                if let Some(reader) = StemCacheReader::open_at(
+                    &root_unc,
+                    hex,
+                    j.sample_rate,
+                    j.channels,
+                    j.start_frame,
+                ) {
+                    j.processor = Some(ActiveStemProcessor::Cached(reader));
+                }
+            }
+
+            if j.processor.is_none() {
+                if !onnx_load_attempted {
+                    onnx_load_attempted = true;
+                    if let Some(mp) = model_path.as_deref() {
+                        match OnnxHtDemucsSession::load(mp) {
+                            Ok(sess) => {
+                                eprintln!(
+                                    "[stem-worker] loaded HTDemucs ONNX ({}) from {}",
+                                    sess.provider_label,
+                                    mp.display()
+                                );
+                                onnx_session = Some(sess);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[stem-worker] ONNX load failed ({err}); falling back to BandSplitColaBackend"
+                                );
+                            }
+                        }
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "[stem-worker] ONNX load failed ({err}); falling back to BandSplitColaBackend"
-                        );
+                }
+
+                if onnx_session.is_some() {
+                    j.processor = Some(ActiveStemProcessor::HtDemucs(Box::new(
+                        HtDemucsStreamState::new(j.channels, j.sample_rate),
+                    )));
+                    if j.start_frame == 0 {
+                        if let Some(hex) = cache_hex.as_deref() {
+                            j.cache_writer = StemCacheWriter::create_at(
+                                &crate::paths::stems_root(),
+                                hex,
+                                j.sample_rate,
+                                j.channels,
+                                j.epoch,
+                            );
+                        }
                     }
+                } else {
+                    j.processor = Some(ActiveStemProcessor::Cola(ColaStemProcessor::new(
+                        j.channels,
+                        j.sample_rate,
+                        Box::new(BandSplitColaBackend),
+                    )));
                 }
             }
         }
-
-        // Lazy-initialize per-stream processor only once warmed.
-        let proc = j.processor.get_or_insert_with(|| {
-            if onnx_session.is_some() {
-                ActiveStemProcessor::HtDemucs(Box::new(HtDemucsStreamState::new(
-                    j.channels,
-                    j.sample_rate,
-                )))
-            } else {
-                ActiveStemProcessor::Cola(ColaStemProcessor::new(
-                    j.channels,
-                    j.sample_rate,
-                    Box::new(BandSplitColaBackend),
-                ))
-            }
-        });
 
         // Flush pending output first.
         if j.pending_off < j.pending.len() {
@@ -1442,6 +1486,46 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             j.pending_off = 0;
         }
 
+        if matches!(j.processor, Some(ActiveStemProcessor::Cached(_))) {
+            // Drain incoming PCM tee so `decode_worker` never overflows and marks the stream desynced.
+            let pcm_avail = j.pcm_in.slots();
+            if pcm_avail > 0 {
+                if let Ok(chunk) = j.pcm_in.read_chunk(pcm_avail) {
+                    chunk.commit_all();
+                }
+            }
+            let room_frames = j.stem_out.slots() / j.channels;
+            if room_frames < HOP_SIZE {
+                continue;
+            }
+            let read_limit = room_frames.min(HOP_SIZE * 4);
+            if let Some(ActiveStemProcessor::Cached(reader)) = j.processor.as_mut() {
+                out_stems.clear();
+                match reader.read_frames(read_limit, &mut out_stems) {
+                    Ok(0) => {
+                        j.stem_eof.store(true, Ordering::Release);
+                        j.finished = true;
+                    }
+                    Ok(_) => {
+                        let eof = reader.is_eof();
+                        push_stems_to_ring(j, &out_stems);
+                        if eof && j.pending_off >= j.pending.len() {
+                            j.stem_eof.store(true, Ordering::Release);
+                            j.finished = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[stem-worker] stem cache read error: {err}");
+                        j.stem_eof.store(true, Ordering::Release);
+                        j.finished = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(proc) = j.processor.as_mut() else { continue };
+
         let ht_buffering = matches!(
             proc,
             ActiveStemProcessor::HtDemucs(ref ht) if ht.in_buf.len() / j.channels < ht.chunk_src_frames
@@ -1451,6 +1535,7 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         }
 
         let max_batch_frames = match proc {
+            ActiveStemProcessor::Cached(_) => HOP_SIZE * 4,
             ActiveStemProcessor::Cola(_) => HOP_SIZE * 2,
             ActiveStemProcessor::HtDemucs(_) => HOP_SIZE * 16,
         };
@@ -1468,40 +1553,74 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
                 chunk.commit_all();
             }
             out_stems.clear();
+            let mut abort_cache = false;
+            let mut write_to_cache = false;
             match proc {
+                ActiveStemProcessor::Cached(_) => {}
                 ActiveStemProcessor::Cola(cola) => {
                     cola.process_interleaved_f32(&in_f32, &mut out_stems);
                 }
                 ActiveStemProcessor::HtDemucs(ht) => {
                     if let Some(sess) = onnx_session.as_mut() {
-                        if let Err(err) = ht.process_interleaved_f32(sess, &in_f32, &mut out_stems) {
-                            eprintln!("[stem-worker] HTDemucs inference error ({err}); switching stream to COLA");
-                            // `ht.unemitted_pcm()` starts at the exact next un-emitted frame (skipping already-emitted
-                            // left guard when `chunks_emitted > 0`), preserving 0-sample alignment with `StemStream`.
-                            let mut fallback = ColaStemProcessor::new(
-                                j.channels,
-                                j.sample_rate,
-                                Box::new(BandSplitColaBackend),
-                            );
-                            fallback.process_interleaved_f32(ht.unemitted_pcm(), &mut out_stems);
-                            *proc = ActiveStemProcessor::Cola(fallback);
-                            onnx_session = None;
+                        match ht.process_interleaved_f32(sess, &in_f32, &mut out_stems) {
+                            Ok(()) => {
+                                write_to_cache = true;
+                            }
+                            Err(err) => {
+                                eprintln!("[stem-worker] HTDemucs inference error ({err}); switching stream to COLA");
+                                // `ht.unemitted_pcm()` starts at the exact next un-emitted frame (skipping already-emitted
+                                // left guard when `chunks_emitted > 0`), preserving 0-sample alignment with `StemStream`.
+                                let mut fallback = ColaStemProcessor::new(
+                                    j.channels,
+                                    j.sample_rate,
+                                    Box::new(BandSplitColaBackend),
+                                );
+                                fallback.process_interleaved_f32(ht.unemitted_pcm(), &mut out_stems);
+                                *proc = ActiveStemProcessor::Cola(fallback);
+                                onnx_session = None;
+                                abort_cache = true;
+                            }
                         }
+                    }
+                }
+            }
+            if abort_cache {
+                j.cache_writer = None;
+            } else if write_to_cache && !out_stems.is_empty() {
+                if let Some(w) = j.cache_writer.as_mut() {
+                    if !w.write_samples(&out_stems) {
+                        j.cache_writer = None;
                     }
                 }
             }
             push_stems_to_ring(j, &out_stems);
         } else if j.pcm_eof.load(Ordering::Acquire) && j.pcm_in.is_empty() {
             out_stems.clear();
+            let mut flush_ok_ht = false;
             match proc {
+                ActiveStemProcessor::Cached(_) => {}
                 ActiveStemProcessor::Cola(cola) => cola.flush(&mut out_stems),
                 ActiveStemProcessor::HtDemucs(ht) => {
                     if let Some(sess) = onnx_session.as_mut() {
-                        if let Err(err) = ht.flush(sess, &mut out_stems) {
-                            eprintln!("[stem-worker] HTDemucs flush error: {err}");
+                        match ht.flush(sess, &mut out_stems) {
+                            Ok(()) => flush_ok_ht = true,
+                            Err(err) => {
+                                eprintln!("[stem-worker] HTDemucs flush error: {err}");
+                            }
                         }
                     }
                 }
+            }
+            if flush_ok_ht {
+                if let Some(mut w) = j.cache_writer.take() {
+                    if w.write_samples(&out_stems) {
+                        if let Err(err) = w.commit(stem_cache::stem_cache_cap_bytes()) {
+                            eprintln!("[stem-worker] stem cache commit skipped: {err}");
+                        }
+                    }
+                }
+            } else {
+                j.cache_writer = None;
             }
             push_stems_to_ring(j, &out_stems);
             j.stem_eof.store(true, Ordering::Release);
@@ -1546,6 +1665,7 @@ fn apply_stem_cmd(
                 }
                 if let Some(j) = job.as_mut() {
                     j.processor = None;
+                    j.cache_writer = None;
                     j.pending.clear();
                     j.pending.shrink_to_fit();
                 }
@@ -1554,8 +1674,10 @@ fn apply_stem_cmd(
         }
         StemCmd::Attach {
             epoch,
+            start_frame,
             sample_rate,
             channels,
+            cache_key,
             pcm_in,
             pcm_eof,
             pcm_dropped,
@@ -1563,9 +1685,12 @@ fn apply_stem_cmd(
             stem_eof,
         } => {
             *job = Some(ActiveStemJob {
-                _epoch: epoch,
+                epoch,
+                start_frame,
                 channels: channels.max(1),
                 sample_rate: sample_rate.max(1),
+                cache_key,
+                cache_writer: None,
                 pcm_in,
                 pcm_eof,
                 pcm_dropped,

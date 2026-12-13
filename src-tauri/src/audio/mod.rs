@@ -10,6 +10,7 @@ pub mod radio;
 pub mod rt_metrics;
 #[cfg(windows)]
 pub mod smtc;
+pub mod stem_cache;
 pub mod stem_worker;
 #[cfg(windows)]
 pub mod wasapi_out;
