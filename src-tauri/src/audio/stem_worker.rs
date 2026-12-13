@@ -23,9 +23,10 @@
 //!    `set_active(true)` is called (e.g. when the user presses `S` to open the Stem Strip).
 
 use std::f32::consts::PI;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -39,10 +40,454 @@ pub const N_FFT: usize = 4096;
 pub const HOP_SIZE: usize = 1024; // 75% overlap
 pub const STFT_GROUP_DELAY_FRAMES: usize = N_FFT - HOP_SIZE; // 3072 frames (64 ms @ 48 kHz)
 
-/// ~5.46 seconds of stereo 4-stem frames at 48 kHz (`524_288` `[f32; 4]` samples = 8 MB).
-pub const STEM_RING_SAMPLES: usize = 1 << 19;
+/// ~10.92 seconds of stereo 4-stem frames at 48 kHz (`1_048_576` `[f32; 4]` samples = 16 MB).
+pub const STEM_RING_SAMPLES: usize = 1 << 20;
+
+/// Native sample rate and fixed chunk length of `htdemucs_fp16weights.onnx` (`[1, 2, 343980]`).
+pub const HTDEMUCS_SR: u32 = 44_100;
+pub const HTDEMUCS_CHUNK_FRAMES: usize = 343_980;
+/// HTDemucs output axis-1 order `[drums, bass, other, vocals]` mapped into
+/// `music-deck` order `[Vocals, Drums, Bass, Other]`.
+const HTDEMUCS_TO_DECK_STEM: [usize; STEM_COUNT] = [3, 0, 1, 2];
 
 const INV_I32_FULL_SCALE: f32 = 1.0 / 2_147_483_648.0;
+
+static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
+fn ort_environment() -> Result<ort::environment::Environment, String> {
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .with_name("music-deck-stems")
+                .build()
+                .map_err(|e| format!("ort::init failed: {e}"))
+        })
+        .clone()
+}
+
+/// Resolves the local HTDemucs FP16 ONNX checkpoint path if available.
+///
+/// Order:
+/// 1. `MUSIC_DECK_STEM_MODEL` env var (`"cola"` / `"off"` / `"none"` forces deterministic COLA)
+/// 2. `D:\models\stems\htdemucs_fp16weights.onnx`
+/// 3. `<data_local_dir>/music-deck/models/stems/htdemucs_fp16weights.onnx`
+pub fn resolve_stem_model_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("MUSIC_DECK_STEM_MODEL") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("cola")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let default_d = PathBuf::from(r"D:\models\stems\htdemucs_fp16weights.onnx");
+    if default_d.is_file() {
+        return Some(default_d);
+    }
+    if let Some(dir) = dirs::data_local_dir() {
+        let p = dir
+            .join("music-deck")
+            .join("models")
+            .join("stems")
+            .join("htdemucs_fp16weights.onnx");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Time-domain exact mixture-consistency projection (`P0-1`):
+/// `S_k[t] = Ŝ_k[t] + 0.25 * (X[t] - Σ_j Ŝ_j[t])`.
+#[inline]
+pub fn apply_time_mixture_consistency(master_interleaved: &[f32], stems: &mut [[f32; STEM_COUNT]]) {
+    debug_assert_eq!(master_interleaved.len(), stems.len());
+    for (s, &x) in stems.iter_mut().zip(master_interleaved.iter()) {
+        let sum = s[0] + s[1] + s[2] + s[3];
+        let residual_quarter = (x - sum) * 0.25;
+        s[0] += residual_quarter;
+        s[1] += residual_quarter;
+        s[2] += residual_quarter;
+        s[3] += residual_quarter;
+    }
+}
+
+/// Chunk-level time-domain 4-stem separator trait (implemented by `OnnxHtDemucsSession` and tests).
+///
+/// `mix_44k_planar` is planar stereo `[L(0..HTDEMUCS_CHUNK_FRAMES), R(0..HTDEMUCS_CHUNK_FRAMES)]`.
+/// `raw_out` receives flat `[4, 2, HTDEMUCS_CHUNK_FRAMES]` in HTDemucs order `[drums, bass, other, vocals]`.
+trait ChunkStemSeparator {
+    fn separate_chunk(&mut self, mix_44k_planar: &[f32], raw_out: &mut Vec<f32>) -> Result<(), String>;
+}
+
+/// ONNX Runtime session wrapping `htdemucs_fp16weights.onnx` with DirectML (Windows) + CPU fallback.
+pub struct OnnxHtDemucsSession {
+    session: ort::session::Session,
+    pub provider_label: &'static str,
+}
+
+impl OnnxHtDemucsSession {
+    pub fn load(model_path: &Path) -> Result<Self, String> {
+        let env = ort_environment()?;
+        let ep_pref = std::env::var("MUSIC_DECK_STEM_EP")
+            .unwrap_or_else(|_| "cpu".to_string())
+            .to_ascii_lowercase();
+
+        #[cfg(target_os = "windows")]
+        if ep_pref == "dml" || ep_pref == "directml" {
+            let try_dml = || -> ort::Result<ort::session::Session> {
+                let dml = ort::ep::DirectML::default()
+                    .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+                    .build();
+                let mut builder = ort::session::Session::builder(&env)?;
+                builder = builder
+                    .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)?
+                    .with_memory_pattern(false)?
+                    .with_parallel_execution(false)?
+                    .with_execution_providers([dml])?;
+                builder.commit_from_file(model_path)
+            };
+            if let Ok(session) = try_dml() {
+                return Ok(Self {
+                    session,
+                    provider_label: "DirectML",
+                });
+            }
+        }
+
+        let threads = thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(4, 8))
+            .unwrap_or(4);
+        let load_cpu = || -> ort::Result<ort::session::Session> {
+            let mut builder = ort::session::Session::builder(&env)?;
+            builder = builder
+                .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
+                .with_intra_threads(threads)?;
+            builder.commit_from_file(model_path)
+        };
+        let session = load_cpu()
+            .map_err(|e| format!("failed to load ONNX stem model {}: {e}", model_path.display()))?;
+        Ok(Self {
+            session,
+            provider_label: "CPU",
+        })
+    }
+}
+
+impl ChunkStemSeparator for OnnxHtDemucsSession {
+    fn separate_chunk(&mut self, mix_44k_planar: &[f32], raw_out: &mut Vec<f32>) -> Result<(), String> {
+        debug_assert_eq!(mix_44k_planar.len(), 2 * HTDEMUCS_CHUNK_FRAMES);
+        let input = ort::value::TensorRef::from_array_view((
+            [1usize, 2, HTDEMUCS_CHUNK_FRAMES],
+            mix_44k_planar,
+        ))
+        .map_err(|e| format!("ort input tensor: {e}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs!["mix" => input])
+            .map_err(|e| format!("ort session run: {e}"))?;
+        let (_shape, data) = outputs["stems"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("ort extract stems: {e}"))?;
+        let expected = STEM_COUNT * 2 * HTDEMUCS_CHUNK_FRAMES;
+        if data.len() < expected {
+            return Err(format!(
+                "unexpected HTDemucs output len {} (expected {expected})",
+                data.len()
+            ));
+        }
+        raw_out.clear();
+        raw_out.extend_from_slice(&data[..expected]);
+        Ok(())
+    }
+}
+
+/// Streaming overlap-add chunk processor for time-domain 4-stem HTDemucs (`343,980` @ 44.1 kHz).
+///
+/// - **Progressive startup:** emits the first ~1.0 s immediately once 2.0 s of PCM is buffered.
+/// - **Steady-state OLA:** runs full 7.80 s windows with 1.0 s raised-cosine Hann crossfade.
+/// - **Sample-rate agnostic:** resamples `src_sr` ↔ `44.1 kHz` with exact frame-count preservation
+///   and applies time-domain mixture-consistency projection against the original `src_sr` master.
+struct HtDemucsStreamState {
+    channels: usize,
+    sample_rate: u32,
+    chunk_src_frames: usize,
+    overlap_src_frames: usize,
+    hop_src_frames: usize,
+    bootstrap_src_frames: usize,
+    bootstrapped: bool,
+    in_buf: Vec<f32>,
+    prev_tail: Vec<[f32; STEM_COUNT]>,
+    mix_44k: Vec<f32>,
+    stems_44k_raw: Vec<f32>,
+    chunk_out: Vec<[f32; STEM_COUNT]>,
+}
+
+impl HtDemucsStreamState {
+    fn new(channels: usize, sample_rate: u32) -> Self {
+        let ch = channels.max(1);
+        let sr = sample_rate.max(1);
+        let chunk_src_frames = (((HTDEMUCS_CHUNK_FRAMES as u64 * sr as u64) + (HTDEMUCS_SR as u64 / 2))
+            / HTDEMUCS_SR as u64)
+            .max(4096) as usize;
+        let overlap_src_frames = (sr as usize).min(chunk_src_frames / 3).max(1024);
+        let hop_src_frames = chunk_src_frames - overlap_src_frames;
+        let bootstrap_src_frames = (sr as usize * 2)
+            .min(chunk_src_frames)
+            .max(overlap_src_frames + 1024);
+
+        Self {
+            channels: ch,
+            sample_rate: sr,
+            chunk_src_frames,
+            overlap_src_frames,
+            hop_src_frames,
+            bootstrap_src_frames,
+            bootstrapped: false,
+            in_buf: Vec::with_capacity(chunk_src_frames * ch),
+            prev_tail: Vec::new(),
+            mix_44k: vec![0.0f32; 2 * HTDEMUCS_CHUNK_FRAMES],
+            stems_44k_raw: Vec::with_capacity(STEM_COUNT * 2 * HTDEMUCS_CHUNK_FRAMES),
+            chunk_out: Vec::with_capacity(chunk_src_frames * ch),
+        }
+    }
+
+    fn process_interleaved_f32<S: ChunkStemSeparator>(
+        &mut self,
+        sep: &mut S,
+        input: &[f32],
+        out: &mut Vec<[f32; STEM_COUNT]>,
+    ) -> Result<(), String> {
+        let ch = self.channels;
+        debug_assert_eq!(input.len() % ch, 0);
+        self.in_buf.extend_from_slice(input);
+
+        if !self.bootstrapped && self.in_buf.len() / ch >= self.bootstrap_src_frames {
+            let n = self.bootstrap_src_frames;
+            self.run_window(sep, n)?;
+            let emit_frames = n - self.overlap_src_frames;
+            out.extend_from_slice(&self.chunk_out[..emit_frames * ch]);
+            self.prev_tail.clear();
+            self.prev_tail.extend_from_slice(&self.chunk_out[emit_frames * ch..n * ch]);
+            self.in_buf.drain(..emit_frames * ch);
+            self.bootstrapped = true;
+        }
+
+        while self.in_buf.len() / ch >= self.chunk_src_frames {
+            let n = self.chunk_src_frames;
+            self.run_window(sep, n)?;
+            self.apply_overlap_crossfade(n);
+            let emit_frames = self.hop_src_frames;
+            out.extend_from_slice(&self.chunk_out[..emit_frames * ch]);
+            self.prev_tail.clear();
+            self.prev_tail.extend_from_slice(&self.chunk_out[emit_frames * ch..n * ch]);
+            self.in_buf.drain(..emit_frames * ch);
+        }
+
+        Ok(())
+    }
+
+    fn flush<S: ChunkStemSeparator>(
+        &mut self,
+        sep: &mut S,
+        out: &mut Vec<[f32; STEM_COUNT]>,
+    ) -> Result<(), String> {
+        let ch = self.channels;
+        let rem_frames = self.in_buf.len() / ch;
+        if rem_frames == 0 {
+            return Ok(());
+        }
+        self.run_window(sep, rem_frames)?;
+        self.apply_overlap_crossfade(rem_frames);
+        out.extend_from_slice(&self.chunk_out[..rem_frames * ch]);
+        self.in_buf.clear();
+        self.prev_tail.clear();
+        Ok(())
+    }
+
+    fn run_window<S: ChunkStemSeparator>(&mut self, sep: &mut S, src_frames: usize) -> Result<(), String> {
+        let ch = self.channels;
+        let master_slice = &self.in_buf[..src_frames * ch];
+        let valid_44k = resample_interleaved_to_planar_44k(
+            master_slice,
+            ch,
+            self.sample_rate,
+            &mut self.mix_44k,
+        );
+        sep.separate_chunk(&self.mix_44k, &mut self.stems_44k_raw)?;
+        self.chunk_out.clear();
+        resample_htdemucs_44k_to_src(
+            &self.stems_44k_raw,
+            valid_44k,
+            src_frames,
+            ch,
+            master_slice,
+            &mut self.chunk_out,
+        );
+        Ok(())
+    }
+
+    fn apply_overlap_crossfade(&mut self, cur_frames: usize) {
+        let ch = self.channels;
+        let ov = (self.prev_tail.len() / ch).min(cur_frames);
+        if ov == 0 {
+            return;
+        }
+        let inv = PI / ov as f32;
+        for f in 0..ov {
+            let w_cur = 0.5 * (1.0 - (f as f32 * inv).cos());
+            let w_prev = 1.0 - w_cur;
+            for c in 0..ch {
+                let idx = f * ch + c;
+                let p = self.prev_tail[idx];
+                let q = self.chunk_out[idx];
+                self.chunk_out[idx] = [
+                    p[0] * w_prev + q[0] * w_cur,
+                    p[1] * w_prev + q[1] * w_cur,
+                    p[2] * w_prev + q[2] * w_cur,
+                    p[3] * w_prev + q[3] * w_cur,
+                ];
+            }
+        }
+    }
+}
+
+fn resample_interleaved_to_planar_44k(
+    interleaved: &[f32],
+    ch: usize,
+    src_sr: u32,
+    dst_planar_44k: &mut [f32],
+) -> usize {
+    dst_planar_44k.fill(0.0);
+    let src_frames = interleaved.len() / ch;
+    if src_frames == 0 {
+        return 0;
+    }
+    let valid_44k = if src_sr == HTDEMUCS_SR {
+        src_frames.min(HTDEMUCS_CHUNK_FRAMES)
+    } else {
+        (((src_frames as u64 * HTDEMUCS_SR as u64) + (src_sr as u64 / 2)) / src_sr as u64)
+            .clamp(1, HTDEMUCS_CHUNK_FRAMES as u64) as usize
+    };
+    let (dst_l, dst_r) = dst_planar_44k.split_at_mut(HTDEMUCS_CHUNK_FRAMES);
+
+    if src_sr == HTDEMUCS_SR {
+        if ch == 1 {
+            for f in 0..valid_44k {
+                let v = interleaved[f];
+                dst_l[f] = v;
+                dst_r[f] = v;
+            }
+        } else {
+            for f in 0..valid_44k {
+                dst_l[f] = interleaved[f * ch];
+                dst_r[f] = interleaved[f * ch + 1];
+            }
+        }
+        return valid_44k;
+    }
+
+    let ratio = src_sr as f64 / HTDEMUCS_SR as f64;
+    let last = (src_frames - 1) as f64;
+    for f in 0..valid_44k {
+        let pos = (f as f64 * ratio).min(last);
+        let i0 = pos.floor() as usize;
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        if ch == 1 {
+            let v = interleaved[i0] * (1.0 - frac) + interleaved[i1] * frac;
+            dst_l[f] = v;
+            dst_r[f] = v;
+        } else {
+            let l = interleaved[i0 * ch] * (1.0 - frac) + interleaved[i1 * ch] * frac;
+            let r = interleaved[i0 * ch + 1] * (1.0 - frac) + interleaved[i1 * ch + 1] * frac;
+            dst_l[f] = l;
+            dst_r[f] = r;
+        }
+    }
+    valid_44k
+}
+
+fn resample_htdemucs_44k_to_src(
+    raw_44k: &[f32],
+    valid_44k: usize,
+    src_frames: usize,
+    ch: usize,
+    master_interleaved: &[f32],
+    out_stems: &mut Vec<[f32; STEM_COUNT]>,
+) {
+    let start_len = out_stems.len();
+    out_stems.resize(start_len + src_frames * ch, [0.0; STEM_COUNT]);
+    if src_frames == 0 || valid_44k == 0 {
+        return;
+    }
+    let out_slice = &mut out_stems[start_len..];
+    let stride_stem = 2 * HTDEMUCS_CHUNK_FRAMES;
+    let stride_ch = HTDEMUCS_CHUNK_FRAMES;
+
+    if valid_44k == src_frames {
+        for f in 0..src_frames {
+            if ch == 1 {
+                let mut v = [0.0f32; STEM_COUNT];
+                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
+                    let base = ht_s * stride_stem;
+                    v[deck_s] = 0.5 * (raw_44k[base + f] + raw_44k[base + stride_ch + f]);
+                }
+                out_slice[f] = v;
+            } else {
+                let mut vl = [0.0f32; STEM_COUNT];
+                let mut vr = [0.0f32; STEM_COUNT];
+                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
+                    let base = ht_s * stride_stem;
+                    vl[deck_s] = raw_44k[base + f];
+                    vr[deck_s] = raw_44k[base + stride_ch + f];
+                }
+                out_slice[f * ch] = vl;
+                out_slice[f * ch + 1] = vr;
+            }
+        }
+    } else {
+        let ratio = valid_44k as f64 / src_frames as f64;
+        let last = (valid_44k - 1) as f64;
+        for f in 0..src_frames {
+            let pos = (f as f64 * ratio).min(last);
+            let i0 = pos.floor() as usize;
+            let i1 = (i0 + 1).min(valid_44k - 1);
+            let frac = (pos - i0 as f64) as f32;
+            let inv_frac = 1.0 - frac;
+            if ch == 1 {
+                let mut v = [0.0f32; STEM_COUNT];
+                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
+                    let base = ht_s * stride_stem;
+                    let l = raw_44k[base + i0] * inv_frac + raw_44k[base + i1] * frac;
+                    let r = raw_44k[base + stride_ch + i0] * inv_frac
+                        + raw_44k[base + stride_ch + i1] * frac;
+                    v[deck_s] = 0.5 * (l + r);
+                }
+                out_slice[f] = v;
+            } else {
+                let mut vl = [0.0f32; STEM_COUNT];
+                let mut vr = [0.0f32; STEM_COUNT];
+                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
+                    let base = ht_s * stride_stem;
+                    vl[deck_s] = raw_44k[base + i0] * inv_frac + raw_44k[base + i1] * frac;
+                    vr[deck_s] = raw_44k[base + stride_ch + i0] * inv_frac
+                        + raw_44k[base + stride_ch + i1] * frac;
+                }
+                out_slice[f * ch] = vl;
+                out_slice[f * ch + 1] = vr;
+            }
+        }
+    }
+
+    apply_time_mixture_consistency(master_interleaved, out_slice);
+}
 
 /// Pluggable 4-head spectral separator operating in the complex STFT domain.
 ///
@@ -435,6 +880,11 @@ impl Drop for StemWorker {
     }
 }
 
+enum ActiveStemProcessor {
+    Cola(ColaStemProcessor),
+    HtDemucs(Box<HtDemucsStreamState>),
+}
+
 struct ActiveStemJob {
     _epoch: u64,
     channels: usize,
@@ -443,7 +893,7 @@ struct ActiveStemJob {
     pcm_eof: Arc<AtomicBool>,
     stem_out: Producer<[f32; STEM_COUNT]>,
     stem_eof: Arc<AtomicBool>,
-    processor: Option<ColaStemProcessor>,
+    processor: Option<ActiveStemProcessor>,
     pending: Vec<[f32; STEM_COUNT]>,
     pending_off: usize,
     finished: bool,
@@ -453,14 +903,21 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
     let mut job: Option<ActiveStemJob> = None;
     let mut in_f32: Vec<f32> = Vec::new();
     let mut out_stems: Vec<[f32; STEM_COUNT]> = Vec::new();
+    let mut onnx_session: Option<OnnxHtDemucsSession> = None;
+    let mut onnx_load_attempted = false;
 
     loop {
         let active = warm_flag.load(Ordering::Acquire) && job.as_ref().is_some_and(|j| !j.finished);
         let cmd = if active {
-            let has_work = job
+            let has_work = job.as_ref().is_some_and(|j| {
+                j.pending_off < j.pending.len()
+                    || j.pcm_in.slots() >= HOP_SIZE * j.channels
+                    || (j.pcm_eof.load(Ordering::Acquire) && j.pcm_in.is_empty())
+            });
+            let out_ready = job
                 .as_ref()
-                .is_some_and(|j| j.pending_off < j.pending.len() || j.pcm_in.slots() >= HOP_SIZE * j.channels);
-            if has_work && job.as_ref().is_some_and(|j| j.stem_out.slots() >= HOP_SIZE * j.channels) {
+                .is_some_and(|j| j.stem_out.slots() >= HOP_SIZE * j.channels);
+            if has_work && out_ready {
                 rx.try_recv().ok()
             } else {
                 match rx.recv_timeout(Duration::from_millis(3)) {
@@ -477,11 +934,17 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         };
 
         if let Some(c) = cmd {
-            if !apply_stem_cmd(c, &mut job, &warm_flag) {
+            if !apply_stem_cmd(c, &mut job, &warm_flag, &mut onnx_session, &mut onnx_load_attempted) {
                 break;
             }
             while let Ok(more) = rx.try_recv() {
-                if !apply_stem_cmd(more, &mut job, &warm_flag) {
+                if !apply_stem_cmd(
+                    more,
+                    &mut job,
+                    &warm_flag,
+                    &mut onnx_session,
+                    &mut onnx_load_attempted,
+                ) {
                     return;
                 }
             }
@@ -495,9 +958,42 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             continue;
         }
 
-        // Lazy-initialize FFT plans only once warmed.
+        // Lazy-load ONNX session only once warmed (P1-4: 0 MB VRAM while dormant).
+        if !onnx_load_attempted {
+            onnx_load_attempted = true;
+            if let Some(model_path) = resolve_stem_model_path() {
+                match OnnxHtDemucsSession::load(&model_path) {
+                    Ok(sess) => {
+                        eprintln!(
+                            "[stem-worker] loaded HTDemucs ONNX ({}) from {}",
+                            sess.provider_label,
+                            model_path.display()
+                        );
+                        onnx_session = Some(sess);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[stem-worker] ONNX load failed ({err}); falling back to BandSplitColaBackend"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Lazy-initialize per-stream processor only once warmed.
         let proc = j.processor.get_or_insert_with(|| {
-            ColaStemProcessor::new(j.channels, j.sample_rate, Box::new(BandSplitColaBackend))
+            if onnx_session.is_some() {
+                ActiveStemProcessor::HtDemucs(Box::new(HtDemucsStreamState::new(
+                    j.channels,
+                    j.sample_rate,
+                )))
+            } else {
+                ActiveStemProcessor::Cola(ColaStemProcessor::new(
+                    j.channels,
+                    j.sample_rate,
+                    Box::new(BandSplitColaBackend),
+                ))
+            }
         });
 
         // Flush pending output first.
@@ -520,8 +1016,12 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             continue;
         }
 
+        let max_batch_frames = match proc {
+            ActiveStemProcessor::Cola(_) => HOP_SIZE * 2,
+            ActiveStemProcessor::HtDemucs(_) => HOP_SIZE * 16,
+        };
         let avail_samples = j.pcm_in.slots();
-        let take_frames = (avail_samples / j.channels).min(HOP_SIZE * 2);
+        let take_frames = (avail_samples / j.channels).min(max_batch_frames);
         if take_frames > 0 {
             let take_samples = take_frames * j.channels;
             in_f32.clear();
@@ -534,11 +1034,39 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
                 chunk.commit_all();
             }
             out_stems.clear();
-            proc.process_interleaved_f32(&in_f32, &mut out_stems);
+            match proc {
+                ActiveStemProcessor::Cola(cola) => {
+                    cola.process_interleaved_f32(&in_f32, &mut out_stems);
+                }
+                ActiveStemProcessor::HtDemucs(ht) => {
+                    if let Some(sess) = onnx_session.as_mut() {
+                        if let Err(err) = ht.process_interleaved_f32(sess, &in_f32, &mut out_stems) {
+                            eprintln!("[stem-worker] HTDemucs inference error ({err}); switching stream to COLA");
+                            let mut fallback = ColaStemProcessor::new(
+                                j.channels,
+                                j.sample_rate,
+                                Box::new(BandSplitColaBackend),
+                            );
+                            fallback.process_interleaved_f32(&in_f32, &mut out_stems);
+                            *proc = ActiveStemProcessor::Cola(fallback);
+                            onnx_session = None;
+                        }
+                    }
+                }
+            }
             push_stems_to_ring(j, &out_stems);
         } else if j.pcm_eof.load(Ordering::Acquire) && j.pcm_in.is_empty() {
             out_stems.clear();
-            proc.flush(&mut out_stems);
+            match proc {
+                ActiveStemProcessor::Cola(cola) => cola.flush(&mut out_stems),
+                ActiveStemProcessor::HtDemucs(ht) => {
+                    if let Some(sess) = onnx_session.as_mut() {
+                        if let Err(err) = ht.flush(sess, &mut out_stems) {
+                            eprintln!("[stem-worker] HTDemucs flush error: {err}");
+                        }
+                    }
+                }
+            }
             push_stems_to_ring(j, &out_stems);
             j.stem_eof.store(true, Ordering::Release);
             j.finished = true;
@@ -563,12 +1091,20 @@ fn push_stems_to_ring(j: &mut ActiveStemJob, stems: &[[f32; STEM_COUNT]]) {
     }
 }
 
-fn apply_stem_cmd(cmd: StemCmd, job: &mut Option<ActiveStemJob>, warm_flag: &Arc<AtomicBool>) -> bool {
+fn apply_stem_cmd(
+    cmd: StemCmd,
+    job: &mut Option<ActiveStemJob>,
+    warm_flag: &Arc<AtomicBool>,
+    onnx_session: &mut Option<OnnxHtDemucsSession>,
+    onnx_load_attempted: &mut bool,
+) -> bool {
     match cmd {
         StemCmd::SetWarm(active) => {
             warm_flag.store(active, Ordering::Release);
             if !active {
-                // Release FFT plans & working buffers when dormant.
+                // Release ONNX GPU/VRAM session, FFT plans & working buffers when dormant.
+                *onnx_session = None;
+                *onnx_load_attempted = false;
                 if let Some(j) = job.as_mut() {
                     j.processor = None;
                     j.pending.clear();
@@ -607,6 +1143,8 @@ fn apply_stem_cmd(cmd: StemCmd, job: &mut Option<ActiveStemJob>, warm_flag: &Arc
         }
         StemCmd::Shutdown => {
             *job = None;
+            *onnx_session = None;
+            *onnx_load_attempted = false;
             false
         }
     }
@@ -778,5 +1316,94 @@ mod tests {
         worker.set_warm(false);
         assert!(!worker.is_warm());
         worker.shutdown();
+    }
+
+    struct BiasedChunkMock;
+    impl ChunkStemSeparator for BiasedChunkMock {
+        fn separate_chunk(&mut self, mix_44k_planar: &[f32], raw_out: &mut Vec<f32>) -> Result<(), String> {
+            raw_out.resize(STEM_COUNT * 2 * HTDEMUCS_CHUNK_FRAMES, 0.0);
+            let weights = [0.22f32, 0.19, 0.14, 0.31]; // deliberately sums to 0.86 != 1.0
+            for (s, &w) in weights.iter().enumerate() {
+                let dst = &mut raw_out[s * 2 * HTDEMUCS_CHUNK_FRAMES..(s + 1) * 2 * HTDEMUCS_CHUNK_FRAMES];
+                for (o, &x) in dst.iter_mut().zip(mix_44k_planar.iter()) {
+                    *o = x * w;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn htdemucs_ola_preserves_exact_frame_count_and_sum_to_master_at_44k_and_48k() {
+        for &sr in &[44_100u32, 48_000u32] {
+            let frames = sr as usize * 12; // 12 seconds -> bootstrap + steady-state OLA + flush
+            let input = make_broadband_signal(frames, sr);
+            let mut st = HtDemucsStreamState::new(2, sr);
+            let mut sep = BiasedChunkMock;
+            let mut out = Vec::new();
+            for chunk in input.chunks(4096 * 2) {
+                st.process_interleaved_f32(&mut sep, chunk, &mut out).unwrap();
+            }
+            st.flush(&mut sep, &mut out).unwrap();
+            assert_eq!(out.len(), input.len(), "frame count mismatch at sr={sr}");
+
+            let mut max_err = 0.0f32;
+            for (s, &x) in out.iter().zip(input.iter()) {
+                let sum = s[0] + s[1] + s[2] + s[3];
+                max_err = max_err.max((sum - x).abs());
+            }
+            assert!(
+                max_err < 1e-5,
+                "HTDemucs OLA sum-to-master error {max_err} too large at sr={sr}"
+            );
+        }
+    }
+
+    #[test]
+    fn htdemucs_real_onnx_smoke_and_rtf() {
+        let Some(model_path) = resolve_stem_model_path() else {
+            eprintln!("[skip] no local HTDemucs ONNX model found");
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let mut sess = OnnxHtDemucsSession::load(&model_path).expect("load HTDemucs ONNX");
+        let load_ms = t0.elapsed().as_millis();
+
+        let sr = 44_100u32;
+        let frames = HTDEMUCS_CHUNK_FRAMES;
+        let input = make_broadband_signal(frames, sr);
+        let mut mix_44k = vec![0.0f32; 2 * HTDEMUCS_CHUNK_FRAMES];
+        let valid_44k = resample_interleaved_to_planar_44k(&input, 2, sr, &mut mix_44k);
+        assert_eq!(valid_44k, HTDEMUCS_CHUNK_FRAMES);
+
+        let mut raw_out = Vec::new();
+        // Warmup run + timed run
+        sess.separate_chunk(&mix_44k, &mut raw_out).expect("warmup inference");
+        let t1 = std::time::Instant::now();
+        sess.separate_chunk(&mix_44k, &mut raw_out).expect("timed inference");
+        let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let audio_ms = (HTDEMUCS_CHUNK_FRAMES as f64 / HTDEMUCS_SR as f64) * 1000.0;
+        let rtf = infer_ms / audio_ms;
+
+        let mut out_stems = Vec::new();
+        resample_htdemucs_44k_to_src(&raw_out, valid_44k, frames, 2, &input, &mut out_stems);
+        let mut max_err = 0.0f32;
+        let mut stem_energy = [0.0f64; STEM_COUNT];
+        for (s, &x) in out_stems.iter().zip(input.iter()) {
+            let sum = s[0] + s[1] + s[2] + s[3];
+            max_err = max_err.max((sum - x).abs());
+            for k in 0..STEM_COUNT {
+                stem_energy[k] += (s[k] as f64) * (s[k] as f64);
+            }
+        }
+        eprintln!(
+            "[htdemucs-onnx] provider={} load={}ms infer={:.1}ms audio={:.0}ms RTF={:.4} max_sum_err={:.2e} energy={:?}",
+            sess.provider_label, load_ms, infer_ms, audio_ms, rtf, max_err, stem_energy
+        );
+        assert!(max_err < 1e-4, "real ONNX sum-to-master error {max_err} too large");
+        assert!(
+            stem_energy.iter().any(|&e| e > 1.0),
+            "expected non-zero separated stem energy"
+        );
     }
 }

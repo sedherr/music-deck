@@ -4637,7 +4637,7 @@ input[type="range"].rd-slider:focus-visible {
 
 .insp-sim-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 6px;
   padding: 4px 6px;
@@ -4708,16 +4708,6 @@ input[type="range"].rd-slider:focus-visible {
 .insp-chip-transition {
   color: #c084fc;
   border-color: #3f2b56;
-}
-
-.insp-sim-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.insp-sim-dismiss:hover {
-  color: #f87171;
 }
 
 .rail-gems {

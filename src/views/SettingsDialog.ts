@@ -1773,39 +1773,39 @@ export class SettingsController {
         </div>
       </div>
       <div class="settings-section">
-        <h3>Local Vector Sidecar &amp; Private Taste Head</h3>
+        <h3>On-Device Similarity &amp; Taste</h3>
         <div class="settings-info-card">
           <div class="settings-kv-row">
-            <span class="muted">Local Sidecar (MDVC v1)</span>
+            <span class="muted">Audio Index</span>
             <span>${
               this.localSidecar
                 ? this.localSidecar.loaded
-                  ? `Loaded · ${this.localSidecar.mapped_tracks.toLocaleString()} / ${this.localSidecar.num_slots.toLocaleString()} tracks (${fmtBytes(this.localSidecar.hot_ram_bytes)} hot RAM)`
-                  : "Not built yet (using UMAP / music-core fallback)"
+                  ? `Ready · ${this.localSidecar.mapped_tracks.toLocaleString()} / ${this.localSidecar.num_slots.toLocaleString()} tracks (${fmtBytes(this.localSidecar.hot_ram_bytes)} RAM)`
+                  : "Not built yet (using fallback)"
                 : "Checking…"
             }</span>
           </div>
           <div class="settings-kv-row">
-            <span class="muted">Taste Head (MDTH v1)</span>
+            <span class="muted">Taste Learning</span>
             <span>${
               this.tasteHead
                 ? this.tasteHead.paused
-                  ? `Paused (${this.tasteHead.event_count} events)`
+                  ? `Paused (${this.tasteHead.event_count} listens)`
                   : this.tasteHead.active
-                    ? `Active · α=${Math.round(this.tasteHead.alpha * 100)}% (${this.tasteHead.event_count} events, ${this.tasteHead.anchor_count} anchors)`
-                    : `Warming up · ${this.tasteHead.event_count} / ${this.tasteHead.min_events_gate} events`
+                    ? `Active · ${Math.round(this.tasteHead.alpha * 100)}% weight (${this.tasteHead.event_count} listens, ${this.tasteHead.anchor_count} likes)`
+                    : `Warming up · ${this.tasteHead.event_count} / ${this.tasteHead.min_events_gate} listens`
                 : "Checking…"
             }</span>
           </div>
           <div class="settings-kv-row">
-            <span class="muted">Local Footprint</span>
-            <span>${this.tasteHead ? (this.tasteHead.file_bytes > 0 ? fmtBytes(this.tasteHead.file_bytes) : "Not persisted yet (< 512 KB)") : "—"}</span>
+            <span class="muted">Saved Profile</span>
+            <span>${this.tasteHead ? (this.tasteHead.file_bytes > 0 ? fmtBytes(this.tasteHead.file_bytes) : "Not saved yet (< 512 KB)") : "—"}</span>
           </div>
           <div class="settings-row" style="margin-top:8px;gap:8px;">
             <button type="button" class="settings-btn" id="set-taste-toggle-pause">${this.tasteHead?.paused ? "Resume Learning" : "Pause Learning"}</button>
-            <button type="button" class="settings-btn" id="set-taste-reset">Reset Taste Head</button>
+            <button type="button" class="settings-btn" id="set-taste-reset">Reset Taste</button>
           </div>
-          <div class="settings-hint">Learns privately on-device from full listens, ratings, and curation overrides. Zero cloud telemetry.</div>
+          <div class="settings-hint">Learns privately on-device from full listens, ratings, and your feedback. Zero cloud telemetry.</div>
         </div>
       </div>
     `;
@@ -1837,20 +1837,20 @@ export class SettingsController {
       const nextPaused = !(this.tasteHead?.paused ?? false);
       try {
         this.tasteHead = await api.setTasteHeadPaused(nextPaused);
-        toast(nextPaused ? "Local taste learning paused" : "Local taste learning resumed");
+        toast(nextPaused ? "Taste learning paused" : "Taste learning resumed");
         this.renderBody();
       } catch (e) {
-        toast(`Could not update taste head: ${e}`, "error");
+        toast(`Could not update taste learning: ${e}`, "error");
       }
     });
 
     body.querySelector("#set-taste-reset")?.addEventListener("click", async () => {
       try {
         this.tasteHead = await api.resetTasteHead();
-        toast("Local taste head reset");
+        toast("Taste profile reset");
         this.renderBody();
       } catch (e) {
-        toast(`Could not reset taste head: ${e}`, "error");
+        toast(`Could not reset taste profile: ${e}`, "error");
       }
     });
 

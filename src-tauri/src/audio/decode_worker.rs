@@ -14,8 +14,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::decoder::TrackDecoder;
 
-/// ~5.46 seconds of stereo PCM at 48 kHz (2 MB) so 4s stem lookahead never starves.
-pub const DECODE_RING_SAMPLES: usize = 1 << 19;
+/// ~10.92 seconds of stereo PCM at 48 kHz (4 MB) so 7.8s neural stem lookahead never starves.
+pub const DECODE_RING_SAMPLES: usize = 1 << 20;
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
 pub struct DecodeStream {

@@ -48,8 +48,10 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 roaring = "0.10"
 half = "2"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
 
 [target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "directml", "api-31"] }
 wasapi = "0.17"
 windows-core = "0.58"
 # `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
