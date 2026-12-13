@@ -66,6 +66,20 @@ pub fn set_dac_lock(state: State<'_, AppState>, locked: bool) -> R<()> {
 }
 
 #[tauri::command]
+pub fn set_stem_gains(state: State<'_, AppState>, gains_db: Vec<f32>) -> R<()> {
+    let mut g = [0.0f32; 4];
+    for (i, v) in gains_db.into_iter().take(4).enumerate() {
+        g[i] = v;
+    }
+    state.engine.send(EngineCmd::SetStemGains(g))
+}
+
+#[tauri::command]
+pub fn set_stem_strip_open(state: State<'_, AppState>, open: bool) -> R<()> {
+    state.engine.send(EngineCmd::SetStemStripOpen(open))
+}
+
+#[tauri::command]
 pub fn preview_track(state: State<'_, AppState>, track_id: String, start_ratio: Option<f32>) -> R<()> {
     let t = lookup(&state, &track_id)?;
     state.engine.start_preview(playable(&t, None), start_ratio.unwrap_or(0.35))

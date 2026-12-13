@@ -264,6 +264,41 @@ impl AudioOutput {
     }
 }
 
+/// Zero-alloc slice packing mirror for non-Windows builds.
+pub fn pack_int_into(samples: &[i32], store_bits: u32, dst: &mut [u8]) -> usize {
+    let bps = (store_bits / 8) as usize;
+    let total = samples.len() * bps;
+    debug_assert!(dst.len() >= total);
+    match store_bits {
+        32 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&s.to_le_bytes());
+            }
+        }
+        24 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(3)) {
+                chunk.copy_from_slice(&s.to_le_bytes()[1..4]);
+            }
+        }
+        16 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&s.to_le_bytes()[2..4]);
+            }
+        }
+        other => panic!("unsupported container width {other}"),
+    }
+    total
+}
+
+/// No-op MMCSS guard on non-Windows platforms.
+pub struct MmcssProAudioGuard;
+
+impl MmcssProAudioGuard {
+    pub fn enter() -> Self {
+        Self
+    }
+}
+
 pub fn pack_int(samples: &[i32], store_bits: u32, out: &mut Vec<u8>) {
     out.clear();
     match store_bits {

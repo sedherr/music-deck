@@ -827,9 +827,9 @@ export function createPreviewBackend(): Backend {
       status.container = locked ? (t?.bit_depth === 16 ? "16/16" : "32/24") : "32f";
       publish();
     },
-    preview_track: () => {
-      if (status.dac_locked) throw "DAC_LOCKED";
-    },
+    set_stem_gains: () => {},
+    set_stem_strip_open: () => {},
+    preview_track: () => {},
     stop_preview: () => {},
     engine_status: () => ({ ...status, mode: mode() }),
     list_audio_devices: () => [

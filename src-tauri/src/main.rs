@@ -63,6 +63,11 @@ fn main() {
         let code = verify::run_stage4();
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--rt-torture") {
+        attach_parent_console();
+        let code = verify::run_rt_torture();
+        std::process::exit(code);
+    }
     if std::env::args().any(|a| a == "--build-sidecar") {
         attach_parent_console();
         let cli_args: Vec<String> = std::env::args().skip(1).collect();
@@ -149,6 +154,8 @@ fn main() {
             commands::set_volume,
             commands::set_pitch,
             commands::set_dac_lock,
+            commands::set_stem_gains,
+            commands::set_stem_strip_open,
             commands::preview_track,
             commands::stop_preview,
             commands::engine_status,

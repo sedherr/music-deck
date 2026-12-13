@@ -6,14 +6,16 @@
 
 #[cfg(windows)]
 pub use super::wasapi_out::{
-    is_device_invalidated_error, list_render_devices, pack_int, select_endpoint,
-    select_endpoint_named, unpack_int, AudioOutput, DeviceWatcher, Endpoint, OutKind,
+    is_device_invalidated_error, list_render_devices, pack_int, pack_int_into, select_endpoint,
+    select_endpoint_named, unpack_int, AudioOutput, DeviceWatcher, Endpoint, MmcssProAudioGuard,
+    OutKind,
 };
 
 #[cfg(not(windows))]
 pub use super::cpal_out::{
-    is_device_invalidated_error, list_render_devices, pack_int, select_endpoint,
-    select_endpoint_named, unpack_int, AudioOutput, Endpoint, OutKind,
+    is_device_invalidated_error, list_render_devices, pack_int, pack_int_into, select_endpoint,
+    select_endpoint_named, unpack_int, AudioOutput, DeviceWatcher, Endpoint, MmcssProAudioGuard,
+    OutKind,
 };
 
 /// One render device, as `list_audio_devices` reports it. Defined once here (not per backend) so

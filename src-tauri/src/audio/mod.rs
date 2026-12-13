@@ -2,6 +2,7 @@
 pub mod cpal_out;
 pub mod decode_worker;
 pub mod decoder;
+pub mod dsp_crossfade;
 pub mod engine;
 pub mod media_controls;
 pub mod output;
@@ -9,6 +10,7 @@ pub mod radio;
 pub mod rt_metrics;
 #[cfg(windows)]
 pub mod smtc;
+pub mod stem_worker;
 #[cfg(windows)]
 pub mod wasapi_out;
 

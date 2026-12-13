@@ -324,15 +324,40 @@ impl Drop for AudioOutput {
     }
 }
 
-/// Bit-exact packing of left-justified `i32` into a little-endian integer container.
-pub fn pack_int(samples: &[i32], store_bits: u32, out: &mut Vec<u8>) {
-    out.reserve(samples.len() * (store_bits as usize / 8));
+/// Bit-exact packing of left-justified `i32` into a pre-sized little-endian byte slice
+/// (zero allocation on the RT render thread). Returns bytes written.
+pub fn pack_int_into(samples: &[i32], store_bits: u32, dst: &mut [u8]) -> usize {
+    let bps = (store_bits / 8) as usize;
+    let total = samples.len() * bps;
+    debug_assert!(dst.len() >= total);
     match store_bits {
-        32 => samples.iter().for_each(|s| out.extend_from_slice(&s.to_le_bytes())),
-        24 => samples.iter().for_each(|s| out.extend_from_slice(&s.to_le_bytes()[1..4])),
-        16 => samples.iter().for_each(|s| out.extend_from_slice(&s.to_le_bytes()[2..4])),
+        32 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&s.to_le_bytes());
+            }
+        }
+        24 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(3)) {
+                chunk.copy_from_slice(&s.to_le_bytes()[1..4]);
+            }
+        }
+        16 => {
+            for (s, chunk) in samples.iter().zip(dst[..total].chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&s.to_le_bytes()[2..4]);
+            }
+        }
         other => panic!("unsupported container width {other}"),
     }
+    total
+}
+
+/// Bit-exact packing of left-justified `i32` into a little-endian integer container.
+pub fn pack_int(samples: &[i32], store_bits: u32, out: &mut Vec<u8>) {
+    let bps = (store_bits / 8) as usize;
+    let start = out.len();
+    let total = samples.len() * bps;
+    out.resize(start + total, 0);
+    pack_int_into(samples, store_bits, &mut out[start..start + total]);
 }
 
 /// Inverse of [`pack_int`] (used by the verifier to prove the round trip is lossless).
@@ -378,13 +403,38 @@ pub fn is_device_invalidated_error(err: &str) -> bool {
 
 // -------------------------------------------------------------------- Windows IMMNotificationClient
 
-use windows::core::{implement, PCWSTR};
+use windows::core::{implement, w, PCWSTR};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+
+/// RAII guard elevating the current OS thread to Windows MMCSS `"Pro Audio"` real-time priority.
+pub struct MmcssProAudioGuard {
+    handle: Option<HANDLE>,
+}
+
+impl MmcssProAudioGuard {
+    pub fn enter() -> Self {
+        let mut task_index: u32 = 0;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index).ok() };
+        Self { handle }
+    }
+}
+
+impl Drop for MmcssProAudioGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(h);
+            }
+        }
+    }
+}
 
 #[implement(IMMNotificationClient)]
 struct DefaultDeviceCallback {

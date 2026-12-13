@@ -382,6 +382,8 @@ export const api = {
   setVolume: (volume: number) => backend.call("set_volume", { volume }),
   setPitch: (pitch: number) => backend.call("set_pitch", { pitch }),
   setDacLock: (locked: boolean) => backend.call("set_dac_lock", { locked }),
+  setStemGains: (gainsDb: [number, number, number, number]) => backend.call("set_stem_gains", { gainsDb }),
+  setStemStripOpen: (open: boolean) => backend.call("set_stem_strip_open", { open }),
   previewTrack: (trackId: string, startRatio = 0.35) =>
     backend.call("preview_track", { trackId, startRatio }),
   stopPreview: () => backend.call("stop_preview"),

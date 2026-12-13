@@ -905,3 +905,225 @@ pub fn run_stage4() -> i32 {
     if pass { 0 } else { 1 }
 }
 
+/// `music-deck --rt-torture`: RFC-001 M5 hard-RT gate (pinned 256f @ 48 kHz Exclusive,
+/// MMCSS "Pro Audio", dual QPC work + inter-wakeup deadline checks, under concurrent
+/// DecodeWorker + ExclusiveDspCrossfade 0.0 dB <-> -0.1 dB deflection + 150k projection load).
+pub fn run_rt_torture() -> i32 {
+    use crate::audio::decode_worker::DecodeWorker;
+    use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
+    use crate::audio::rt_metrics::{self, RtDeadlineMonitor};
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let started = Instant::now();
+    let wav_path = std::env::temp_dir().join("music_deck_rt_torture_48k.wav");
+    let wav_path_str = wav_path.to_string_lossy().to_string();
+    let wav_writable = crate::paths::assert_writable(&wav_path_str).is_ok();
+    // 2 seconds of silent 16-bit 48 kHz stereo PCM (inaudible on hardware DAC while exercising full decode).
+    let wav_frames = 48_000usize * 2;
+    let data_bytes = (wav_frames * 2 * 2) as u32;
+    if wav_writable {
+        if let Ok(mut f) = std::fs::File::create(&wav_path) {
+            let _ = f.write_all(b"RIFF");
+            let _ = f.write_all(&(36 + data_bytes).to_le_bytes());
+            let _ = f.write_all(b"WAVEfmt ");
+            let _ = f.write_all(&16u32.to_le_bytes());
+            let _ = f.write_all(&1u16.to_le_bytes());
+            let _ = f.write_all(&2u16.to_le_bytes());
+            let _ = f.write_all(&48_000u32.to_le_bytes());
+            let _ = f.write_all(&(48_000u32 * 4).to_le_bytes());
+            let _ = f.write_all(&4u16.to_le_bytes());
+            let _ = f.write_all(&16u16.to_le_bytes());
+            let _ = f.write_all(b"data");
+            let _ = f.write_all(&data_bytes.to_le_bytes());
+            let zeros = vec![0u8; 32_768];
+            let mut rem = data_bytes as usize;
+            while rem > 0 {
+                let chunk = rem.min(zeros.len());
+                let _ = f.write_all(&zeros[..chunk]);
+                rem -= chunk;
+            }
+            let _ = f.flush();
+        }
+    }
+
+    let stop_load = Arc::new(AtomicBool::new(false));
+    let load_flag = stop_load.clone();
+    let load_thread = thread::Builder::new()
+        .name("rt-torture-150k-load".into())
+        .spawn(move || {
+            let mut rows: Vec<u32> = (0..150_000u32).collect();
+            let mut iter = 0u64;
+            while !load_flag.load(Ordering::Relaxed) {
+                let mut acc = 0u64;
+                for (i, v) in rows.iter_mut().enumerate() {
+                    *v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    if (*v & 0xFF) == (iter as u32 & 0xFF) {
+                        acc = acc.wrapping_add(i as u64);
+                    }
+                }
+                std::hint::black_box(acc);
+                iter += 1;
+            }
+            iter
+        })
+        .ok();
+
+    let wav_for_rt = wav_path.clone();
+    let rt_report = thread::Builder::new()
+        .name("rt-torture-actor".into())
+        .spawn(move || -> Value {
+            wasapi_out::init_thread();
+            let _mmcss = wasapi_out::MmcssProAudioGuard::enter();
+            let ep = match wasapi_out::select_endpoint(true) {
+                Ok(ep) => ep,
+                Err(e) => return json!({ "pass": false, "error": e }),
+            };
+            let mut out = match AudioOutput::open_exclusive(&ep, 48_000, 2, 24) {
+                Ok(o) => o,
+                Err(e) => {
+                    return json!({
+                        "pass": false,
+                        "device": ep.name,
+                        "error": format!("exclusive 24/48k open failed: {e}"),
+                    });
+                }
+            };
+            let (store_bits, valid_bits) = match out.kind {
+                OutKind::Exclusive { store_bits, valid_bits } => (store_bits, valid_bits),
+                OutKind::SharedFloat => {
+                    return json!({ "pass": false, "device": ep.name, "error": "fell back to SharedFloat" });
+                }
+            };
+            let hw_min_period_unsupported = out.buffer_frames > 256;
+            let mon = RtDeadlineMonitor::new();
+            let worker = DecodeWorker::spawn();
+            let dec = match TrackDecoder::open(&wav_for_rt.to_string_lossy(), None, None, Some(16)) {
+                Ok(d) => d,
+                Err(e) => return json!({ "pass": false, "error": e }),
+            };
+            let mut stream = worker.attach(dec, 2);
+            stream.wait_prefill(8192, Duration::from_millis(50));
+
+            let mut xfade = ExclusiveDspCrossfade::new();
+            let mut pcm = vec![0i32; out.buffer_frames * 2];
+            let mut dsp_out = vec![0i32; out.buffer_frames * 2];
+            let mut bytes = vec![0u8; out.buffer_frames * out.bytes_per_frame];
+
+            let mut last_wakeup = 0u64;
+            let mut toggle_count = 0u64;
+            let mut engaged = false;
+            let mut last_toggle = Instant::now();
+            let stream_res: Result<(), String> = (|| {
+                out.start()?;
+                let end_at = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < end_at {
+                    out.wait(20);
+                    let n = out.available_frames()?;
+                    if n == 0 {
+                        continue;
+                    }
+                    let wakeup = rt_metrics::qpc_now_ticks();
+                    let period_ns = rt_metrics::deadline_ns_for_frames(n, out.sample_rate);
+                    if last_wakeup > 0 {
+                        let inter_ns = rt_metrics::ticks_to_ns(wakeup.saturating_sub(last_wakeup));
+                        mon.record_inter_wakeup(inter_ns, period_ns);
+                    }
+                    last_wakeup = wakeup;
+
+                    if last_toggle.elapsed() >= Duration::from_millis(50) {
+                        last_toggle = Instant::now();
+                        engaged = !engaged;
+                        toggle_count += 1;
+                        if engaged {
+                            xfade.set_stem_gains_db([-0.1, -0.1, -0.1, -0.1]);
+                        } else {
+                            xfade.set_stem_gains_db([0.0, 0.0, 0.0, 0.0]);
+                        }
+                    }
+
+                    let need = n * 2;
+                    let avail = stream.cons.slots().min(need);
+                    if avail > 0 {
+                        if let Ok(chunk) = stream.cons.read_chunk(avail) {
+                            let (s1, s2) = chunk.as_slices();
+                            pcm[..s1.len()].copy_from_slice(s1);
+                            pcm[s1.len()..avail].copy_from_slice(s2);
+                            chunk.commit_all();
+                        }
+                    }
+                    if avail < need {
+                        pcm[avail..need].fill(0);
+                    }
+
+                    if xfade.is_bypass() && xfade.is_unity_requested() {
+                        wasapi_out::pack_int_into(&pcm[..need], store_bits, &mut bytes[..n * out.bytes_per_frame]);
+                    } else {
+                        xfade.process_block(
+                            &pcm[..need],
+                            None,
+                            None,
+                            1.0,
+                            false,
+                            2,
+                            out.sample_rate,
+                            valid_bits,
+                            &mut dsp_out[..need],
+                        );
+                        wasapi_out::pack_int_into(&dsp_out[..need], store_bits, &mut bytes[..n * out.bytes_per_frame]);
+                    }
+                    out.write(&bytes[..n * out.bytes_per_frame], n)?;
+                    mon.record_cycle(wakeup, n, out.sample_rate);
+                }
+                out.pause()
+            })();
+
+            let snap = mon.snapshot();
+            let pass = stream_res.is_ok()
+                && !ep.is_virtual
+                && out.sample_rate == 48_000
+                && !hw_min_period_unsupported
+                && snap.cycles_total > 0
+                && snap.deadline_misses == 0
+                && snap.inter_wakeup_misses == 0
+                && snap.underruns == 0;
+            json!({
+                "gate": "pinned_256f_48khz_rt_deadline_misses_zero",
+                "pass": pass,
+                "device": ep.name,
+                "device_is_virtual": ep.is_virtual,
+                "container": format!("{store_bits}/{valid_bits}"),
+                "sample_rate": out.sample_rate,
+                "buffer_frames": out.buffer_frames,
+                "hardware_min_period_unsupported": hw_min_period_unsupported,
+                "cycles_total": snap.cycles_total,
+                "deadline_misses": snap.deadline_misses,
+                "inter_wakeup_misses": snap.inter_wakeup_misses,
+                "underruns": snap.underruns,
+                "max_render_us": snap.max_render_ns / 1000,
+                "inter_wakeup_max_us": snap.inter_wakeup_max_ns / 1000,
+                "period_us": snap.last_period_ns / 1000,
+                "fader_toggles": toggle_count,
+                "stream_error": stream_res.err(),
+            })
+        })
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| json!({ "pass": false, "error": "rt-torture thread panicked" }));
+
+    stop_load.store(true, Ordering::Relaxed);
+    let load_iters = load_thread.and_then(|h| h.join().ok()).unwrap_or(0);
+    if wav_writable {
+        let _ = std::fs::remove_file(&wav_path);
+    }
+
+    let pass = rt_report["pass"].as_bool() == Some(true);
+    let mut final_report = rt_report;
+    if let Some(obj) = final_report.as_object_mut() {
+        obj.insert("concurrent_150k_load_iters".into(), json!(load_iters));
+        obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+    }
+    println!("{}", serde_json::to_string_pretty(&final_report).unwrap_or_default());
+    if pass { 0 } else { 1 }
+}
+

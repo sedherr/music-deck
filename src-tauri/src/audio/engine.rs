@@ -30,6 +30,8 @@ use serde::Serialize;
 
 use super::decode_worker::{DecodeStream, DecodeWorker};
 use super::decoder::TrackDecoder;
+use super::dsp_crossfade::{ExclusiveDspCrossfade, STEM_COUNT};
+use super::stem_worker::{StemStream, StemWorker};
 use super::radio::{DeckId, 
     shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
     RadioParams, RadioStatePayload, RADIO_PITCH_MAX, RADIO_PITCH_MIN, RADIO_SR,
@@ -61,6 +63,7 @@ pub struct PlayableTrack {
 pub enum EngineCmd {
     Load { track: PlayableTrack, autoplay: bool },
     QueueNext(Option<PlayableTrack>),
+    PreparedNextReady(Box<PreparedNext>),
     Play,
     Pause,
     Toggle,
@@ -68,6 +71,8 @@ pub enum EngineCmd {
     Seek { ms: u64 },
     SetVolume(f32),
     SetPitch(f32),
+    SetStemGains([f32; STEM_COUNT]),
+    SetStemStripOpen(bool),
     SetDacLock(bool),
     SetDevice(Option<String>),
     DefaultDeviceChanged,
@@ -94,8 +99,8 @@ pub enum EngineCmd {
 pub struct EngineStatus {
     pub playing: bool,
     pub track_id: Option<String>,
-    /// `Shared` | `Bit-Perfect` | `DSP Pitch` | `32f DJ` (see `ipc_bindings::NARROWED`)
-    #[ts(type = "\"Shared\" | \"Bit-Perfect\" | \"DSP Pitch\" | \"32f DJ\"")]
+    /// `Shared` | `Bit-Perfect` | `DSP Active` | `DSP Pitch` | `32f DJ` (see `ipc_bindings::NARROWED`)
+    #[ts(type = "\"Shared\" | \"Bit-Perfect\" | \"DSP Active\" | \"DSP Pitch\" | \"32f DJ\"")]
     pub mode: String,
     pub codec: Option<String>,
     pub lossless: bool,
@@ -159,6 +164,167 @@ struct PreviewReq {
     target_sr: u32,
 }
 
+struct NextLoadReq {
+    seq: u64,
+    track: PlayableTrack,
+}
+
+pub struct PreparedNext {
+    seq: u64,
+    track: PlayableTrack,
+    meta: TrackMeta,
+    dec: TrackDecoder,
+    prefill: Vec<i32>,
+    prefill_ch: usize,
+}
+
+/// Lock-free atomic position state read by the non-RT telemetry bridge thread at 10 Hz
+/// so the RT render thread never clones `String`s or locks mutexes to emit `Position` events.
+#[derive(Default)]
+struct RtPositionAtomics {
+    cursor_frames: AtomicU64,
+    sample_rate: AtomicU32,
+    duration_ms: AtomicU64,
+    active: AtomicBool,
+}
+
+const DURATION_NONE: u64 = u64::MAX;
+
+/// Pre-allocated lock-free message passed from the RT thread to the non-RT telemetry bridge
+/// on gapless transitions or status changes (zero locks/WinRT IPC on the RT thread).
+enum RtBridgeMsg {
+    SetCurrentTrackId(Option<String>),
+    GaplessSwapped {
+        ended: Option<TrackEndedData>,
+        started: TrackStartedData,
+        status: Box<EngineStatus>,
+    },
+    StatusSnapshot(Box<EngineStatus>),
+}
+
+struct TrackEndedData {
+    playback_seq: u64,
+    track_id: String,
+    listened_ms: u64,
+    duration_ms: u64,
+    completed: bool,
+    seek_count: u32,
+}
+
+struct TrackStartedData {
+    playback_seq: u64,
+    track_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    output_mode: String,
+    listen_mode: Option<String>,
+    omakase_session: Option<String>,
+    varispeed_ratio: f64,
+}
+
+const SRC_FIFO_CAP: usize = 1 << 18; // 262,144 i32 samples (power-of-two, zero alloc/memmove)
+const SRC_FIFO_MASK: usize = SRC_FIFO_CAP - 1;
+
+struct AudioFifo {
+    buf: Vec<i32>,
+    head: usize,
+    len: usize,
+    prev_frame: [i32; 8],
+    has_prev: bool,
+}
+
+impl AudioFifo {
+    fn new() -> Self {
+        Self {
+            buf: vec![0i32; SRC_FIFO_CAP],
+            head: 0,
+            len: 0,
+            prev_frame: [0i32; 8],
+            has_prev: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.has_prev = false;
+    }
+
+    #[inline]
+    fn free_samples(&self) -> usize {
+        SRC_FIFO_CAP - self.len
+    }
+
+    #[inline]
+    fn avail_frames(&self, ch: usize) -> usize {
+        self.len / ch.max(1)
+    }
+
+    fn push_slice(&mut self, data: &[i32]) -> usize {
+        let take = data.len().min(self.free_samples());
+        if take == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) & SRC_FIFO_MASK;
+        let first = take.min(SRC_FIFO_CAP - tail);
+        self.buf[tail..tail + first].copy_from_slice(&data[..first]);
+        let rem = take - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&data[first..take]);
+        }
+        self.len += take;
+        take
+    }
+
+    #[inline]
+    fn peek_sample(&self, sample_offset: usize) -> i32 {
+        self.buf[(self.head + sample_offset) & SRC_FIFO_MASK]
+    }
+
+    #[inline]
+    fn peek_prev_sample(&self, c: usize) -> i32 {
+        if self.has_prev && c < self.prev_frame.len() {
+            self.prev_frame[c]
+        } else {
+            self.peek_sample(c)
+        }
+    }
+
+    fn consume_frames(&mut self, frames: usize, ch: usize) {
+        let ch = ch.max(1);
+        let samples = (frames * ch).min(self.len);
+        if samples == 0 {
+            return;
+        }
+        let last_frame_off = samples - ch;
+        let copy_ch = ch.min(self.prev_frame.len());
+        for c in 0..copy_ch {
+            self.prev_frame[c] = self.peek_sample(last_frame_off + c);
+        }
+        self.has_prev = true;
+        self.head = (self.head + samples) & SRC_FIFO_MASK;
+        self.len -= samples;
+    }
+
+    fn read_frames_into(&mut self, frames: usize, ch: usize, dst: &mut [i32]) -> usize {
+        let ch = ch.max(1);
+        let take_frames = frames.min(self.avail_frames(ch));
+        let samples = take_frames * ch;
+        if samples == 0 {
+            return 0;
+        }
+        let first = samples.min(SRC_FIFO_CAP - self.head);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        let rem = samples - first;
+        if rem > 0 {
+            dst[first..samples].copy_from_slice(&self.buf[..rem]);
+        }
+        self.consume_frames(take_frames, ch);
+        take_frames
+    }
+}
+
 struct RadioLoadReq {
     gen: u64,
     slot: char,
@@ -201,9 +367,6 @@ impl EngineHandle {
     }
 
     pub fn start_preview(&self, track: PlayableTrack, start_ratio: f32) -> Result<(), String> {
-        if self.status().dac_locked {
-            return Err("DAC_LOCKED".into());
-        }
         let req_id = self.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let sr = self.spec_rate.load(Ordering::Relaxed);
         let target_sr = if sr > 0 { sr } else { 48_000 };
@@ -233,6 +396,13 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
     let rate = Arc::new(AtomicU32::new(44_100));
     let playing = Arc::new(AtomicBool::new(false));
     let preview_seq = Arc::new(AtomicU64::new(0));
+    let next_seq = Arc::new(AtomicU64::new(0));
+    let (next_load_tx, next_load_rx) = mpsc::channel::<NextLoadReq>();
+    let rt_pos = Arc::new(RtPositionAtomics::default());
+    rt_pos.duration_ms.store(DURATION_NONE, Ordering::Relaxed);
+    let (rt_bridge_tx, rt_bridge_rx) = RingBuffer::<RtBridgeMsg>::new(32);
+    let handoff_requested_qpc = Arc::new(AtomicU64::new(0));
+    let handoff_pending = Arc::new(AtomicBool::new(false));
     let last_radio_state = Arc::new(Mutex::new(RadioStatePayload::default()));
     let deck_peaks = Arc::new(Mutex::new((VecDeque::<String>::with_capacity(32), HashMap::<String, Arc<Vec<u8>>>::new())));
     let rt_metrics = Arc::new(RtDeadlineMonitor::new());
@@ -252,6 +422,20 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
             .expect("spawn preview loader");
     }
     {
+        let (cmd_tx, seq) = (tx.clone(), next_seq.clone());
+        thread::Builder::new()
+            .name("next-loader".into())
+            .spawn(move || next_loader_thread(next_load_rx, cmd_tx, seq))
+            .expect("spawn next loader");
+    }
+    {
+        let (evt, shared_status, pos) = (evt_tx.clone(), status.clone(), rt_pos.clone());
+        thread::Builder::new()
+            .name("telemetry-bridge".into())
+            .spawn(move || telemetry_bridge_thread(rt_bridge_rx, pos, shared_status, evt))
+            .expect("spawn telemetry bridge");
+    }
+    {
         let (cmd_tx, peaks_map) = (tx.clone(), deck_peaks.clone());
         thread::Builder::new()
             .name("radio-loader".into())
@@ -269,15 +453,31 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
             rt_metrics.clone(),
         );
         let rate_actor = rate.clone();
+        let next_seq_actor = next_seq.clone();
+        let rt_pos_actor = rt_pos.clone();
+        let h_qpc_actor = handoff_requested_qpc.clone();
+        let h_pend_actor = handoff_pending.clone();
         thread::Builder::new()
             .name("audio-actor".into())
             .spawn(move || {
                 wasapi_out::init_thread();
+                let _mmcss_guard = wasapi_out::MmcssProAudioGuard::enter();
                 #[cfg(windows)]
                 let _device_watcher = {
                     let dev_tx = cmd_tx.clone();
+                    let h_qpc = handoff_requested_qpc.clone();
+                    let h_pend = handoff_pending.clone();
                     wasapi_out::DeviceWatcher::new(move || {
-                        let _ = dev_tx.send(EngineCmd::DefaultDeviceChanged);
+                        // Latch t0 on the first notification in a burst and coalesce duplicates.
+                        let _ = h_qpc.compare_exchange(
+                            0,
+                            rt_metrics::qpc_now_ticks(),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                        if !h_pend.swap(true, Ordering::AcqRel) {
+                            let _ = dev_tx.send(EngineCmd::DefaultDeviceChanged);
+                        }
                     })
                     .ok()
                 };
@@ -286,12 +486,160 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
                         let _ = evt_tx.send(EngineEvent::Error(format!("Media controls unavailable: {e}")));
                     })
                     .ok();
-                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq, last_radio_for_actor, r_tx, r_peaks, rt_for_actor);
+                let engine = Engine::new(
+                    evt_tx,
+                    status,
+                    smtc,
+                    prod,
+                    rate_actor,
+                    playing,
+                    seq,
+                    last_radio_for_actor,
+                    r_tx,
+                    r_peaks,
+                    rt_for_actor,
+                    next_load_tx,
+                    next_seq_actor,
+                    rt_pos_actor,
+                    rt_bridge_tx,
+                    h_qpc_actor,
+                    h_pend_actor,
+                );
                 engine.run(rx);
             })
             .expect("spawn audio actor");
     }
     EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate, last_radio_state, deck_peaks, rt_metrics }
+}
+
+fn next_loader_thread(rx: Receiver<NextLoadReq>, cmd_tx: Sender<EngineCmd>, next_seq: Arc<AtomicU64>) {
+    const PREFILL_FRAMES: usize = 8192;
+    while let Ok(req) = rx.recv() {
+        // Coalesce rapid queue edits: only open the latest requested successor.
+        let mut latest = req;
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+        }
+        if latest.seq != next_seq.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(mut dec) = TrackDecoder::open(
+            &latest.track.path,
+            latest.track.cue_start,
+            latest.track.cue_end,
+            latest.track.catalog_bit_depth,
+        ) else {
+            continue;
+        };
+        if latest.seq != next_seq.load(Ordering::Acquire) {
+            continue;
+        }
+        let meta = TrackMeta::from_decoder(&dec);
+        let prefill_ch = out_channels(meta.channels);
+        let mut raw = Vec::with_capacity(PREFILL_FRAMES * dec.channels);
+        let mut prefill = Vec::with_capacity(PREFILL_FRAMES * prefill_ch);
+        let mut got_frames = 0usize;
+        while got_frames < PREFILL_FRAMES {
+            raw.clear();
+            match dec.read(&mut raw, (PREFILL_FRAMES - got_frames).min(2048)) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got_frames += n;
+                    if dec.channels == 1 && prefill_ch == 2 {
+                        for &s in &raw {
+                            prefill.push(s);
+                            prefill.push(s);
+                        }
+                    } else {
+                        prefill.extend_from_slice(&raw);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if latest.seq != next_seq.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = cmd_tx.send(EngineCmd::PreparedNextReady(Box::new(PreparedNext {
+            seq: latest.seq,
+            track: latest.track,
+            meta,
+            dec,
+            prefill,
+            prefill_ch,
+        })));
+    }
+}
+
+fn telemetry_bridge_thread(
+    mut rx: Consumer<RtBridgeMsg>,
+    rt_pos: Arc<RtPositionAtomics>,
+    shared_status: Arc<Mutex<EngineStatus>>,
+    evt: Sender<EngineEvent>,
+) {
+    let mut current_track_id: Option<String> = None;
+    let mut last_pos_emit = Instant::now();
+    loop {
+        while let Ok(msg) = rx.pop() {
+            match msg {
+                RtBridgeMsg::SetCurrentTrackId(id) => {
+                    current_track_id = id;
+                }
+                RtBridgeMsg::GaplessSwapped { ended, started, status } => {
+                    if let Some(e) = ended {
+                        let _ = evt.send(EngineEvent::TrackEnded {
+                            playback_seq: e.playback_seq,
+                            track_id: e.track_id,
+                            listened_ms: e.listened_ms,
+                            duration_ms: e.duration_ms,
+                            completed: e.completed,
+                            seek_count: e.seek_count,
+                        });
+                    }
+                    current_track_id = Some(started.track_id.clone());
+                    let _ = evt.send(EngineEvent::TrackStarted {
+                        playback_seq: started.playback_seq,
+                        track_id: started.track_id,
+                        title: Some(started.title),
+                        artist: Some(started.artist),
+                        output_mode: started.output_mode,
+                        listen_mode: started.listen_mode,
+                        omakase_session: started.omakase_session,
+                        varispeed_ratio: started.varispeed_ratio,
+                    });
+                    let _ = started.album;
+                    if let Ok(mut g) = shared_status.lock() {
+                        *g = (*status).clone();
+                    }
+                    let _ = evt.send(EngineEvent::Status(*status));
+                }
+                RtBridgeMsg::StatusSnapshot(status) => {
+                    if let Ok(mut g) = shared_status.lock() {
+                        *g = (*status).clone();
+                    }
+                    let _ = evt.send(EngineEvent::Status(*status));
+                }
+            }
+        }
+        if rt_pos.active.load(Ordering::Acquire) && last_pos_emit.elapsed() >= Duration::from_millis(100) {
+            last_pos_emit = Instant::now();
+            if let Some(ref tid) = current_track_id {
+                let sr = rt_pos.sample_rate.load(Ordering::Relaxed).max(1) as u64;
+                let frames = rt_pos.cursor_frames.load(Ordering::Acquire);
+                let dur_raw = rt_pos.duration_ms.load(Ordering::Relaxed);
+                let duration_ms = if dur_raw == DURATION_NONE { None } else { Some(dur_raw) };
+                let _ = evt.send(EngineEvent::Position {
+                    track_id: tid.clone(),
+                    position_ms: frames * 1000 / sr,
+                    duration_ms,
+                });
+            }
+        }
+        if rx.is_abandoned() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +670,7 @@ struct Current {
     track: PlayableTrack,
     meta: TrackMeta,
     stream: DecodeStream,
+    stem_stream: Option<StemStream>,
     cursor_frames: u64,
     listened_frames: u64,
     seek_count: u32,
@@ -346,22 +695,35 @@ struct Engine {
     out: Option<AudioOutput>,
     cur: Option<Current>,
     next: Option<PlayableTrack>,
+    prepared_next: Option<PreparedNext>,
+    next_load_tx: Sender<NextLoadReq>,
+    next_seq: Arc<AtomicU64>,
     pending_switch: Option<(PlayableTrack, TrackDecoder)>,
     playing: bool,
     volume: f32,
     pitch: f32,
     dac_locked: bool,
     note: Option<String>,
-    // FIFO of interleaved left-justified i32 at `fifo_ch` channels.
-    src: Vec<i32>,
-    src_off: usize,
+    // Fixed-capacity circular FIFO of interleaved left-justified i32 at `fifo_ch` channels.
+    src_fifo: AudioFifo,
     fifo_ch: usize,
     decode_worker: DecodeWorker,
+    stem_worker: StemWorker,
+    stem_scratch: Vec<[f32; STEM_COUNT]>,
     rt_metrics: Arc<RtDeadlineMonitor>,
+    rt_pos: Arc<RtPositionAtomics>,
+    rt_bridge_tx: Producer<RtBridgeMsg>,
+    handoff_requested_qpc: Arc<AtomicU64>,
+    handoff_pending: Arc<AtomicBool>,
+    last_wakeup_qpc: u64,
     rfrac: f64,
     draining: bool,
     tail_cycles: u8,
     hpf: Vec<DirectForm2Transposed<f32>>,
+    dsp_crossfade: ExclusiveDspCrossfade,
+    exclusive_pcm: Vec<i32>,
+    dsp_scratch: Vec<i32>,
+    audition_scratch: Vec<f32>,
     bytes: Vec<u8>,
     spec_tx: Producer<f32>,
     spec_rate: Arc<AtomicU32>,
@@ -426,6 +788,12 @@ impl Engine {
         radio_load_tx: Sender<RadioLoadReq>,
         deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
         rt_metrics: Arc<RtDeadlineMonitor>,
+        next_load_tx: Sender<NextLoadReq>,
+        next_seq: Arc<AtomicU64>,
+        rt_pos: Arc<RtPositionAtomics>,
+        rt_bridge_tx: Producer<RtBridgeMsg>,
+        handoff_requested_qpc: Arc<AtomicU64>,
+        handoff_pending: Arc<AtomicBool>,
     ) -> Self {
         Self {
             evt,
@@ -438,22 +806,35 @@ impl Engine {
             out: None,
             cur: None,
             next: None,
+            prepared_next: None,
+            next_load_tx,
+            next_seq,
             pending_switch: None,
             playing: false,
             volume: 0.8,
             pitch: 0.0,
             dac_locked: false,
             note: None,
-            src: Vec::with_capacity(1 << 17),
-            src_off: 0,
+            src_fifo: AudioFifo::new(),
             fifo_ch: 2,
             decode_worker: DecodeWorker::spawn(),
+            stem_worker: StemWorker::spawn(),
+            stem_scratch: Vec::with_capacity(1 << 15),
             rt_metrics,
+            rt_pos,
+            rt_bridge_tx,
+            handoff_requested_qpc,
+            handoff_pending,
+            last_wakeup_qpc: 0,
             rfrac: 0.0,
             draining: false,
             tail_cycles: 0,
             hpf: Vec::new(),
-            bytes: Vec::with_capacity(1 << 16),
+            dsp_crossfade: ExclusiveDspCrossfade::new(),
+            exclusive_pcm: Vec::with_capacity(1 << 15),
+            dsp_scratch: Vec::with_capacity(1 << 15),
+            audition_scratch: Vec::with_capacity(1 << 15),
+            bytes: Vec::with_capacity(1 << 17),
             spec_tx,
             spec_rate,
             spec_playing,
@@ -493,7 +874,8 @@ impl Engine {
         self.publish_status();
         loop {
             let active = (self.playing
-                || ((self.preview.is_some() || self.fading_preview.is_some()) && !self.dac_locked))
+                || self.preview.is_some()
+                || self.fading_preview.is_some())
                 && self.out.as_ref().is_some_and(|o| o.is_started());
             let first = if active {
                 rx.try_recv().ok()
@@ -515,7 +897,8 @@ impl Engine {
                 }
             }
             if (self.playing
-                || ((self.preview.is_some() || self.fading_preview.is_some()) && !self.dac_locked))
+                || self.preview.is_some()
+                || self.fading_preview.is_some())
                 && self.out.is_some()
             {
                 if let Err(e) = self.render_step() {
@@ -528,7 +911,7 @@ impl Engine {
                     }
                 }
             }
-            if self.last_pos_emit.elapsed() >= Duration::from_millis(100) {
+            if self.radio_bus.is_some() && self.last_pos_emit.elapsed() >= Duration::from_millis(100) {
                 self.emit_position();
             }
         }
@@ -546,6 +929,8 @@ impl Engine {
                 self.finish_current(false);
                 self.decode_worker.stop();
                 self.next = None;
+                self.prepared_next = None;
+                self.next_seq.fetch_add(1, Ordering::AcqRel);
                 self.pending_switch = None;
                 let load_res = match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
                     Ok(dec) => self.start_track(track, dec, autoplay),
@@ -570,7 +955,18 @@ impl Engine {
                 // P1-5: Invalidate any already-parked incompatible-format successor so queue edits
                 // never leave a stale track staged to play on drain or seek.
                 self.pending_switch = None;
-                self.next = t;
+                self.prepared_next = None;
+                let seq = self.next_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                self.next = t.clone();
+                if let Some(track) = t {
+                    let _ = self.next_load_tx.send(NextLoadReq { seq, track });
+                }
+                Ok(())
+            }
+            EngineCmd::PreparedNextReady(prep) => {
+                if prep.seq == self.next_seq.load(Ordering::Acquire) {
+                    self.prepared_next = Some(*prep);
+                }
                 Ok(())
             }
             EngineCmd::Play => self.set_playing(true),
@@ -583,6 +979,7 @@ impl Engine {
                 self.clear_preview_state();
                 self.decode_worker.stop();
                 self.finish_current(false);
+                self.dsp_crossfade.reset_for_stream();
                 self.out = None;
                 self.playing = false;
                 if let Some(s) = &self.smtc {
@@ -600,6 +997,20 @@ impl Engine {
                 self.pitch = (p * 10.0).round().clamp(PITCH_MIN * 10.0, PITCH_MAX * 10.0) / 10.0;
                 if self.pitch == 0.0 {
                     self.hpf.iter_mut().for_each(|f| f.reset_state());
+                }
+                Ok(())
+            }
+            EngineCmd::SetStemGains(gains_db) => {
+                self.dsp_crossfade.set_stem_gains_db(gains_db);
+                Ok(())
+            }
+            EngineCmd::SetStemStripOpen(open) => {
+                self.stem_worker.set_warm(open);
+                if !open && self.dsp_crossfade.is_unity_requested() {
+                    if let Some(cur) = self.cur.as_mut() {
+                        cur.stem_stream = None;
+                    }
+                    self.stem_worker.stop();
                 }
                 Ok(())
             }
@@ -794,6 +1205,7 @@ impl Engine {
                 self.duck_gain = 1.0;
                 self.decode_worker.stop();
                 self.finish_current(false);
+                self.dsp_crossfade.reset_for_stream();
                 self.out = None;
                 return false;
             }
@@ -825,6 +1237,10 @@ impl Engine {
             s.set_playing(playing);
         }
         self.spec_playing.store(playing, Ordering::Relaxed);
+        self.rt_pos.active.store(playing && self.cur.is_some() && self.radio_bus.is_none(), Ordering::Release);
+        if !playing {
+            self.last_wakeup_qpc = 0;
+        }
         Ok(())
     }
 
@@ -836,16 +1252,29 @@ impl Engine {
         }
         let Some(cur) = self.cur.as_mut() else { return Ok(()) };
         let frame = ms * cur.meta.sample_rate as u64 / 1000;
-        let stream = self.decode_worker.seek(frame, self.fifo_ch);
+        let warm = self.stem_worker.is_warm();
+        let mut stream = self.decode_worker.seek_with_tee(frame, self.fifo_ch, warm);
         stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+        let stem_stream = stream.stem_cons.take().and_then(|sc| {
+            self.stem_worker.attach(
+                stream.epoch,
+                stream.start_frame,
+                cur.meta.sample_rate,
+                self.fifo_ch,
+                sc,
+                stream.eof.clone(),
+            )
+        });
         cur.stream = stream;
+        cur.stem_stream = stem_stream;
         cur.cursor_frames = frame;
         cur.seek_count = cur.seek_count.saturating_add(1);
-        self.src.clear();
-        self.src_off = 0;
+        self.rt_pos.cursor_frames.store(frame, Ordering::Release);
+        self.src_fifo.clear();
         self.rfrac = 0.0;
         self.draining = false;
         self.tail_cycles = 0;
+        self.last_wakeup_qpc = 0;
         if let Some((t, _)) = self.pending_switch.take() {
             // P1-5: Only restore parked successor if no newer QueueNext superseded it.
             if self.next.is_none() {
@@ -860,21 +1289,39 @@ impl Engine {
     }
 
     fn start_track(&mut self, track: PlayableTrack, dec: TrackDecoder, autoplay: bool) -> Result<(), String> {
-        self.src.clear();
-        self.src_off = 0;
+        self.src_fifo.clear();
         self.rfrac = 0.0;
         self.draining = false;
         self.tail_cycles = 0;
+        self.last_wakeup_qpc = 0;
         let meta = TrackMeta::from_decoder(&dec);
         self.fifo_ch = out_channels(meta.channels);
-        let stream = self.decode_worker.attach(dec, self.fifo_ch);
+        let warm = self.stem_worker.is_warm();
+        let mut stream = self.decode_worker.attach_with_tee(dec, self.fifo_ch, warm);
         stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+        let stem_stream = stream.stem_cons.take().and_then(|sc| {
+            self.stem_worker.attach(
+                stream.epoch,
+                stream.start_frame,
+                meta.sample_rate,
+                self.fifo_ch,
+                sc,
+                stream.eof.clone(),
+            )
+        });
         let playback_seq = self.alloc_playback_seq();
+        let sr = meta.sample_rate.max(1);
+        let dur_ms = meta.total_frames.map(|f| f * 1000 / sr as u64).unwrap_or(DURATION_NONE);
+        self.rt_pos.cursor_frames.store(0, Ordering::Release);
+        self.rt_pos.sample_rate.store(sr, Ordering::Relaxed);
+        self.rt_pos.duration_ms.store(dur_ms, Ordering::Relaxed);
+        let _ = self.rt_bridge_tx.push(RtBridgeMsg::SetCurrentTrackId(Some(track.id.clone())));
         self.cur = Some(Current {
             playback_seq,
             track,
             meta,
             stream,
+            stem_stream,
             cursor_frames: 0,
             listened_frames: 0,
             seek_count: 0,
@@ -906,6 +1353,7 @@ impl Engine {
 
     /// Emits `TrackEnded` for the current track (if any) and clears it.
     fn finish_current(&mut self, completed: bool) {
+        self.rt_pos.active.store(false, Ordering::Release);
         if let Some(cur) = self.cur.take() {
             let sr = cur.meta.sample_rate.max(1) as u64;
             let _ = self.evt.send(EngineEvent::TrackEnded {
@@ -922,11 +1370,27 @@ impl Engine {
     /// Cleanly releases the active WASAPI handle and re-binds to the current default render device
     /// when Windows raises `OnDefaultDeviceChanged` or `AUDCLNT_E_DEVICE_INVALIDATED`.
     fn handle_device_handoff(&mut self, invalidated: bool) -> Result<(), String> {
+        self.handoff_pending.store(false, Ordering::Release);
+        let t0_raw = self.handoff_requested_qpc.swap(0, Ordering::AcqRel);
+        let t0 = if t0_raw != 0 { t0_raw } else { rt_metrics::qpc_now_ticks() };
         if !invalidated && self.preferred_device.is_some() {
             // User pinned a specific named DAC; do not jump on Windows default-device changes.
             return Ok(());
         }
+        if !invalidated {
+            // Skip unnecessary Exclusive DAC teardown/reopen when a duplicate notification resolves
+            // to the exact endpoint we already hold open.
+            if let (Some(cur_ep), Ok(probe_ep)) = (
+                self.endpoint.as_ref(),
+                wasapi_out::select_endpoint_named(self.dac_locked, None),
+            ) {
+                if cur_ep.name == probe_ep.name && self.out.is_some() {
+                    return Ok(());
+                }
+            }
+        }
         let was_playing = self.playing;
+        self.last_wakeup_qpc = 0;
         self.out = None;
         self.endpoint = None;
         if self.radio_bus.is_some() {
@@ -937,11 +1401,13 @@ impl Engine {
                 out.start()?;
             }
             self.out = Some(out);
+            self.rt_metrics.record_handoff_ns(rt_metrics::elapsed_ns_since(t0));
             self.publish_status();
             return Ok(());
         }
         if self.cur.is_some() {
             self.reconfigure_output(true)?;
+            self.rt_metrics.record_handoff_ns(rt_metrics::elapsed_ns_since(t0));
             self.publish_status();
         }
         Ok(())
@@ -1023,6 +1489,19 @@ impl Engine {
             })
             .collect();
         self.spec_rate.store(sr, Ordering::Relaxed);
+        self.dsp_crossfade.reset_for_stream();
+        self.last_wakeup_qpc = 0;
+        let min_bytes = (out.buffer_frames * out.bytes_per_frame).max(1 << 17);
+        if self.bytes.capacity() < min_bytes {
+            self.bytes.reserve(min_bytes - self.bytes.len());
+        }
+        let min_pcm = (out.buffer_frames * out.channels).max(1 << 15);
+        if self.exclusive_pcm.capacity() < min_pcm {
+            self.exclusive_pcm.reserve(min_pcm - self.exclusive_pcm.len());
+        }
+        if self.dsp_scratch.capacity() < min_pcm {
+            self.dsp_scratch.reserve(min_pcm - self.dsp_scratch.len());
+        }
         self.out = Some(out);
         if was_playing {
             if let Some(o) = self.out.as_mut() {
@@ -1047,7 +1526,13 @@ impl Engine {
             return "32f DJ".into();
         }
         match self.out.as_ref().map(|o| o.kind) {
-            Some(OutKind::Exclusive { .. }) => "Bit-Perfect".into(),
+            Some(OutKind::Exclusive { .. }) => {
+                if self.dsp_crossfade.is_engaged() {
+                    "DSP Active".into()
+                } else {
+                    "Bit-Perfect".into()
+                }
+            }
             _ if self.pitch != 0.0 => "DSP Pitch".into(),
             _ => "Shared".into(),
         }
@@ -1056,18 +1541,14 @@ impl Engine {
     // ---------------------------------------------------------------- FIFO
 
     fn src_avail(&self) -> usize {
-        (self.src.len() / self.fifo_ch).saturating_sub(self.src_off)
+        self.src_fifo.avail_frames(self.fifo_ch)
     }
 
     /// Makes at least `min_frames` available from the lock-free `rtrb` decode ring (crossing into
-    /// the queued track gaplessly on EOF when formats match). Never runs `symphonia` I/O on the RT
-    /// thread; returns `Ok(false)` when nothing is currently available so `render_step` pads silence.
+    /// the pre-opened queued track gaplessly on EOF when formats match). Never runs `symphonia` I/O,
+    /// `Vec::drain`, or `wait_prefill` sleep on the RT thread; returns `Ok(false)` when nothing is
+    /// currently available so `render_step` pads silence.
     fn fill_src(&mut self, min_frames: usize) -> Result<bool, String> {
-        if self.src_off > 8192 {
-            let keep_from = (self.src_off - 1) * self.fifo_ch;
-            self.src.drain(..keep_from);
-            self.src_off = 1;
-        }
         loop {
             if self.src_avail() >= min_frames {
                 return Ok(true);
@@ -1077,7 +1558,11 @@ impl Engine {
             }
             let ch = self.fifo_ch.max(1);
             let avail = self.src_avail();
-            let want_frames = (min_frames - avail).max(2048);
+            let free_frames = self.src_fifo.free_samples() / ch;
+            if free_frames == 0 {
+                return Ok(avail > 0);
+            }
+            let want_frames = (min_frames - avail).max(2048).min(free_frames);
             let mut pulled = 0usize;
             let mut stream_eof = false;
             let mut stream_err: Option<String> = None;
@@ -1089,8 +1574,8 @@ impl Engine {
                 if take_samples > 0 {
                     if let Ok(chunk) = cur.stream.cons.read_chunk(take_samples) {
                         let (s1, s2) = chunk.as_slices();
-                        self.src.extend_from_slice(s1);
-                        self.src.extend_from_slice(s2);
+                        self.src_fifo.push_slice(s1);
+                        self.src_fifo.push_slice(s2);
                         pulled = take_frames;
                         chunk.commit_all();
                     }
@@ -1121,39 +1606,81 @@ impl Engine {
         }
     }
 
-    /// Current decoder is exhausted: switch to the queued track without a gap if the
-    /// running stream can carry it bit-exactly; otherwise park it for after the drain.
+    /// Current decoder is exhausted: switch to the pre-opened queued track in O(1) without any
+    /// disk I/O, sleep, mutex lock, or WinRT IPC on the RT thread. If the successor was not yet
+    /// pre-opened or has an incompatible format, returns `Ok(false)` so `on_drained` handles it
+    /// off-RT after the tail finishes.
     fn try_gapless(&mut self) -> Result<bool, String> {
-        let Some(next) = self.next.take() else { return Ok(false) };
-        let dec = match TrackDecoder::open(&next.path, next.cue_start, next.cue_end, next.catalog_bit_depth) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = self.evt.send(EngineEvent::Error(e));
-                return Ok(false);
-            }
+        let Some(prep) = self.prepared_next.take() else {
+            return Ok(false);
         };
-        let meta = TrackMeta::from_decoder(&dec);
-        let compatible = out_channels(meta.channels) == self.fifo_ch
-            && self.out.as_ref().is_some_and(|o| self.output_compatible(o, meta.sample_rate, self.fifo_ch, meta.bit_depth));
-        if !compatible {
-            self.pending_switch = Some((next, dec));
+        if prep.seq != self.next_seq.load(Ordering::Acquire) {
             return Ok(false);
         }
-        self.finish_current(true);
-        let stream = self.decode_worker.attach(dec, self.fifo_ch);
-        stream.wait_prefill(2048 * self.fifo_ch, Duration::from_millis(5));
+        self.next = None;
+        let compatible = prep.prefill_ch == self.fifo_ch
+            && self.out.as_ref().is_some_and(|o| {
+                self.output_compatible(o, prep.meta.sample_rate, self.fifo_ch, prep.meta.bit_depth)
+            });
+        if !compatible {
+            self.pending_switch = Some((prep.track, prep.dec));
+            return Ok(false);
+        }
+        // Push already-decoded prefill frames straight into the circular FIFO (zero sleep).
+        self.src_fifo.push_slice(&prep.prefill);
+        let warm = self.stem_worker.is_warm();
+        let mut stream = self.decode_worker.attach_with_tee(prep.dec, self.fifo_ch, warm);
+        let stem_stream = stream.stem_cons.take().and_then(|sc| {
+            self.stem_worker.attach(
+                stream.epoch,
+                (prep.prefill.len() / self.fifo_ch.max(1)) as u64,
+                prep.meta.sample_rate,
+                self.fifo_ch,
+                sc,
+                stream.eof.clone(),
+            )
+        });
         let playback_seq = self.alloc_playback_seq();
+        let sr = prep.meta.sample_rate.max(1);
+        let dur_ms = prep.meta.total_frames.map(|f| f * 1000 / sr as u64).unwrap_or(DURATION_NONE);
+
+        let ended = self.cur.take().map(|old| {
+            let old_sr = old.meta.sample_rate.max(1) as u64;
+            TrackEndedData {
+                playback_seq: old.playback_seq,
+                track_id: old.track.id,
+                listened_ms: old.listened_frames * 1000 / old_sr,
+                duration_ms: old.meta.total_frames.map(|f| f * 1000 / old_sr).unwrap_or(0),
+                completed: true,
+                seek_count: old.seek_count,
+            }
+        });
+        let started = TrackStartedData {
+            playback_seq,
+            track_id: prep.track.id.clone(),
+            title: prep.track.title.clone(),
+            artist: prep.track.artist.clone(),
+            album: prep.track.album.clone(),
+            output_mode: self.mode_label(),
+            listen_mode: prep.track.listen_mode.clone(),
+            omakase_session: prep.track.omakase_session.clone(),
+            varispeed_ratio: 1.0 + self.pitch as f64 / 100.0,
+        };
+        self.rt_pos.cursor_frames.store(0, Ordering::Release);
+        self.rt_pos.sample_rate.store(sr, Ordering::Relaxed);
+        self.rt_pos.duration_ms.store(dur_ms, Ordering::Relaxed);
         self.cur = Some(Current {
             playback_seq,
-            track: next,
-            meta,
+            track: prep.track,
+            meta: prep.meta,
             stream,
+            stem_stream,
             cursor_frames: 0,
             listened_frames: 0,
             seek_count: 0,
         });
-        self.announce_started();
-        self.publish_status();
+        let status = Box::new(self.build_status());
+        let _ = self.rt_bridge_tx.push(RtBridgeMsg::GaplessSwapped { ended, started, status });
         Ok(true)
     }
 
@@ -1193,6 +1720,7 @@ impl Engine {
         if let Some(cur) = self.cur.as_mut() {
             cur.cursor_frames = cur.cursor_frames.saturating_add(frames as u64);
             cur.listened_frames += frames as u64;
+            self.rt_pos.cursor_frames.store(cur.cursor_frames, Ordering::Release);
         }
     }
 
@@ -1201,7 +1729,8 @@ impl Engine {
     fn render_step(&mut self) -> Result<(), String> {
         let (kind, ch, bpf, out_sr_u32) = {
             let out = self.out.as_ref().expect("output");
-            out.wait(200);
+            // Clamped <= 20 ms so unplugged/stalled DACs never add a 200 ms handoff stall.
+            out.wait(20);
             (out.kind, out.channels, out.bytes_per_frame, out.sample_rate)
         };
         let n = self.out.as_ref().expect("output").available_frames()?;
@@ -1209,6 +1738,12 @@ impl Engine {
             return Ok(());
         }
         let rt_start = rt_metrics::qpc_now_ticks();
+        let period_ns = rt_metrics::deadline_ns_for_frames(n, out_sr_u32);
+        if self.playing && self.last_wakeup_qpc > 0 {
+            let inter_ns = rt_metrics::ticks_to_ns(rt_start.saturating_sub(self.last_wakeup_qpc));
+            self.rt_metrics.record_inter_wakeup(inter_ns, period_ns);
+        }
+        self.last_wakeup_qpc = rt_start;
         self.bytes.clear();
         if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat) {
             let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(RADIO_SR as f32).max(8000.0);
@@ -1317,7 +1852,9 @@ impl Engine {
             0
         } else {
             match kind {
-                OutKind::Exclusive { store_bits, .. } => self.render_exclusive(n, ch, store_bits)?,
+                OutKind::Exclusive { store_bits, valid_bits } => {
+                    self.render_exclusive(n, ch, store_bits, valid_bits, out_sr_u32)?
+                }
                 OutKind::SharedFloat => self.render_shared(n, ch)?,
             }
         };
@@ -1834,23 +2371,162 @@ impl Engine {
         let _ = self.evt.send(EngineEvent::RadioState(payload));
     }
 
-    fn render_exclusive(&mut self, n: usize, ch: usize, store_bits: u32) -> Result<usize, String> {
+    fn render_exclusive(
+        &mut self,
+        n: usize,
+        ch: usize,
+        store_bits: u32,
+        valid_bits: u32,
+        sample_rate: u32,
+    ) -> Result<usize, String> {
+        const EXCLUSIVE_PREVIEW_GAIN: f32 = 0.501_187_2; // -6 dBFS audition level
+        let bps = (store_bits / 8) as usize;
+        let total_bytes = n * ch * bps;
+        debug_assert!(self.bytes.capacity() >= total_bytes);
+        self.bytes.resize(total_bytes, 0);
         let mut produced = 0;
+        let mut byte_off = 0usize;
+        let mut badge_changed = false;
+
+        // P1-1: Support hover-audition while main track is paused in Exclusive mode.
+        if !self.playing {
+            let audition_active = self.preview.is_some() || self.fading_preview.is_some();
+            if !audition_active && self.dsp_crossfade.is_bypass() {
+                self.bytes.clear();
+                return Ok(0);
+            }
+            let samples = n * ch;
+            self.exclusive_pcm.resize(samples, 0);
+            self.exclusive_pcm[..samples].fill(0);
+            self.audition_scratch.resize(samples, 0.0);
+            let out_sr = sample_rate.max(8000) as f32;
+            for f in 0..n {
+                let _ = self.step_duck_gain(out_sr);
+                let prev = self.next_preview_frame(out_sr);
+                for c in 0..ch {
+                    self.audition_scratch[f * ch + c] = prev[c.min(1)] * EXCLUSIVE_PREVIEW_GAIN;
+                }
+            }
+            self.dsp_scratch.resize(samples, 0);
+            if self.dsp_crossfade.process_block(
+                &self.exclusive_pcm[..samples],
+                None,
+                Some(&self.audition_scratch[..samples]),
+                1.0,
+                self.preview.is_some() || self.fading_preview.is_some(),
+                ch,
+                sample_rate,
+                valid_bits,
+                &mut self.dsp_scratch[..samples],
+            ) {
+                badge_changed = true;
+            }
+            let written = wasapi_out::pack_int_into(
+                &self.dsp_scratch[..samples],
+                store_bits,
+                &mut self.bytes[..total_bytes],
+            );
+            self.bytes.truncate(written);
+            if badge_changed {
+                let _ = self.rt_bridge_tx.push(RtBridgeMsg::StatusSnapshot(Box::new(self.build_status())));
+            }
+            return Ok(n);
+        }
+
         while produced < n {
             if self.src_avail() == 0 && !self.fill_src(n - produced)? {
                 break;
             }
             let take = self.src_avail().min(n - produced);
-            let s = self.src_off * ch;
-            let slice = &self.src[s..s + take * ch];
-            wasapi_out::pack_int(slice, store_bits, &mut self.bytes);
-            for fr in slice.chunks_exact(ch) {
-                let m = (fr[0] as f32 + fr[ch.min(2) - 1] as f32) * (0.5 / 2_147_483_648.0);
-                let _ = self.spec_tx.push(m);
+            let samples = take * ch;
+            self.exclusive_pcm.resize(samples, 0);
+            let got = self.src_fifo.read_frames_into(take, ch, &mut self.exclusive_pcm[..samples]);
+            let got_samples = got * ch;
+            if got == 0 {
+                break;
             }
-            self.src_off += take;
-            produced += take;
-            self.consumed(take);
+            let audition_active = self.preview.is_some() || self.fading_preview.is_some();
+            let ducking = audition_active || self.duck_gain < 0.999_95;
+            if self.dsp_crossfade.is_bypass() && self.dsp_crossfade.is_unity_requested() && !ducking {
+                let written = wasapi_out::pack_int_into(
+                    &self.exclusive_pcm[..got_samples],
+                    store_bits,
+                    &mut self.bytes[byte_off..],
+                );
+                byte_off += written;
+                for fr in self.exclusive_pcm[..got_samples].chunks_exact(ch) {
+                    let m = (fr[0] as f32 + fr[ch.min(2) - 1] as f32) * (0.5 / 2_147_483_648.0);
+                    let _ = self.spec_tx.push(m);
+                }
+            } else {
+                self.dsp_scratch.resize(got_samples, 0);
+                let out_sr = sample_rate.max(8000) as f32;
+                let mut block_duck = 1.0_f64;
+                let audition_opt = if ducking {
+                    self.audition_scratch.resize(got_samples, 0.0);
+                    for f in 0..got {
+                        block_duck = self.step_duck_gain(out_sr) as f64;
+                        let prev = self.next_preview_frame(out_sr);
+                        for c in 0..ch {
+                            self.audition_scratch[f * ch + c] = prev[c.min(1)] * EXCLUSIVE_PREVIEW_GAIN;
+                        }
+                    }
+                    Some(&self.audition_scratch[..got_samples])
+                } else {
+                    None
+                };
+                // Pull exact frame-aligned 4-stem slice if stem_worker is caught up to cursor_frames.
+                let mut has_aligned_stems = false;
+                if let Some(cur) = self.cur.as_mut() {
+                    if let Some(ss) = cur.stem_stream.as_mut() {
+                        if ss.epoch == cur.stream.epoch && ss.align_to_frame(cur.cursor_frames, ch) {
+                            if ss.cons.slots() >= got_samples {
+                                self.stem_scratch.resize(got_samples, [0.0; STEM_COUNT]);
+                                if let Ok(chunk) = ss.cons.read_chunk(got_samples) {
+                                    let (s1, s2) = chunk.as_slices();
+                                    self.stem_scratch[..s1.len()].copy_from_slice(s1);
+                                    self.stem_scratch[s1.len()..got_samples].copy_from_slice(s2);
+                                    chunk.commit_all();
+                                    ss.next_frame += got as u64;
+                                    has_aligned_stems = true;
+                                }
+                            } else {
+                                self.stem_worker.record_underrun();
+                            }
+                        }
+                    }
+                }
+                let stems_opt = has_aligned_stems.then_some(&self.stem_scratch[..got_samples]);
+                if self.dsp_crossfade.process_block(
+                    &self.exclusive_pcm[..got_samples],
+                    stems_opt,
+                    audition_opt,
+                    block_duck,
+                    self.preview.is_some() || self.fading_preview.is_some(),
+                    ch,
+                    sample_rate,
+                    valid_bits,
+                    &mut self.dsp_scratch[..got_samples],
+                ) {
+                    badge_changed = true;
+                }
+                let written = wasapi_out::pack_int_into(
+                    &self.dsp_scratch[..got_samples],
+                    store_bits,
+                    &mut self.bytes[byte_off..],
+                );
+                byte_off += written;
+                for fr in self.dsp_scratch[..got_samples].chunks_exact(ch) {
+                    let m = (fr[0] as f32 + fr[ch.min(2) - 1] as f32) * (0.5 / 2_147_483_648.0);
+                    let _ = self.spec_tx.push(m);
+                }
+            }
+            produced += got;
+            self.consumed(got);
+        }
+        self.bytes.truncate(byte_off);
+        if badge_changed {
+            let _ = self.rt_bridge_tx.push(RtBridgeMsg::StatusSnapshot(Box::new(self.build_status())));
         }
         Ok(produced)
     }
@@ -1871,10 +2547,7 @@ impl Engine {
     }
 
     fn set_preview_clip(&mut self, req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32) -> Result<(), String> {
-        if self.dac_locked
-            || req_id != self.preview_seq.load(Ordering::Relaxed)
-            || matches!(self.out.as_ref().map(|o| o.kind), Some(OutKind::Exclusive { .. }))
-        {
+        if req_id != self.preview_seq.load(Ordering::Relaxed) {
             return Ok(());
         }
         if self.out.is_none() {
@@ -1981,26 +2654,29 @@ impl Engine {
                     break;
                 }
                 let take = self.src_avail().min(n - produced);
-                let s = self.src_off * ch;
                 for i in 0..take {
                     let duck = self.step_duck_gain(out_sr);
                     let prev = self.next_preview_frame(out_sr);
                     let scale = base_scale * duck;
-                    let base = s + i * ch;
+                    let base = i * ch;
                     for c in 0..ch {
-                        let mixed = (self.src[base + c] as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                        let mixed = (self.src_fifo.peek_sample(base + c) as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
                         self.bytes.extend_from_slice(&mixed.to_le_bytes());
                     }
-                    let _ = self.spec_tx.push((self.src[base] as f32 + self.src[base + ch.min(2) - 1] as f32) * 0.5 * scale);
+                    let _ = self.spec_tx.push(
+                        (self.src_fifo.peek_sample(base) as f32 + self.src_fifo.peek_sample(base + ch.min(2) - 1) as f32)
+                            * 0.5
+                            * scale,
+                    );
                 }
-                self.src_off += take;
+                self.src_fifo.consume_frames(take, ch);
                 produced += take;
                 self.consumed(take);
             }
             return Ok(produced);
         }
 
-        // Varispeed: fractional read head over the FIFO, Catmull-Rom interpolation.
+        // Varispeed: fractional read head over the circular FIFO, Catmull-Rom interpolation.
         while produced < n {
             if self.src_avail() < 3 {
                 let need = ((n - produced) as f64 * ratio) as usize + 4;
@@ -2009,7 +2685,7 @@ impl Engine {
                     if self.draining {
                         let rem = self.src_avail();
                         if rem > 0 {
-                            self.src_off += rem;
+                            self.src_fifo.consume_frames(rem, ch);
                             self.consumed(rem);
                         }
                     }
@@ -2021,15 +2697,13 @@ impl Engine {
             let scale = base_scale * duck;
 
             let avail = self.src_avail();
-            let base = self.src_off;
             let t = self.rfrac as f32;
             let mut mono = 0.0f32;
             for c in 0..ch {
-                let at = |f: usize| self.src[f * ch + c] as f32;
-                let p1 = at(base);
-                let p0 = if base > 0 { at(base - 1) } else { p1 };
-                let p2 = at(base + 1);
-                let p3 = if avail >= 3 { at(base + 2) } else { p2 };
+                let p0 = self.src_fifo.peek_prev_sample(c) as f32;
+                let p1 = self.src_fifo.peek_sample(c) as f32;
+                let p2 = self.src_fifo.peek_sample(ch + c) as f32;
+                let p3 = if avail >= 3 { self.src_fifo.peek_sample(2 * ch + c) as f32 } else { p2 };
                 let y = (self.hpf[c].run(catmull(p0, p1, p2, p3, t) * scale) + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
                 self.bytes.extend_from_slice(&y.to_le_bytes());
                 if c < 2 {
@@ -2041,7 +2715,7 @@ impl Engine {
             let adv = self.rfrac.floor() as usize;
             self.rfrac -= adv as f64;
             let adv = adv.min(self.src_avail());
-            self.src_off += adv;
+            self.src_fifo.consume_frames(adv, ch);
             self.consumed(adv);
             produced += 1;
         }
@@ -2086,7 +2760,7 @@ impl Engine {
         }
     }
 
-    fn publish_status(&mut self) {
+    fn build_status(&self) -> EngineStatus {
         let (position_ms, duration_ms) = self.position_ms();
         let container = match self.out.as_ref().map(|o| o.kind) {
             Some(OutKind::Exclusive { store_bits, valid_bits }) => Some(format!("{store_bits}/{valid_bits}")),
@@ -2116,7 +2790,7 @@ impl Engine {
                     self.pitch,
                 )
             };
-        let st = EngineStatus {
+        EngineStatus {
             playing: self.playing,
             track_id: radio_tid,
             mode: self.mode_label(),
@@ -2135,7 +2809,11 @@ impl Engine {
             duration_ms,
             note: self.note.clone(),
             omakase_session: self.cur.as_ref().and_then(|c| c.track.omakase_session.clone()),
-        };
+        }
+    }
+
+    fn publish_status(&mut self) {
+        let st = self.build_status();
         if let Ok(mut s) = self.shared_status.lock() {
             *s = st.clone();
         }
@@ -2385,7 +3063,31 @@ mod tests {
         let last_radio = Arc::new(Mutex::new(RadioStatePayload::default()));
         let peaks = Arc::new(Mutex::new((VecDeque::new(), HashMap::new())));
         let rt_metrics = Arc::new(RtDeadlineMonitor::new());
-        let eng = Engine::new(evt_tx, status, None, prod, rate, playing, seq, last_radio, r_tx, peaks, rt_metrics);
+        let (next_tx, _next_rx) = mpsc::channel();
+        let next_seq = Arc::new(AtomicU64::new(0));
+        let rt_pos = Arc::new(RtPositionAtomics::default());
+        let (bridge_tx, _bridge_rx) = RingBuffer::<RtBridgeMsg>::new(32);
+        let h_qpc = Arc::new(AtomicU64::new(0));
+        let h_pend = Arc::new(AtomicBool::new(false));
+        let eng = Engine::new(
+            evt_tx,
+            status,
+            None,
+            prod,
+            rate,
+            playing,
+            seq,
+            last_radio,
+            r_tx,
+            peaks,
+            rt_metrics,
+            next_tx,
+            next_seq,
+            rt_pos,
+            bridge_tx,
+            h_qpc,
+            h_pend,
+        );
         (eng, evt_rx)
     }
 

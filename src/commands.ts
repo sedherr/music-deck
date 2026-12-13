@@ -100,6 +100,8 @@ export interface Commands {
   set_volume: { args: { volume: number }; ret: void };
   set_pitch: { args: { pitch: number }; ret: void };
   set_dac_lock: { args: { locked: boolean }; ret: void };
+  set_stem_gains: { args: { gainsDb: number[] }; ret: void };
+  set_stem_strip_open: { args: { open: boolean }; ret: void };
   preview_track: { args: { trackId: string; startRatio?: number | null }; ret: void };
   stop_preview: { args: {}; ret: void };
   engine_status: { args: {}; ret: EngineStatus };

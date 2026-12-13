@@ -4,7 +4,7 @@
 //! On every track load or seek, a fresh SPSC `(Producer<i32>, Consumer<i32>)` pair is allocated on the
 //! control plane so the RT consumer never observes stale samples from a prior track or pre-seek head.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,12 +14,15 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::decoder::TrackDecoder;
 
-/// ~1.36 seconds of stereo PCM at 48 kHz (1 MB).
-pub const DECODE_RING_SAMPLES: usize = 1 << 18;
+/// ~5.46 seconds of stereo PCM at 48 kHz (2 MB) so 4s stem lookahead never starves.
+pub const DECODE_RING_SAMPLES: usize = 1 << 19;
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
 pub struct DecodeStream {
+    pub epoch: u64,
+    pub start_frame: u64,
     pub cons: Consumer<i32>,
+    pub stem_cons: Option<Consumer<i32>>,
     pub eof: Arc<AtomicBool>,
     err: Arc<Mutex<Option<String>>>,
 }
@@ -47,6 +50,7 @@ enum DecodeCmd {
         dec: TrackDecoder,
         out_channels: usize,
         prod: Producer<i32>,
+        stem_prod: Option<Producer<i32>>,
         eof: Arc<AtomicBool>,
         err: Arc<Mutex<Option<String>>>,
     },
@@ -54,6 +58,7 @@ enum DecodeCmd {
         frame: u64,
         out_channels: usize,
         prod: Producer<i32>,
+        stem_prod: Option<Producer<i32>>,
         eof: Arc<AtomicBool>,
         err: Arc<Mutex<Option<String>>>,
     },
@@ -63,6 +68,7 @@ enum DecodeCmd {
 
 pub struct DecodeWorker {
     tx: Sender<DecodeCmd>,
+    epoch: AtomicU64,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -73,35 +79,60 @@ impl DecodeWorker {
             .name("decode-worker".into())
             .spawn(move || worker_loop(rx))
             .expect("spawn decode worker");
-        Self { tx, handle: Some(handle) }
+        Self { tx, epoch: AtomicU64::new(0), handle: Some(handle) }
     }
 
     pub fn attach(&self, dec: TrackDecoder, out_channels: usize) -> DecodeStream {
+        self.attach_with_tee(dec, out_channels, false)
+    }
+
+    pub fn attach_with_tee(&self, dec: TrackDecoder, out_channels: usize, enable_stem_tee: bool) -> DecodeStream {
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (prod, cons) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+        let (stem_prod, stem_cons) = if enable_stem_tee {
+            let (sp, sc) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+            (Some(sp), Some(sc))
+        } else {
+            (None, None)
+        };
         let eof = Arc::new(AtomicBool::new(false));
         let err = Arc::new(Mutex::new(None));
         let _ = self.tx.send(DecodeCmd::Attach {
             dec,
             out_channels,
             prod,
+            stem_prod,
             eof: eof.clone(),
             err: err.clone(),
         });
-        DecodeStream { cons, eof, err }
+        DecodeStream { epoch, start_frame: 0, cons, stem_cons, eof, err }
     }
 
+    #[cfg(test)]
     pub fn seek(&self, frame: u64, out_channels: usize) -> DecodeStream {
+        self.seek_with_tee(frame, out_channels, false)
+    }
+
+    pub fn seek_with_tee(&self, frame: u64, out_channels: usize, enable_stem_tee: bool) -> DecodeStream {
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (prod, cons) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+        let (stem_prod, stem_cons) = if enable_stem_tee {
+            let (sp, sc) = RingBuffer::<i32>::new(DECODE_RING_SAMPLES);
+            (Some(sp), Some(sc))
+        } else {
+            (None, None)
+        };
         let eof = Arc::new(AtomicBool::new(false));
         let err = Arc::new(Mutex::new(None));
         let _ = self.tx.send(DecodeCmd::Seek {
             frame,
             out_channels,
             prod,
+            stem_prod,
             eof: eof.clone(),
             err: err.clone(),
         });
-        DecodeStream { cons, eof, err }
+        DecodeStream { epoch, start_frame: frame, cons, stem_cons, eof, err }
     }
 
     pub fn stop(&self) {
@@ -130,11 +161,24 @@ struct ActiveJob {
     dec: TrackDecoder,
     out_channels: usize,
     prod: Producer<i32>,
+    stem_prod: Option<Producer<i32>>,
     eof: Arc<AtomicBool>,
     err: Arc<Mutex<Option<String>>>,
     finished: bool,
     pending: Vec<i32>,
     pending_off: usize,
+}
+
+#[inline]
+fn tee_to_stem(stem_prod: &mut Option<Producer<i32>>, samples: &[i32]) {
+    if let Some(sp) = stem_prod.as_mut() {
+        // Non-blocking tee: never stall the master decode ring if stem_worker is dormant/lagging.
+        if sp.slots() >= samples.len() {
+            if let Ok(chunk) = sp.write_chunk_uninit(samples.len()) {
+                chunk.fill_from_iter(samples.iter().copied());
+            }
+        }
+    }
 }
 
 fn worker_loop(rx: Receiver<DecodeCmd>) {
@@ -183,8 +227,10 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
             let rem = j.pending.len() - j.pending_off;
             let n = avail.min(rem);
             if n > 0 {
+                let slice = &j.pending[j.pending_off..j.pending_off + n];
                 if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
-                    chunk.fill_from_iter(j.pending[j.pending_off..j.pending_off + n].iter().copied());
+                    chunk.fill_from_iter(slice.iter().copied());
+                    tee_to_stem(&mut j.stem_prod, slice);
                     j.pending_off += n;
                 }
             }
@@ -218,8 +264,10 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
                     j.pending_off = 0;
                     let n = j.prod.slots().min(j.pending.len());
                     if n > 0 {
+                        let slice = &j.pending[..n];
                         if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
-                            chunk.fill_from_iter(j.pending[..n].iter().copied());
+                            chunk.fill_from_iter(slice.iter().copied());
+                            tee_to_stem(&mut j.stem_prod, slice);
                             j.pending_off = n;
                         }
                     }
@@ -230,8 +278,10 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
                 } else {
                     let n = j.prod.slots().min(scratch.len());
                     if n > 0 {
+                        let slice = &scratch[..n];
                         if let Ok(chunk) = j.prod.write_chunk_uninit(n) {
-                            chunk.fill_from_iter(scratch[..n].iter().copied());
+                            chunk.fill_from_iter(slice.iter().copied());
+                            tee_to_stem(&mut j.stem_prod, slice);
                         }
                     }
                     if n < scratch.len() {
@@ -254,11 +304,12 @@ fn worker_loop(rx: Receiver<DecodeCmd>) {
 
 fn apply_cmd(cmd: DecodeCmd, job: &mut Option<ActiveJob>) -> bool {
     match cmd {
-        DecodeCmd::Attach { dec, out_channels, prod, eof, err } => {
+        DecodeCmd::Attach { dec, out_channels, prod, stem_prod, eof, err } => {
             *job = Some(ActiveJob {
                 dec,
                 out_channels: out_channels.max(1),
                 prod,
+                stem_prod,
                 eof,
                 err,
                 finished: false,
@@ -267,10 +318,11 @@ fn apply_cmd(cmd: DecodeCmd, job: &mut Option<ActiveJob>) -> bool {
             });
             true
         }
-        DecodeCmd::Seek { frame, out_channels, prod, eof, err } => {
+        DecodeCmd::Seek { frame, out_channels, prod, stem_prod, eof, err } => {
             if let Some(j) = job.as_mut() {
                 j.out_channels = out_channels.max(1);
                 j.prod = prod;
+                j.stem_prod = stem_prod;
                 j.eof = eof;
                 j.err = err;
                 j.pending.clear();

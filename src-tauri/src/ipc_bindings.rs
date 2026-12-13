@@ -244,7 +244,7 @@ fn every_binding_has_a_golden() {
 /// `.to_string()` must be an allowed value.
 type Producer = (&'static str, &'static str, &'static str);
 type Narrowed = (&'static str, &'static str, &'static [&'static str], &'static [Producer]);
-const OUTPUT_MODES: &[&str] = &["Shared", "Bit-Perfect", "DSP Pitch", "32f DJ"];
+const OUTPUT_MODES: &[&str] = &["Shared", "Bit-Perfect", "DSP Active", "DSP Pitch", "32f DJ"];
 const MODE_PRODUCERS: &[Producer] = &[
     ("audio/engine.rs", "fn mode_label(&self) -> String {", ""),
     ("audio/engine.rs", "", "mode: "),

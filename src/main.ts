@@ -84,6 +84,45 @@ app.innerHTML = `
   <div class="view" id="view-scout" role="tabpanel" aria-labelledby="tab-scout" hidden></div>
 </main>
 
+<div class="stem-strip" id="stem-strip" hidden role="region" aria-label="4-Stem Micro-Mixer">
+  <span class="stem-strip-tag">STEMS</span>
+  <div class="stem-faders" id="stem-faders">
+    <div class="stem-ch" data-stem="0">
+      <span class="stem-lbl">Vocals</span>
+      <div class="stem-slider" role="slider" tabindex="0" aria-label="Vocals gain dB" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0.0 dB" title="Drag to attenuate · Double-click to reset to 0.0 dB">
+        <div class="stem-track"><div class="stem-fill" style="width:100%"></div><div class="stem-thumb" style="left:100%"></div></div>
+      </div>
+      <span class="stem-val num-tabular">0.0 dB</span>
+    </div>
+    <div class="stem-ch" data-stem="1">
+      <span class="stem-lbl">Drums</span>
+      <div class="stem-slider" role="slider" tabindex="0" aria-label="Drums gain dB" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0.0 dB" title="Drag to attenuate · Double-click to reset to 0.0 dB">
+        <div class="stem-track"><div class="stem-fill" style="width:100%"></div><div class="stem-thumb" style="left:100%"></div></div>
+      </div>
+      <span class="stem-val num-tabular">0.0 dB</span>
+    </div>
+    <div class="stem-ch" data-stem="2">
+      <span class="stem-lbl">Bass</span>
+      <div class="stem-slider" role="slider" tabindex="0" aria-label="Bass gain dB" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0.0 dB" title="Drag to attenuate · Double-click to reset to 0.0 dB">
+        <div class="stem-track"><div class="stem-fill" style="width:100%"></div><div class="stem-thumb" style="left:100%"></div></div>
+      </div>
+      <span class="stem-val num-tabular">0.0 dB</span>
+    </div>
+    <div class="stem-ch" data-stem="3">
+      <span class="stem-lbl">Other</span>
+      <div class="stem-slider" role="slider" tabindex="0" aria-label="Other gain dB" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0.0 dB" title="Drag to attenuate · Double-click to reset to 0.0 dB">
+        <div class="stem-track"><div class="stem-fill" style="width:100%"></div><div class="stem-thumb" style="left:100%"></div></div>
+      </div>
+      <span class="stem-val num-tabular">0.0 dB</span>
+    </div>
+  </div>
+  <span class="stem-note" id="stem-note" hidden>Stems: Stereo Only</span>
+  <div class="stem-strip-actions">
+    <button type="button" class="stem-reset-btn" id="stem-reset" title="Reset all stems to 0.0 dB unity (Bit-Perfect)">0.0 dB</button>
+    <button type="button" class="stem-close-btn" id="stem-close" aria-label="Close stem strip" title="Close stem strip (S / Esc)">×</button>
+  </div>
+</div>
+
 <footer class="player" aria-label="Player">
   <div class="scrubber" id="scrubber" role="slider" tabindex="0" aria-label="Seek (Shift+drag to clip loop)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00">
     <canvas class="scrub-wave" id="scrub-wave" aria-hidden="true"></canvas>
@@ -958,7 +997,147 @@ function renderFormat() {
   volume.classList.toggle("bypassed", locked);
   volume.setAttribute("aria-disabled", String(locked));
   volume.title = locked ? "Bit-perfect: volume is bypassed (set it on the DAC/amp)" : "Volume";
+  syncStemStripAvailability(s?.channels ?? null);
 }
+
+// ---------------------------------------------------------------------------- 36px S Stem Micro-Strip
+
+const stemStrip = $("#stem-strip");
+const stemNote = $("#stem-note");
+const stemResetBtn = $<HTMLButtonElement>("#stem-reset");
+const stemCloseBtn = $<HTMLButtonElement>("#stem-close");
+const stemGains: [number, number, number, number] = [0, 0, 0, 0];
+let stemStripOpen = false;
+let stemStereoOnlyBlocked = false;
+
+const snapStemDb = (db: number): number => {
+  if (!Number.isFinite(db) || Math.abs(db) < 0.02) return 0;
+  if (db <= -59.5) return -60;
+  return Math.max(-60, Math.min(0, Math.round(db * 10) / 10));
+};
+
+const fmtStemDb = (db: number): string => (db <= -60 ? "-∞" : `${db.toFixed(1)} dB`);
+
+const renderStemFader = (idx: number) => {
+  const ch = stemStrip.querySelector<HTMLElement>(`.stem-ch[data-stem="${idx}"]`);
+  if (!ch) return;
+  const db = stemGains[idx];
+  const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+  const slider = ch.querySelector<HTMLElement>(".stem-slider");
+  const fill = ch.querySelector<HTMLElement>(".stem-fill");
+  const thumb = ch.querySelector<HTMLElement>(".stem-thumb");
+  const val = ch.querySelector<HTMLElement>(".stem-val");
+  const label = fmtStemDb(db);
+  if (fill) fill.style.width = `${pct}%`;
+  if (thumb) thumb.style.left = `${pct}%`;
+  if (val) val.textContent = label;
+  ch.classList.toggle("is-deflected", db !== 0);
+  if (slider) {
+    slider.setAttribute("aria-valuenow", String(db));
+    slider.setAttribute("aria-valuetext", label);
+    slider.setAttribute("aria-disabled", String(stemStereoOnlyBlocked));
+  }
+};
+
+const pushStemGains = () => {
+  void api.setStemGains([stemGains[0], stemGains[1], stemGains[2], stemGains[3]]);
+};
+
+function syncStemStripAvailability(channels: number | null) {
+  const blocked = channels != null && channels > 2;
+  if (blocked === stemStereoOnlyBlocked) return;
+  stemStereoOnlyBlocked = blocked;
+  stemNote.hidden = !blocked;
+  stemStrip.classList.toggle("is-unsupported", blocked);
+  for (let i = 0; i < 4; i++) renderStemFader(i);
+}
+
+function setStemStripOpen(open: boolean, returnFocus?: HTMLElement | null) {
+  if (open === stemStripOpen) return;
+  stemStripOpen = open;
+  stemStrip.hidden = !open;
+  if (open) {
+    escapeStack.push("stem-strip", () => setStemStripOpen(false), returnFocus ?? null);
+    void api.setStemStripOpen(true);
+  } else {
+    escapeStack.remove("stem-strip");
+    void api.setStemStripOpen(false);
+  }
+}
+
+stemStrip.querySelectorAll<HTMLElement>(".stem-ch").forEach((ch) => {
+  const idx = Number(ch.dataset.stem);
+  const slider = ch.querySelector<HTMLElement>(".stem-slider");
+  if (!slider || Number.isNaN(idx)) return;
+  const dbFromClientX = (clientX: number): number => {
+    const r = slider.getBoundingClientRect();
+    const ratio = r.width > 0 ? Math.max(0, Math.min(1, (clientX - r.left) / r.width)) : 1;
+    return snapStemDb(-60 + ratio * 60);
+  };
+  let startDb = 0;
+  bindPointerScrub(
+    slider,
+    {
+      canStart: () => !stemStereoOnlyBlocked,
+      onStart: (x) => {
+        startDb = stemGains[idx];
+        stemGains[idx] = dbFromClientX(x);
+        renderStemFader(idx);
+        pushStemGains();
+      },
+      onMove: (x) => {
+        const next = dbFromClientX(x);
+        if (next !== stemGains[idx]) {
+          stemGains[idx] = next;
+          renderStemFader(idx);
+          pushStemGains();
+        }
+      },
+      onCommit: (x) => {
+        stemGains[idx] = dbFromClientX(x);
+        renderStemFader(idx);
+        pushStemGains();
+      },
+      onCancel: () => {
+        // Pillar C: rollback (never commit) on pointercancel / lostpointercapture.
+        stemGains[idx] = startDb;
+        renderStemFader(idx);
+        pushStemGains();
+      },
+    },
+    2,
+  );
+  slider.addEventListener("dblclick", () => {
+    if (stemStereoOnlyBlocked) return;
+    stemGains[idx] = 0;
+    renderStemFader(idx);
+    pushStemGains();
+  });
+  slider.addEventListener("keydown", (e) => {
+    if (stemStereoOnlyBlocked) return;
+    const step = e.shiftKey ? 0.1 : 1.0;
+    let next: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = snapStemDb(stemGains[idx] + step);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = snapStemDb(stemGains[idx] - step);
+    else if (e.key === "Home") next = -60;
+    else if (e.key === "End") next = 0;
+    if (next !== null) {
+      e.preventDefault();
+      stemGains[idx] = next;
+      renderStemFader(idx);
+      pushStemGains();
+    }
+  });
+});
+
+stemResetBtn.addEventListener("click", () => {
+  for (let i = 0; i < 4; i++) {
+    stemGains[i] = 0;
+    renderStemFader(i);
+  }
+  pushStemGains();
+});
+stemCloseBtn.addEventListener("click", () => setStemStripOpen(false));
 
 store.sub("status", () => {
   renderTransport();
@@ -1316,6 +1495,11 @@ window.addEventListener(
 document.addEventListener("keydown", (e) => {
   const target = e.target as HTMLElement | null;
   const typing = isEditableTarget(target);
+  if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat && (e.key === "s" || e.key === "S")) {
+    e.preventDefault();
+    setStemStripOpen(!stemStripOpen, target);
+    return;
+  }
   const action = keymap.match(e, typing);
   if (!action) return;
 
