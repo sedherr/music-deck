@@ -3,22 +3,39 @@
 use super::*;
 
 #[tauri::command]
-pub fn list_tracks(state: State<'_, AppState>) -> R<Vec<Track>> {
-    let tracks = state.load_merged_tracks()?;
-    if let Ok(mut proj) = state.projection.lock() {
-        proj.load_tracks(tracks.clone());
-    }
+pub async fn list_tracks(app: AppHandle) -> R<Vec<Track>> {
+    let app_bg = app.clone();
+    let tracks = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().load_merged_tracks()
+    })
+    .await
+    .map_err(|e| format!("list_tracks task failed: {e}"))??;
+
+    // Build `LibraryProjection` + `SmartCrateIndex` off the critical path so the WebView
+    // receives the track list immediately instead of waiting for bitmap/index construction.
+    let tracks_for_proj = tracks.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        if let Ok(mut proj) = state.projection.lock() {
+            proj.load_tracks(tracks_for_proj);
+        };
+    });
     Ok(tracks)
 }
 
 #[tauri::command]
-pub fn query_library_projection(state: State<'_, AppState>, query: ProjectionQuery) -> R<ProjectionMeta> {
-    state.ensure_projection_loaded()?;
-    let mut proj = state
-        .projection
-        .lock()
-        .map_err(|_| "projection lock poisoned".to_string())?;
-    Ok(proj.query(query))
+pub async fn query_library_projection(app: AppHandle, query: ProjectionQuery) -> R<ProjectionMeta> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.ensure_projection_loaded()?;
+        let mut proj = state
+            .projection
+            .lock()
+            .map_err(|_| "projection lock poisoned".to_string())?;
+        Ok(proj.query(query))
+    })
+    .await
+    .map_err(|e| format!("query_library_projection task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -54,10 +71,15 @@ pub fn list_scenes(state: State<'_, AppState>) -> R<Vec<Value>> {
 }
 
 #[tauri::command]
-pub fn list_playlists(state: State<'_, AppState>) -> R<Vec<PlaylistSummary>> {
-    let index = state.cached_path_index().unwrap_or_default();
-    let sources = playlists::discover_sources()?;
-    state.with_telemetry_mut(|t| playlists::list_playlists(t, &sources, &index))
+pub async fn list_playlists(app: AppHandle) -> R<Vec<PlaylistSummary>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let index = state.cached_path_index().unwrap_or_default();
+        let sources = playlists::discover_sources()?;
+        state.with_telemetry_mut(|t| playlists::list_playlists(t, &sources, &index))
+    })
+    .await
+    .map_err(|e| format!("list_playlists task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -533,18 +555,23 @@ pub(crate) fn telemetry_diag<P: Serialize, M: Serialize>(tel_path: &P, r: R<M>) 
 }
 
 #[tauri::command]
-pub fn get_diagnostics(state: State<'_, AppState>) -> R<Diagnostics> {
-    let cat_path = catalog_db();
-    let tel_path = telemetry_db();
-    let catalog = catalog_diag(&cat_path, state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))));
-    let telemetry = telemetry_diag(&tel_path, state.with_telemetry(|t| Ok(t.journal_mode.clone())));
-    Ok(Diagnostics {
-        anomalies: state.with_catalog(|c| c.quarantine_anomalies()).unwrap_or_default(),
-        taste_gaps: state.with_catalog(|c| c.taste_gaps()).unwrap_or_default(),
-        engine: state.engine.status(),
-        core: state.core.snapshot(),
-        catalog,
-        telemetry,
-        log: state.log.lock().map(|l| l.clone()).unwrap_or_default(),
+pub async fn get_diagnostics(app: AppHandle) -> R<Diagnostics> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cat_path = catalog_db();
+        let tel_path = telemetry_db();
+        let catalog = catalog_diag(&cat_path, state.with_catalog(|c| Ok((c.track_count()?, c.schema.table_names()))));
+        let telemetry = telemetry_diag(&tel_path, state.with_telemetry(|t| Ok(t.journal_mode.clone())));
+        Ok(Diagnostics {
+            anomalies: state.with_catalog(|c| c.quarantine_anomalies()).unwrap_or_default(),
+            taste_gaps: state.with_catalog(|c| c.taste_gaps()).unwrap_or_default(),
+            engine: state.engine.status(),
+            core: state.core.snapshot(),
+            catalog,
+            telemetry,
+            log: state.log.lock().map(|l| l.clone()).unwrap_or_default(),
+        })
     })
+    .await
+    .map_err(|e| format!("get_diagnostics task failed: {e}"))?
 }

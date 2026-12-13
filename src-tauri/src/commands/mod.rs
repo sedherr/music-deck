@@ -71,12 +71,8 @@ impl AppState {
             taste_head: Mutex::new(None),
             last_observed_track_id: Mutex::new(None),
         };
-        if let Err(e) = st.with_catalog(|_| Ok(())) {
-            st.push_log("catalog", &e);
-        }
-        if let Err(e) = st.with_telemetry(|_| Ok(())) {
-            st.push_log("telemetry", &e);
-        }
+        // Defer opening `catalog.sqlite` and `telemetry.sqlite` to first use (which runs on
+        // background `spawn_blocking` threads) so `.setup(...)` never blocks window creation.
         st
     }
 

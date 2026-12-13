@@ -117,15 +117,21 @@ pub fn stem_cache_cap_bytes() -> u64 {
     crate::audio::stem_cache::stem_cache_cap_bytes()
 }
 
-#[tauri::command]
-pub fn get_stem_cache_stats() -> R<StemCacheStats> {
+fn stem_cache_stats_sync() -> StemCacheStats {
     let s = crate::audio::stem_cache::get_stem_cache_disk_stats();
-    Ok(StemCacheStats {
+    StemCacheStats {
         path: s.path,
         bytes: s.bytes,
         cap_bytes: s.cap_bytes,
         file_count: s.file_count,
-    })
+    }
+}
+
+#[tauri::command]
+pub async fn get_stem_cache_stats() -> R<StemCacheStats> {
+    tauri::async_runtime::spawn_blocking(stem_cache_stats_sync)
+        .await
+        .map_err(|e| format!("stem cache stats task failed: {e}"))
 }
 
 #[tauri::command]
@@ -136,7 +142,7 @@ pub async fn prune_stem_cache(clear_all: bool) -> R<StemCacheStats> {
         let unc = crate::paths::assert_writable(&root)?;
         let target_bytes = if clear_all { 0 } else { stem_cache_cap_bytes() };
         crate::audio::stem_cache::prune_stem_cache_dir(&unc, target_bytes, None)?;
-        get_stem_cache_stats()
+        Ok(stem_cache_stats_sync())
     })
     .await
     .map_err(|e| format!("stem prune task failed: {e}"))?

@@ -380,13 +380,17 @@ pub struct HybridTrackHit {
 }
 
 #[tauri::command]
-pub fn local_sidecar_status(state: State<'_, AppState>) -> crate::db::taste_head::LocalSidecarStatus {
-    state.current_local_sidecar_status()
+pub async fn local_sidecar_status(app: AppHandle) -> R<crate::db::taste_head::LocalSidecarStatus> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().current_local_sidecar_status())
+        .await
+        .map_err(|e| format!("local_sidecar_status task failed: {e}"))
 }
 
 #[tauri::command]
-pub fn get_taste_head_status(state: State<'_, AppState>) -> crate::db::taste_head::TasteHeadStatus {
-    state.current_taste_head_status()
+pub async fn get_taste_head_status(app: AppHandle) -> R<crate::db::taste_head::TasteHeadStatus> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().current_taste_head_status())
+        .await
+        .map_err(|e| format!("get_taste_head_status task failed: {e}"))
 }
 
 #[tauri::command]
