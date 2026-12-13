@@ -1,10 +1,12 @@
 #[cfg(not(windows))]
 pub mod cpal_out;
+pub mod decode_worker;
 pub mod decoder;
 pub mod engine;
 pub mod media_controls;
 pub mod output;
 pub mod radio;
+pub mod rt_metrics;
 #[cfg(windows)]
 pub mod smtc;
 #[cfg(windows)]

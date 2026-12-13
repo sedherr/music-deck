@@ -36,6 +36,10 @@ const VIRTUAL_MARKERS: &[&str] = &[
     "obs ",
 ];
 
+pub fn is_device_invalidated_error(_err: &str) -> bool {
+    false
+}
+
 pub fn is_virtual_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     VIRTUAL_MARKERS.iter().any(|m| n.contains(m))

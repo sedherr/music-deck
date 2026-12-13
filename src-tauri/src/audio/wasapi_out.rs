@@ -204,7 +204,7 @@ impl AudioOutput {
             }
             let (def_period, min_period) = probe.get_device_period().map_err(e)?;
             drop(probe);
-            for period in [def_period, min_period.max(def_period / 2)] {
+            for period in exclusive_period_candidates(sample_rate, def_period, min_period) {
                 let mut client = ep.device.get_iaudioclient().map_err(e)?;
                 match client.initialize_client(&fmt, &Direction::Render, &StreamMode::EventsExclusive { period_hns: period }) {
                     Ok(()) => {
@@ -263,8 +263,15 @@ impl AudioOutput {
     }
 
     pub fn write_silence(&mut self, frames: usize) -> Result<(), String> {
-        let buf = vec![0u8; frames * self.bytes_per_frame];
-        self.write(&buf, frames)
+        let mut remaining = frames;
+        let max_chunk_frames = (STATIC_SILENCE_BYTES / self.bytes_per_frame.max(1)).max(1);
+        while remaining > 0 {
+            let chunk = remaining.min(max_chunk_frames);
+            let bytes = silence_bytes(chunk * self.bytes_per_frame);
+            self.write(bytes, chunk)?;
+            remaining -= chunk;
+        }
+        Ok(())
     }
 
     /// Blocks until the device requests data (or `timeout_ms` elapses).
@@ -338,6 +345,114 @@ pub fn unpack_int(bytes: &[u8], store_bits: u32) -> Vec<i32> {
     }
 }
 
+pub const STATIC_SILENCE_BYTES: usize = 262_144;
+static STATIC_SILENCE_BUF: [u8; STATIC_SILENCE_BYTES] = [0u8; STATIC_SILENCE_BYTES];
+
+/// Returns a zero-filled static byte slice (up to `STATIC_SILENCE_BYTES`) for zero-alloc silence writes.
+pub fn silence_bytes(len: usize) -> &'static [u8] {
+    &STATIC_SILENCE_BUF[..len.min(STATIC_SILENCE_BYTES)]
+}
+
+/// Returns candidate exclusive WASAPI periods in 100-ns units, preferring pinned 256-frame periods.
+pub fn exclusive_period_candidates(sample_rate: u32, def_period: i64, min_period: i64) -> Vec<i64> {
+    let sr = sample_rate.max(1) as u64;
+    let pinned_256 = ((256u64 * 10_000_000 + sr / 2) / sr) as i64;
+    let first = pinned_256.max(min_period);
+    let half_def = min_period.max(def_period / 2);
+    let mut out = Vec::with_capacity(3);
+    for p in [first, half_def, def_period] {
+        if p > 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Returns true when a WASAPI error indicates `AUDCLNT_E_DEVICE_INVALIDATED` (0x88890004).
+pub fn is_device_invalidated_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x88890004")
+        || lower.contains("audclnt_e_device_invalidated")
+        || lower.contains("device invalidated")
+}
+
+// -------------------------------------------------------------------- Windows IMMNotificationClient
+
+use windows::core::{implement, PCWSTR};
+use windows::Win32::Media::Audio::{
+    eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+
+#[implement(IMMNotificationClient)]
+struct DefaultDeviceCallback {
+    on_default_render_changed: Box<dyn Fn() + Send + Sync>,
+}
+
+impl IMMNotificationClient_Impl for DefaultDeviceCallback_Impl {
+    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && (role == eConsole || role == eMultimedia) {
+            (self.on_default_render_changed)();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Subscribes to Windows `IMMNotificationClient::OnDefaultDeviceChanged` for render endpoints
+/// so the audio actor can cleanly hand off Exclusive/Shared streams when the user switches devices.
+pub struct DeviceWatcher {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl DeviceWatcher {
+    pub fn new(on_default_render_changed: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(e)?;
+            let client: IMMNotificationClient = DefaultDeviceCallback {
+                on_default_render_changed: Box::new(on_default_render_changed),
+            }
+            .into();
+            enumerator
+                .RegisterEndpointNotificationCallback(&client)
+                .map_err(e)?;
+            Ok(Self { enumerator, client })
+        }
+    }
+}
+
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +468,30 @@ mod tests {
                 assert_eq!(&unpack_int(&b, w), src);
             }
         }
+    }
+
+    #[test]
+    fn static_silence_buffer_serves_zeroes_without_heap_alloc() {
+        let s = silence_bytes(4096);
+        assert_eq!(s.len(), 4096);
+        assert!(s.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn exclusive_period_candidates_prefer_pinned_256f() {
+        let cands = exclusive_period_candidates(48_000, 100_000, 30_000);
+        assert_eq!(cands[0], 53_333, "256f @ 48kHz = 53_333 hns must be first");
+        assert!(cands.contains(&100_000), "def_period fallback must be retained");
+
+        let clamped = exclusive_period_candidates(48_000, 100_000, 60_000);
+        assert_eq!(clamped[0], 60_000, "must respect min_period when larger than 256f");
+    }
+
+    #[test]
+    fn detects_device_invalidated_error() {
+        assert!(is_device_invalidated_error("HRESULT 0x88890004: AUDCLNT_E_DEVICE_INVALIDATED"));
+        assert!(is_device_invalidated_error("write failed: 0x88890004"));
+        assert!(is_device_invalidated_error("device invalidated during stream"));
+        assert!(!is_device_invalidated_error("buffer size mismatch"));
     }
 }

@@ -1,0 +1,35 @@
+{
+  "repo_id": "music-deck",
+  "primary_metrics": {
+    "pooled_producer_ndcg_at_10": {
+      "direction": "higher",
+      "min_delta": 0.015,
+      "hard_floor": 0.75
+    },
+    "human_harmonic_phase_precision_at_10": {
+      "direction": "higher",
+      "min_delta": 0.015,
+      "hard_floor": 0.85
+    },
+    "shipped_streaming_4stem_min_sisdr_db": {
+      "direction": "higher",
+      "min_delta": 0.25,
+      "hard_floor": 6.5
+    }
+  },
+  "required_guardrails": [
+    "clustered_exact_recall_at_50_gte_0_90",
+    "hybrid_query_150k_p99_under_15ms",
+    "pinned_256f_48khz_rt_deadline_misses_zero",
+    "keypress_to_pcm_audition_p99_under_25ms",
+    "ui_150k_scroll_commit_p99_under_8_33ms",
+    "hot_ram_rss_under_1200mb",
+    "unity_bypass_sha256_bit_exact"
+  ],
+  "required_canaries": [
+    "clap_counterfactual_instrument_isolation",
+    "tauri_50k_selection_binary_ipc_burst",
+    "fader_deflection_0_to_minus0_1db_click_and_comb",
+    "unquantized_live_drummer_16bar_phase_track"
+  ]
+}

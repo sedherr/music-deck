@@ -28,6 +28,7 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde::Serialize;
 
+use super::decode_worker::{DecodeStream, DecodeWorker};
 use super::decoder::TrackDecoder;
 use super::radio::{DeckId, 
     shift_camelot, PreparedDeckTrack, RadioArcItem, RadioBus, RadioDeckAction, RadioDeckSnapshot,
@@ -35,6 +36,7 @@ use super::radio::{DeckId,
 };
 use super::media_controls::MediaControls;
 use super::output::{self as wasapi_out, AudioOutput, Endpoint, OutKind};
+use super::rt_metrics::{self, RtDeadlineMonitor, RtMetricsSnapshot};
 
 pub const PITCH_MIN: f32 = -16.0;
 pub const PITCH_MAX: f32 = 8.0;
@@ -67,6 +69,7 @@ pub enum EngineCmd {
     SetPitch(f32),
     SetDacLock(bool),
     SetDevice(Option<String>),
+    DefaultDeviceChanged,
     SetPreviewClip { req_id: u64, samples: Arc<Vec<f32>>, sample_rate: u32 },
     StopPreview,
     RadioStart {
@@ -162,11 +165,18 @@ pub struct EngineHandle {
     spec_rate: Arc<AtomicU32>,
     last_radio_state: Arc<Mutex<RadioStatePayload>>,
     deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
+    #[allow(dead_code)]
+    rt_metrics: Arc<RtDeadlineMonitor>,
 }
 
 impl EngineHandle {
     pub fn send(&self, cmd: EngineCmd) -> Result<(), String> {
         self.tx.send(cmd).map_err(|_| "audio engine is not running".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn rt_metrics(&self) -> RtMetricsSnapshot {
+        self.rt_metrics.snapshot()
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -216,6 +226,7 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
     let preview_seq = Arc::new(AtomicU64::new(0));
     let last_radio_state = Arc::new(Mutex::new(RadioStatePayload::default()));
     let deck_peaks = Arc::new(Mutex::new((VecDeque::<String>::with_capacity(32), HashMap::<String, Arc<Vec<u8>>>::new())));
+    let rt_metrics = Arc::new(RtDeadlineMonitor::new());
 
     {
         let (rate, playing, evt) = (rate.clone(), playing.clone(), evt_tx.clone());
@@ -239,36 +250,70 @@ pub fn spawn(evt_tx: Sender<EngineEvent>) -> EngineHandle {
             .expect("spawn radio loader");
     }
     {
-        let (status, cmd_tx, seq, last_radio_for_actor, r_tx, r_peaks) = (
+        let (status, cmd_tx, seq, last_radio_for_actor, r_tx, r_peaks, rt_for_actor) = (
             status.clone(),
             tx.clone(),
             preview_seq.clone(),
             last_radio_state.clone(),
             radio_load_tx.clone(),
             deck_peaks.clone(),
+            rt_metrics.clone(),
         );
         let rate_actor = rate.clone();
         thread::Builder::new()
             .name("audio-actor".into())
             .spawn(move || {
                 wasapi_out::init_thread();
+                #[cfg(windows)]
+                let _device_watcher = {
+                    let dev_tx = cmd_tx.clone();
+                    wasapi_out::DeviceWatcher::new(move || {
+                        let _ = dev_tx.send(EngineCmd::DefaultDeviceChanged);
+                    })
+                    .ok()
+                };
                 let smtc = MediaControls::new(cmd_tx, evt_tx.clone())
                     .map_err(|e| {
                         let _ = evt_tx.send(EngineEvent::Error(format!("Media controls unavailable: {e}")));
                     })
                     .ok();
-                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq, last_radio_for_actor, r_tx, r_peaks);
+                let engine = Engine::new(evt_tx, status, smtc, prod, rate_actor, playing, seq, last_radio_for_actor, r_tx, r_peaks, rt_for_actor);
                 engine.run(rx);
             })
             .expect("spawn audio actor");
     }
-    EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate, last_radio_state, deck_peaks }
+    EngineHandle { tx, status, preview_tx, preview_seq, spec_rate: rate, last_radio_state, deck_peaks, rt_metrics }
+}
+
+#[derive(Debug, Clone)]
+struct TrackMeta {
+    sample_rate: u32,
+    channels: usize,
+    bit_depth: u32,
+    codec_name: String,
+    lossless: bool,
+    total_frames: Option<u64>,
+}
+
+impl TrackMeta {
+    fn from_decoder(dec: &TrackDecoder) -> Self {
+        Self {
+            sample_rate: dec.sample_rate,
+            channels: dec.channels,
+            bit_depth: dec.bit_depth,
+            codec_name: dec.codec_name.clone(),
+            lossless: dec.lossless,
+            total_frames: dec.total_frames(),
+        }
+    }
 }
 
 struct Current {
     playback_seq: u64,
     track: PlayableTrack,
-    dec: TrackDecoder,
+    meta: TrackMeta,
+    stream: DecodeStream,
+    cursor_frames: u64,
     listened_frames: u64,
 }
 
@@ -301,7 +346,8 @@ struct Engine {
     src: Vec<i32>,
     src_off: usize,
     fifo_ch: usize,
-    tmp: Vec<i32>,
+    decode_worker: DecodeWorker,
+    rt_metrics: Arc<RtDeadlineMonitor>,
     rfrac: f64,
     draining: bool,
     tail_cycles: u8,
@@ -369,6 +415,7 @@ impl Engine {
         last_radio_state: Arc<Mutex<RadioStatePayload>>,
         radio_load_tx: Sender<RadioLoadReq>,
         deck_peaks: Arc<Mutex<(VecDeque<String>, HashMap<String, Arc<Vec<u8>>>)>>,
+        rt_metrics: Arc<RtDeadlineMonitor>,
     ) -> Self {
         Self {
             evt,
@@ -390,7 +437,8 @@ impl Engine {
             src: Vec::with_capacity(1 << 17),
             src_off: 0,
             fifo_ch: 2,
-            tmp: Vec::with_capacity(1 << 15),
+            decode_worker: DecodeWorker::spawn(),
+            rt_metrics,
             rfrac: 0.0,
             draining: false,
             tail_cycles: 0,
@@ -461,7 +509,13 @@ impl Engine {
                 && self.out.is_some()
             {
                 if let Err(e) = self.render_step() {
-                    self.fail(e);
+                    if wasapi_out::is_device_invalidated_error(&e) {
+                        if let Err(he) = self.handle_device_handoff(true) {
+                            self.fail(he);
+                        }
+                    } else {
+                        self.fail(e);
+                    }
                 }
             }
             if self.last_pos_emit.elapsed() >= Duration::from_millis(100) {
@@ -480,6 +534,7 @@ impl Engine {
                 }
                 self.clear_preview_state();
                 self.finish_current(false);
+                self.decode_worker.stop();
                 self.next = None;
                 self.pending_switch = None;
                 let load_res = match TrackDecoder::open(&track.path, track.cue_start, track.cue_end, track.catalog_bit_depth) {
@@ -487,6 +542,7 @@ impl Engine {
                     Err(e) => Err(e),
                 };
                 if load_res.is_err() {
+                    self.decode_worker.stop();
                     self.cur = None;
                     self.playing = false;
                     self.draining = false;
@@ -515,6 +571,7 @@ impl Engine {
                     self.stop_radio();
                 }
                 self.clear_preview_state();
+                self.decode_worker.stop();
                 self.finish_current(false);
                 self.out = None;
                 self.playing = false;
@@ -589,6 +646,7 @@ impl Engine {
                     Ok(())
                 }
             }
+            EngineCmd::DefaultDeviceChanged => self.handle_device_handoff(false),
             EngineCmd::SetPreviewClip { req_id, samples, sample_rate } => {
                 self.set_preview_clip(req_id, samples, sample_rate)
             }
@@ -724,6 +782,7 @@ impl Engine {
                 self.preview = None;
                 self.fading_preview = None;
                 self.duck_gain = 1.0;
+                self.decode_worker.stop();
                 self.finish_current(false);
                 self.out = None;
                 return false;
@@ -766,8 +825,11 @@ impl Engine {
             return Ok(());
         }
         let Some(cur) = self.cur.as_mut() else { return Ok(()) };
-        let frame = ms * cur.dec.sample_rate as u64 / 1000;
-        cur.dec.seek_frame(frame)?;
+        let frame = ms * cur.meta.sample_rate as u64 / 1000;
+        let stream = self.decode_worker.seek(frame, self.fifo_ch);
+        stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+        cur.stream = stream;
+        cur.cursor_frames = frame;
         self.src.clear();
         self.src_off = 0;
         self.rfrac = 0.0;
@@ -792,9 +854,19 @@ impl Engine {
         self.rfrac = 0.0;
         self.draining = false;
         self.tail_cycles = 0;
-        self.fifo_ch = out_channels(dec.channels);
+        let meta = TrackMeta::from_decoder(&dec);
+        self.fifo_ch = out_channels(meta.channels);
+        let stream = self.decode_worker.attach(dec, self.fifo_ch);
+        stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
         let playback_seq = self.alloc_playback_seq();
-        self.cur = Some(Current { playback_seq, track, dec, listened_frames: 0 });
+        self.cur = Some(Current {
+            playback_seq,
+            track,
+            meta,
+            stream,
+            cursor_frames: 0,
+            listened_frames: 0,
+        });
         self.reconfigure_output(false)?;
         if let Some(o) = self.out.as_mut() {
             o.flush()?;
@@ -822,15 +894,43 @@ impl Engine {
     /// Emits `TrackEnded` for the current track (if any) and clears it.
     fn finish_current(&mut self, completed: bool) {
         if let Some(cur) = self.cur.take() {
-            let sr = cur.dec.sample_rate.max(1) as u64;
+            let sr = cur.meta.sample_rate.max(1) as u64;
             let _ = self.evt.send(EngineEvent::TrackEnded {
                 playback_seq: cur.playback_seq,
                 track_id: cur.track.id,
                 listened_ms: cur.listened_frames * 1000 / sr,
-                duration_ms: cur.dec.total_frames().map(|f| f * 1000 / sr).unwrap_or(0),
+                duration_ms: cur.meta.total_frames.map(|f| f * 1000 / sr).unwrap_or(0),
                 completed,
             });
         }
+    }
+
+    /// Cleanly releases the active WASAPI handle and re-binds to the current default render device
+    /// when Windows raises `OnDefaultDeviceChanged` or `AUDCLNT_E_DEVICE_INVALIDATED`.
+    fn handle_device_handoff(&mut self, invalidated: bool) -> Result<(), String> {
+        if !invalidated && self.preferred_device.is_some() {
+            // User pinned a specific named DAC; do not jump on Windows default-device changes.
+            return Ok(());
+        }
+        let was_playing = self.playing;
+        self.out = None;
+        self.endpoint = None;
+        if self.radio_bus.is_some() {
+            self.ensure_endpoint()?;
+            let ep = self.endpoint.as_ref().expect("endpoint");
+            let mut out = AudioOutput::open_shared(ep, RADIO_SR, 2)?;
+            if was_playing {
+                out.start()?;
+            }
+            self.out = Some(out);
+            self.publish_status();
+            return Ok(());
+        }
+        if self.cur.is_some() {
+            self.reconfigure_output(true)?;
+            self.publish_status();
+        }
+        Ok(())
     }
 
     fn fail(&mut self, e: String) {
@@ -872,7 +972,7 @@ impl Engine {
             }
             return Ok(());
         };
-        let (sr, ch, bits) = (cur.dec.sample_rate, self.fifo_ch, cur.dec.bit_depth);
+        let (sr, ch, bits) = (cur.meta.sample_rate, self.fifo_ch, cur.meta.bit_depth);
         if !force {
             if let Some(o) = &self.out {
                 if self.output_compatible(o, sr, ch, bits) {
@@ -945,8 +1045,9 @@ impl Engine {
         (self.src.len() / self.fifo_ch).saturating_sub(self.src_off)
     }
 
-    /// Makes at least `min_frames` available (crossing into the queued track gaplessly when
-    /// formats match). Returns `false` when nothing more is available.
+    /// Makes at least `min_frames` available from the lock-free `rtrb` decode ring (crossing into
+    /// the queued track gaplessly on EOF when formats match). Never runs `symphonia` I/O on the RT
+    /// thread; returns `Ok(false)` when nothing is currently available so `render_step` pads silence.
     fn fill_src(&mut self, min_frames: usize) -> Result<bool, String> {
         if self.src_off > 8192 {
             let keep_from = (self.src_off - 1) * self.fifo_ch;
@@ -960,27 +1061,49 @@ impl Engine {
             if self.draining {
                 return Ok(self.src_avail() > 0);
             }
+            let ch = self.fifo_ch.max(1);
             let avail = self.src_avail();
-            let want = (min_frames - avail).max(4096);
-            self.tmp.clear();
-            let Some(cur) = self.cur.as_mut() else { return Ok(avail > 0) };
-            let got = cur.dec.read(&mut self.tmp, want)?;
-            let mono_src = cur.dec.channels == 1;
-            if got > 0 {
-                if mono_src && self.fifo_ch == 2 {
-                    for s in &self.tmp {
-                        self.src.push(*s);
-                        self.src.push(*s);
+            let want_frames = (min_frames - avail).max(2048);
+            let mut pulled = 0usize;
+            let mut stream_eof = false;
+            let mut stream_err: Option<String> = None;
+            {
+                let Some(cur) = self.cur.as_mut() else { return Ok(avail > 0) };
+                let ring_samples = cur.stream.cons.slots();
+                let take_frames = (ring_samples / ch).min(want_frames);
+                let take_samples = take_frames * ch;
+                if take_samples > 0 {
+                    if let Ok(chunk) = cur.stream.cons.read_chunk(take_samples) {
+                        let (s1, s2) = chunk.as_slices();
+                        self.src.extend_from_slice(s1);
+                        self.src.extend_from_slice(s2);
+                        pulled = take_frames;
+                        chunk.commit_all();
                     }
-                } else {
-                    self.src.extend_from_slice(&self.tmp);
+                }
+                if pulled == 0 && cur.stream.is_eof() && cur.stream.cons.is_empty() {
+                    stream_eof = true;
+                    stream_err = cur.stream.take_error();
+                }
+            }
+            if pulled > 0 {
+                continue;
+            }
+            if let Some(err) = stream_err {
+                let _ = self.evt.send(EngineEvent::Error(err));
+            }
+            if stream_eof {
+                if !self.try_gapless()? {
+                    self.draining = true;
+                    return Ok(self.src_avail() > 0);
                 }
                 continue;
             }
-            if !self.try_gapless()? {
-                self.draining = true;
-                return Ok(self.src_avail() > 0);
+            // Decode worker has not pushed enough yet; never block the RT thread.
+            if self.src_avail() == 0 {
+                self.rt_metrics.record_underrun();
             }
+            return Ok(self.src_avail() > 0);
         }
     }
 
@@ -995,15 +1118,25 @@ impl Engine {
                 return Ok(false);
             }
         };
-        let compatible = out_channels(dec.channels) == self.fifo_ch
-            && self.out.as_ref().is_some_and(|o| self.output_compatible(o, dec.sample_rate, self.fifo_ch, dec.bit_depth));
+        let meta = TrackMeta::from_decoder(&dec);
+        let compatible = out_channels(meta.channels) == self.fifo_ch
+            && self.out.as_ref().is_some_and(|o| self.output_compatible(o, meta.sample_rate, self.fifo_ch, meta.bit_depth));
         if !compatible {
             self.pending_switch = Some((next, dec));
             return Ok(false);
         }
         self.finish_current(true);
+        let stream = self.decode_worker.attach(dec, self.fifo_ch);
+        stream.wait_prefill(2048 * self.fifo_ch, Duration::from_millis(5));
         let playback_seq = self.alloc_playback_seq();
-        self.cur = Some(Current { playback_seq, track: next, dec, listened_frames: 0 });
+        self.cur = Some(Current {
+            playback_seq,
+            track: next,
+            meta,
+            stream,
+            cursor_frames: 0,
+            listened_frames: 0,
+        });
         self.announce_started();
         self.publish_status();
         Ok(true)
@@ -1043,6 +1176,7 @@ impl Engine {
 
     fn consumed(&mut self, frames: usize) {
         if let Some(cur) = self.cur.as_mut() {
+            cur.cursor_frames = cur.cursor_frames.saturating_add(frames as u64);
             cur.listened_frames += frames as u64;
         }
     }
@@ -1050,15 +1184,16 @@ impl Engine {
     // ---------------------------------------------------------------- render
 
     fn render_step(&mut self) -> Result<(), String> {
-        let (kind, ch, bpf) = {
+        let (kind, ch, bpf, out_sr_u32) = {
             let out = self.out.as_ref().expect("output");
             out.wait(200);
-            (out.kind, out.channels, out.bytes_per_frame)
+            (out.kind, out.channels, out.bytes_per_frame, out.sample_rate)
         };
         let n = self.out.as_ref().expect("output").available_frames()?;
         if n == 0 {
             return Ok(());
         }
+        let rt_start = rt_metrics::qpc_now_ticks();
         self.bytes.clear();
         if self.radio_bus.is_some() && matches!(kind, OutKind::SharedFloat) {
             let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(RADIO_SR as f32).max(8000.0);
@@ -1072,6 +1207,7 @@ impl Engine {
                     }
                 }
                 self.out.as_mut().expect("output").write(&self.bytes, n)?;
+                self.rt_metrics.record_cycle(rt_start, n, out_sr_u32);
                 if self.preview.is_none() && self.fading_preview.is_none() {
                     if let Some(o) = self.out.as_mut() {
                         let _ = o.pause();
@@ -1092,6 +1228,7 @@ impl Engine {
                 let _ = self.spec_tx.push(0.5 * (sl + sr));
             }
             self.out.as_mut().expect("output").write(&self.bytes, n)?;
+            self.rt_metrics.record_cycle(rt_start, n, out_sr_u32);
             let finished = if let Some(bus) = self.radio_bus.as_mut() {
                 if bus.crossfader >= 0.85 && bus.deck_b.track.is_some() {
                     self.bottom_bar_deck = 'B';
@@ -1186,6 +1323,7 @@ impl Engine {
             }
         }
         self.out.as_mut().expect("output").write(&self.bytes, n)?;
+        self.rt_metrics.record_cycle(rt_start, n, out_sr_u32);
 
         if !self.playing && self.preview.is_none() && self.fading_preview.is_none() {
             if let Some(o) = self.out.as_mut() {
@@ -1902,9 +2040,8 @@ impl Engine {
         }
         match &self.cur {
             Some(cur) => {
-                let sr = cur.dec.sample_rate.max(1) as u64;
-                let frames = cur.dec.position_frames().saturating_sub(self.src_avail() as u64);
-                (frames * 1000 / sr, cur.dec.total_frames().map(|f| f * 1000 / sr))
+                let sr = cur.meta.sample_rate.max(1) as u64;
+                (cur.cursor_frames * 1000 / sr, cur.meta.total_frames.map(|f| f * 1000 / sr))
             }
             None => (0, None),
         }
@@ -1952,11 +2089,11 @@ impl Engine {
             } else {
                 (
                     self.cur.as_ref().map(|c| c.track.id.clone()),
-                    self.cur.as_ref().map(|c| c.dec.codec_name.clone()),
-                    self.cur.as_ref().is_some_and(|c| c.dec.lossless),
-                    self.cur.as_ref().map(|c| c.dec.sample_rate),
-                    self.cur.as_ref().map(|c| c.dec.bit_depth),
-                    self.cur.as_ref().map(|c| c.dec.channels),
+                    self.cur.as_ref().map(|c| c.meta.codec_name.clone()),
+                    self.cur.as_ref().is_some_and(|c| c.meta.lossless),
+                    self.cur.as_ref().map(|c| c.meta.sample_rate),
+                    self.cur.as_ref().map(|c| c.meta.bit_depth),
+                    self.cur.as_ref().map(|c| c.meta.channels),
                     self.pitch,
                 )
             };
@@ -2228,7 +2365,8 @@ mod tests {
         let seq = Arc::new(AtomicU64::new(0));
         let last_radio = Arc::new(Mutex::new(RadioStatePayload::default()));
         let peaks = Arc::new(Mutex::new((VecDeque::new(), HashMap::new())));
-        let eng = Engine::new(evt_tx, status, None, prod, rate, playing, seq, last_radio, r_tx, peaks);
+        let rt_metrics = Arc::new(RtDeadlineMonitor::new());
+        let eng = Engine::new(evt_tx, status, None, prod, rate, playing, seq, last_radio, r_tx, peaks, rt_metrics);
         (eng, evt_rx)
     }
 
@@ -2325,5 +2463,17 @@ mod tests {
             events.iter().any(|e| matches!(e, EngineEvent::Error(_))),
             "failed Load must emit EngineEvent::Error"
         );
+    }
+
+    #[test]
+    fn default_device_changed_respects_pinned_device() {
+        let (mut eng, _rx) = dummy_engine();
+        eng.preferred_device = Some("Pinned USB DAC".into());
+        assert!(eng.handle(EngineCmd::DefaultDeviceChanged));
+        assert_eq!(eng.preferred_device.as_deref(), Some("Pinned USB DAC"));
+
+        // Unpinned: DefaultDeviceChanged with no active track succeeds cleanly without error.
+        eng.preferred_device = None;
+        assert!(eng.handle(EngineCmd::DefaultDeviceChanged));
     }
 }

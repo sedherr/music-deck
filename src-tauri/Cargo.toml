@@ -9,6 +9,10 @@ default-run = "music-deck"
 name = "music-deck"
 path = "src/main.rs"
 
+[[bin]]
+name = "eval_lock_v2"
+path = "src/bin/eval_lock_v2.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -45,19 +49,24 @@ ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"
+windows-core = "0.58"
 # `Win32_System_Console` is only used so `--verify-stage2` can attach to the parent
 # console when the release binary is built with the GUI subsystem.
 windows = { version = "0.58", features = [
+    "implement",
     "Media",
     "Media_Playback",
     "Foundation",
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Performance",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -153,6 +153,7 @@ impl TrackDecoder {
     }
 
     /// Slice-relative position of the next frame to be emitted.
+    #[allow(dead_code)]
     pub fn position_frames(&self) -> u64 {
         self.pos.saturating_sub(self.start)
     }
