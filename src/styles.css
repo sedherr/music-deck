@@ -6165,6 +6165,51 @@ input[type="range"].rd-slider:focus-visible {
   flex-shrink: 0;
 }
 
+.stem-status-pill {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--accent, #e5a93c);
+  background: color-mix(in srgb, var(--accent, #e5a93c) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #e5a93c) 35%, transparent);
+  border-radius: 999px;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+
+.stem-status-pill[hidden] {
+  display: none;
+}
+
+.stem-toggle-btn {
+  position: relative;
+  width: 24px;
+  height: 24px;
+}
+
+.stem-toggle-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.stem-active-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent, #e5a93c);
+  pointer-events: none;
+}
+
+.stem-active-dot[hidden] {
+  display: none;
+}
+
+.stem-toggle-btn.is-warming {
+  color: var(--accent, #e5a93c);
+}
+
 .stem-faders {
   display: flex;
   align-items: center;

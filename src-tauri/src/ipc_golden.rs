@@ -543,6 +543,7 @@ mod audio_radio_events {
             duration_ms: Some(36_000_000),
             note: Some("Ça".into()),
             omakase_session: Some("om-1".into()),
+            stem_status: Some("ready".into()),
         }
     }
 
@@ -1864,7 +1865,7 @@ mod projection_ipc {
                         paused: false,
                         event_count: 0,
                         min_events_gate: 25,
-                        ramp_full_events: 75,
+                        ramp_full_events: 100,
                         alpha: 0.0,
                         anchor_count: 0,
                         encoder_matched: true,
@@ -1878,7 +1879,7 @@ mod projection_ipc {
                         paused: false,
                         event_count: 142,
                         min_events_gate: 25,
-                        ramp_full_events: 75,
+                        ramp_full_events: 100,
                         alpha: 1.0,
                         anchor_count: 2048,
                         encoder_matched: true,

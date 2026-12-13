@@ -204,13 +204,20 @@ fn prune_stem_cache_dir(root_unc: &std::path::Path, target_bytes: u64) -> R<()> 
     Ok(())
 }
 
+static STEM_PRUNE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
-pub fn prune_stem_cache(clear_all: bool) -> R<StemCacheStats> {
-    let root = crate::paths::stems_root();
-    let unc = crate::paths::assert_writable(&root)?;
-    let target_bytes = if clear_all { 0 } else { stem_cache_cap_bytes() };
-    prune_stem_cache_dir(&unc, target_bytes)?;
-    get_stem_cache_stats()
+pub async fn prune_stem_cache(clear_all: bool) -> R<StemCacheStats> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = STEM_PRUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = crate::paths::stems_root();
+        let unc = crate::paths::assert_writable(&root)?;
+        let target_bytes = if clear_all { 0 } else { stem_cache_cap_bytes() };
+        prune_stem_cache_dir(&unc, target_bytes)?;
+        get_stem_cache_stats()
+    })
+    .await
+    .map_err(|e| format!("stem prune task failed: {e}"))?
 }
 
 #[cfg(test)]

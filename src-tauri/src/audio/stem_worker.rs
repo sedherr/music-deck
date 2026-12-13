@@ -113,19 +113,115 @@ pub fn resolve_stem_model_path() -> Option<PathBuf> {
     None
 }
 
-/// Time-domain exact mixture-consistency projection (`P0-1`):
-/// `S_k[t] = Ŝ_k[t] + 0.25 * (X[t] - Σ_j Ŝ_j[t])`.
+/// 3-band energy-weighted time-domain exact mixture-consistency projection (`Slice A.1`):
+/// Splits `R = X - Σ_j Ŝ_j` and each stem `Ŝ_k` into 3 exact-summing 1-pole bands
+/// (`< 250 Hz`, `250 Hz..3.5 kHz`, `> 3.5 kHz`), computes stereo-linked zero-phase
+/// forward-backward (`6 ms`) band powers `P_{k,b}`, and distributes residual per band via
+/// `w_{k,b} = (P_{k,b} + 1e-7) / (Σ_j P_{j,b} + 4e-7)` so `Σ_k S_k[t] == X[t]` exactly
+/// without dumping residual bleed into muted stems or letting bass hijack HF vocal residual.
+pub fn apply_time_mixture_consistency_3band(
+    master_interleaved: &[f32],
+    stems: &mut [[f32; STEM_COUNT]],
+    channels: usize,
+    sample_rate: u32,
+) {
+    debug_assert_eq!(master_interleaved.len(), stems.len());
+    let ch = channels.max(1);
+    let frames = stems.len() / ch;
+    if frames == 0 {
+        return;
+    }
+    let sr = sample_rate.max(8_000) as f32;
+    let a_lo = 1.0 - (-2.0 * PI * 250.0 / sr).exp();
+    let a_mid = 1.0 - (-2.0 * PI * 3_500.0 / sr).exp();
+    let a_env = 1.0 - (-1.0 / (0.006 * sr)).exp();
+
+    let mut r_bands: Vec<[f32; 3]> = vec![[0.0; 3]; frames * ch];
+    let mut p_kb: Vec<[[f32; 3]; STEM_COUNT]> = vec![[[0.0; 3]; STEM_COUNT]; frames];
+
+    // 1-pole filter states per channel (supports mono/stereo).
+    let mut r_lp_lo = [0.0f32; 2];
+    let mut r_lp_mid = [0.0f32; 2];
+    let mut s_lp_lo = [[0.0f32; STEM_COUNT]; 2];
+    let mut s_lp_mid = [[0.0f32; STEM_COUNT]; 2];
+    let inv_ch = 1.0 / ch.min(2) as f32;
+
+    // Forward pass: 3-band exact split of residual + stems and forward 6ms power smoothing.
+    let mut fwd_p = [[0.0f32; 3]; STEM_COUNT];
+    for f in 0..frames {
+        let mut inst_p = [[0.0f32; 3]; STEM_COUNT];
+        for c in 0..ch.min(2) {
+            let idx = f * ch + c;
+            let s = stems[idx];
+            let x = master_interleaved[idx];
+            let r = x - (s[0] + s[1] + s[2] + s[3]);
+
+            r_lp_lo[c] += a_lo * (r - r_lp_lo[c]);
+            r_lp_mid[c] += a_mid * (r - r_lp_mid[c]);
+            let r_lo = r_lp_lo[c];
+            let r_m = r_lp_mid[c] - r_lo;
+            let r_hi = r - r_lp_mid[c];
+            r_bands[idx] = [r_lo, r_m, r_hi];
+
+            for k in 0..STEM_COUNT {
+                let sk = s[k];
+                s_lp_lo[c][k] += a_lo * (sk - s_lp_lo[c][k]);
+                s_lp_mid[c][k] += a_mid * (sk - s_lp_mid[c][k]);
+                let lo = s_lp_lo[c][k];
+                let mid = s_lp_mid[c][k] - lo;
+                let hi = sk - s_lp_mid[c][k];
+                inst_p[k][0] += lo * lo * inv_ch;
+                inst_p[k][1] += mid * mid * inv_ch;
+                inst_p[k][2] += hi * hi * inv_ch;
+            }
+        }
+        for k in 0..STEM_COUNT {
+            for b in 0..3 {
+                if f == 0 {
+                    fwd_p[k][b] = inst_p[k][b];
+                } else {
+                    fwd_p[k][b] += a_env * (inst_p[k][b] - fwd_p[k][b]);
+                }
+            }
+        }
+        p_kb[f] = fwd_p;
+    }
+
+    // Backward pass: zero-phase 6ms smoothing + exact-summing weighted residual injection.
+    const EPS_NUM: f32 = 1e-7;
+    const EPS_DEN: f32 = 4e-7;
+    let mut bwd_p = p_kb[frames - 1];
+    for f in (0..frames).rev() {
+        let fp = p_kb[f];
+        let mut denom = [EPS_DEN; 3];
+        for k in 0..STEM_COUNT {
+            for b in 0..3 {
+                bwd_p[k][b] += a_env * (fp[k][b] - bwd_p[k][b]);
+                denom[b] += bwd_p[k][b];
+            }
+        }
+        let inv_denom = [1.0 / denom[0], 1.0 / denom[1], 1.0 / denom[2]];
+        let mut w = [[0.0f32; 3]; STEM_COUNT];
+        for k in 0..STEM_COUNT {
+            w[k][0] = (bwd_p[k][0] + EPS_NUM) * inv_denom[0];
+            w[k][1] = (bwd_p[k][1] + EPS_NUM) * inv_denom[1];
+            w[k][2] = (bwd_p[k][2] + EPS_NUM) * inv_denom[2];
+        }
+        for c in 0..ch.min(2) {
+            let idx = f * ch + c;
+            let rb = r_bands[idx];
+            let s = &mut stems[idx];
+            for k in 0..STEM_COUNT {
+                s[k] += w[k][0] * rb[0] + w[k][1] * rb[1] + w[k][2] * rb[2];
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[inline]
 pub fn apply_time_mixture_consistency(master_interleaved: &[f32], stems: &mut [[f32; STEM_COUNT]]) {
-    debug_assert_eq!(master_interleaved.len(), stems.len());
-    for (s, &x) in stems.iter_mut().zip(master_interleaved.iter()) {
-        let sum = s[0] + s[1] + s[2] + s[3];
-        let residual_quarter = (x - sum) * 0.25;
-        s[0] += residual_quarter;
-        s[1] += residual_quarter;
-        s[2] += residual_quarter;
-        s[3] += residual_quarter;
-    }
+    apply_time_mixture_consistency_3band(master_interleaved, stems, 2, HTDEMUCS_SR);
 }
 
 /// Chunk-level time-domain 4-stem separator trait (implemented by `OnnxHtDemucsSession` and tests).
@@ -219,20 +315,23 @@ impl ChunkStemSeparator for OnnxHtDemucsSession {
     }
 }
 
-/// Streaming overlap-add chunk processor for time-domain 4-stem HTDemucs (`343,980` @ 44.1 kHz).
+/// Streaming guarded overlap-add chunk processor for time-domain 4-stem HTDemucs (`343,980` @ 44.1 kHz).
 ///
-/// - **Progressive startup:** emits the first ~1.0 s immediately once 2.0 s of PCM is buffered.
-/// - **Steady-state OLA:** runs full 7.80 s windows with 1.0 s raised-cosine Hann crossfade.
-/// - **Sample-rate agnostic:** resamples `src_sr` ↔ `44.1 kHz` with exact frame-count preservation
-///   and applies time-domain mixture-consistency projection against the original `src_sr` master.
+/// - **Guarded OLA (`W = 7.8s, G = 0.5s, C = 1.0s, H = 5.8s`):** discards 0.5 s boundary guards
+///   where HTDemucs convolutional/transformer context degrades, and crossfades the interior 1.0 s
+///   with a raised-cosine Hann window.
+/// - **Short-window reflect tiling:** windows `< 7.8s` (short tracks / EOF flush) are ping-pong
+///   reflected to fill the full 7.8s receptive field instead of zero-padding.
+/// - **Sample-rate agnostic:** resamples `src_sr` ↔ `44.1 kHz` with a 512-phase Kaiser-sinc LUT
+///   and applies 3-band energy-weighted time-domain mixture-consistency projection against `src_sr`.
 struct HtDemucsStreamState {
     channels: usize,
     sample_rate: u32,
     chunk_src_frames: usize,
-    overlap_src_frames: usize,
+    guard_src_frames: usize,
+    crossfade_src_frames: usize,
     hop_src_frames: usize,
-    bootstrap_src_frames: usize,
-    bootstrapped: bool,
+    chunks_emitted: u64,
     in_buf: Vec<f32>,
     prev_tail: Vec<[f32; STEM_COUNT]>,
     mix_44k: Vec<f32>,
@@ -247,26 +346,34 @@ impl HtDemucsStreamState {
         let chunk_src_frames = (((HTDEMUCS_CHUNK_FRAMES as u64 * sr as u64) + (HTDEMUCS_SR as u64 / 2))
             / HTDEMUCS_SR as u64)
             .max(4096) as usize;
-        let overlap_src_frames = (sr as usize).min(chunk_src_frames / 3).max(1024);
-        let hop_src_frames = chunk_src_frames - overlap_src_frames;
-        let bootstrap_src_frames = (sr as usize * 2)
-            .min(chunk_src_frames)
-            .max(overlap_src_frames + 1024);
+        let guard_src_frames = (sr as usize / 2).min(chunk_src_frames / 6).max(512);
+        let crossfade_src_frames = (sr as usize).min(chunk_src_frames / 3).max(1024);
+        let hop_src_frames = chunk_src_frames.saturating_sub(2 * guard_src_frames + crossfade_src_frames).max(1024);
 
         Self {
             channels: ch,
             sample_rate: sr,
             chunk_src_frames,
-            overlap_src_frames,
+            guard_src_frames,
+            crossfade_src_frames,
             hop_src_frames,
-            bootstrap_src_frames,
-            bootstrapped: false,
+            chunks_emitted: 0,
             in_buf: Vec::with_capacity(chunk_src_frames * ch),
             prev_tail: Vec::new(),
             mix_44k: vec![0.0f32; 2 * HTDEMUCS_CHUNK_FRAMES],
             stems_44k_raw: Vec::with_capacity(STEM_COUNT * 2 * HTDEMUCS_CHUNK_FRAMES),
             chunk_out: Vec::with_capacity(chunk_src_frames * ch),
         }
+    }
+
+    /// Returns the exact slice of `in_buf` starting at the next un-emitted frame (for COLA fallback).
+    fn unemitted_pcm(&self) -> &[f32] {
+        let skip = if self.chunks_emitted > 0 {
+            (self.guard_src_frames * self.channels).min(self.in_buf.len())
+        } else {
+            0
+        };
+        &self.in_buf[skip..]
     }
 
     fn process_interleaved_f32<S: ChunkStemSeparator>(
@@ -279,26 +386,31 @@ impl HtDemucsStreamState {
         debug_assert_eq!(input.len() % ch, 0);
         self.in_buf.extend_from_slice(input);
 
-        if !self.bootstrapped && self.in_buf.len() / ch >= self.bootstrap_src_frames {
-            let n = self.bootstrap_src_frames;
-            self.run_window(sep, n)?;
-            let emit_frames = n - self.overlap_src_frames;
-            out.extend_from_slice(&self.chunk_out[..emit_frames * ch]);
-            self.prev_tail.clear();
-            self.prev_tail.extend_from_slice(&self.chunk_out[emit_frames * ch..n * ch]);
-            self.in_buf.drain(..emit_frames * ch);
-            self.bootstrapped = true;
-        }
-
         while self.in_buf.len() / ch >= self.chunk_src_frames {
             let n = self.chunk_src_frames;
+            let g = self.guard_src_frames;
+            let c = self.crossfade_src_frames;
+            let h = self.hop_src_frames;
             self.run_window(sep, n)?;
-            self.apply_overlap_crossfade(n);
-            let emit_frames = self.hop_src_frames;
-            out.extend_from_slice(&self.chunk_out[..emit_frames * ch]);
-            self.prev_tail.clear();
-            self.prev_tail.extend_from_slice(&self.chunk_out[emit_frames * ch..n * ch]);
-            self.in_buf.drain(..emit_frames * ch);
+
+            if self.chunks_emitted == 0 {
+                // Chunk 0 emits [0 .. H + G), saves [H + G .. H + G + C) as prev_tail, discards right guard.
+                let emit_end = h + g;
+                out.extend_from_slice(&self.chunk_out[..emit_end * ch]);
+                self.prev_tail.clear();
+                self.prev_tail
+                    .extend_from_slice(&self.chunk_out[emit_end * ch..(emit_end + c) * ch]);
+            } else {
+                // Chunk k >= 1 crossfades [G .. G + C), emits [G .. G + H), saves [G + H .. G + H + C).
+                self.apply_overlap_crossfade(g, n);
+                let emit_end = g + h;
+                out.extend_from_slice(&self.chunk_out[g * ch..emit_end * ch]);
+                self.prev_tail.clear();
+                self.prev_tail
+                    .extend_from_slice(&self.chunk_out[emit_end * ch..(emit_end + c) * ch]);
+            }
+            self.in_buf.drain(..h * ch);
+            self.chunks_emitted += 1;
         }
 
         Ok(())
@@ -314,17 +426,17 @@ impl HtDemucsStreamState {
         if rem_frames == 0 {
             return Ok(());
         }
-        // Short-circuit when no new frames arrived after the last window: `prev_tail` already
-        // contains the exact mixture-consistent separation of `in_buf`.
-        if self.bootstrapped && rem_frames * ch == self.prev_tail.len() {
-            out.extend_from_slice(&self.prev_tail);
-            self.in_buf.clear();
-            self.prev_tail.clear();
-            return Ok(());
+        if self.chunks_emitted == 0 {
+            self.run_window(sep, rem_frames)?;
+            out.extend_from_slice(&self.chunk_out[..rem_frames * ch]);
+        } else {
+            let g = self.guard_src_frames;
+            if rem_frames > g {
+                self.run_window(sep, rem_frames)?;
+                self.apply_overlap_crossfade(g, rem_frames);
+                out.extend_from_slice(&self.chunk_out[g * ch..rem_frames * ch]);
+            }
         }
-        self.run_window(sep, rem_frames)?;
-        self.apply_overlap_crossfade(rem_frames);
-        out.extend_from_slice(&self.chunk_out[..rem_frames * ch]);
         self.in_buf.clear();
         self.prev_tail.clear();
         Ok(())
@@ -353,9 +465,10 @@ impl HtDemucsStreamState {
         Ok(())
     }
 
-    fn apply_overlap_crossfade(&mut self, cur_frames: usize) {
+    fn apply_overlap_crossfade(&mut self, offset_frames: usize, cur_frames: usize) {
         let ch = self.channels;
-        let ov = (self.prev_tail.len() / ch).min(cur_frames);
+        let avail = cur_frames.saturating_sub(offset_frames);
+        let ov = (self.prev_tail.len() / ch).min(avail);
         if ov == 0 {
             return;
         }
@@ -364,10 +477,11 @@ impl HtDemucsStreamState {
             let w_cur = 0.5 * (1.0 - (f as f32 * inv).cos());
             let w_prev = 1.0 - w_cur;
             for c in 0..ch {
-                let idx = f * ch + c;
-                let p = self.prev_tail[idx];
-                let q = self.chunk_out[idx];
-                self.chunk_out[idx] = [
+                let prev_idx = f * ch + c;
+                let cur_idx = (offset_frames + f) * ch + c;
+                let p = self.prev_tail[prev_idx];
+                let q = self.chunk_out[cur_idx];
+                self.chunk_out[cur_idx] = [
                     p[0] * w_prev + q[0] * w_cur,
                     p[1] * w_prev + q[1] * w_cur,
                     p[2] * w_prev + q[2] * w_cur,
@@ -376,6 +490,102 @@ impl HtDemucsStreamState {
             }
         }
     }
+}
+
+const SINC_HALF_TAPS: usize = 16;
+const SINC_TAPS: usize = SINC_HALF_TAPS * 2;
+const SINC_PHASES: usize = 512;
+const SINC_KAISER_BETA: f64 = 8.0;
+const SINC_CUTOFF_RATIO: f64 = 20_500.0 / (0.5 * HTDEMUCS_SR as f64);
+
+struct KaiserSincLut {
+    /// Pre-normalized 32-tap polyphase rows for `scale == 1.0` (`frac in [0, 1]`).
+    polyphase: Box<[[f32; SINC_TAPS]; SINC_PHASES + 1]>,
+    /// Symmetric 1D kernel table for decimation (`u in [0, SINC_HALF_TAPS]` at `SINC_PHASES` steps/unit).
+    kernel_1d: Box<[f32; SINC_HALF_TAPS * SINC_PHASES + 1]>,
+}
+
+static KAISER_SINC_LUT: OnceLock<KaiserSincLut> = OnceLock::new();
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let half_x_sq = (x * 0.5) * (x * 0.5);
+    for k in 1..=25 {
+        term *= half_x_sq / ((k * k) as f64);
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+#[inline]
+fn kaiser_sinc_eval(x: f64, inv_i0_beta: f64) -> f64 {
+    let r = SINC_HALF_TAPS as f64;
+    let ax = x.abs();
+    if ax >= r {
+        return 0.0;
+    }
+    let ratio = ax / r;
+    let arg = (1.0 - ratio * ratio).max(0.0).sqrt();
+    let win = bessel_i0(SINC_KAISER_BETA * arg) * inv_i0_beta;
+    let sinc = if ax < 1e-12 {
+        SINC_CUTOFF_RATIO
+    } else {
+        let px = std::f64::consts::PI * x;
+        (SINC_CUTOFF_RATIO * px).sin() / px
+    };
+    sinc * win
+}
+
+fn kaiser_sinc_lut() -> &'static KaiserSincLut {
+    KAISER_SINC_LUT.get_or_init(|| {
+        let inv_i0 = 1.0 / bessel_i0(SINC_KAISER_BETA);
+        let mut polyphase = vec![[0.0f32; SINC_TAPS]; SINC_PHASES + 1].into_boxed_slice();
+        for p in 0..=SINC_PHASES {
+            let frac = p as f64 / SINC_PHASES as f64;
+            let mut sum = 0.0f64;
+            let mut tmp = [0.0f64; SINC_TAPS];
+            for t in 0..SINC_TAPS {
+                let offset = (t as isize - (SINC_HALF_TAPS as isize - 1)) as f64;
+                let w = kaiser_sinc_eval(offset - frac, inv_i0);
+                tmp[t] = w;
+                sum += w;
+            }
+            let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+            for t in 0..SINC_TAPS {
+                polyphase[p][t] = (tmp[t] * inv_sum) as f32;
+            }
+        }
+        let mut kernel_1d = vec![0.0f32; SINC_HALF_TAPS * SINC_PHASES + 1].into_boxed_slice();
+        for i in 0..kernel_1d.len() {
+            let u = i as f64 / SINC_PHASES as f64;
+            kernel_1d[i] = kaiser_sinc_eval(u, inv_i0) as f32;
+        }
+        KaiserSincLut {
+            polyphase: polyphase.try_into().expect("polyphase size"),
+            kernel_1d: kernel_1d.try_into().expect("kernel_1d size"),
+        }
+    })
+}
+
+#[inline]
+fn reflect_index(mut idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let max_i = (len - 1) as isize;
+    while idx < 0 || idx > max_i {
+        if idx < 0 {
+            idx = -idx;
+        }
+        if idx > max_i {
+            idx = 2 * max_i - idx;
+        }
+    }
+    idx as usize
 }
 
 fn resample_interleaved_to_planar_44k(
@@ -411,66 +621,97 @@ fn resample_interleaved_to_planar_44k(
             }
         }
     } else {
+        let lut = kaiser_sinc_lut();
         let ratio = src_sr as f64 / HTDEMUCS_SR as f64;
         let last = (src_frames - 1) as f64;
-        let downsample = src_sr > HTDEMUCS_SR;
-        // Triangular anti-alias prefilter half-width when decimating (e.g. 48/96/192 kHz -> 44.1 kHz).
-        let aa_radius = if downsample { ratio.ceil() as isize } else { 0 };
-        for f in 0..valid_44k {
-            let pos = (f as f64 * ratio).min(last);
-            if downsample && aa_radius >= 1 {
-                let center = pos.round() as isize;
-                let lo = (center - aa_radius).max(0) as usize;
-                let hi = (center + aa_radius).min(src_frames as isize - 1) as usize;
+        if src_sr > HTDEMUCS_SR {
+            // Decimation (e.g. 48/96/192 kHz -> 44.1 kHz): scale kernel radius by F_in / F_out.
+            let scale = ratio;
+            let inv_scale = 1.0 / scale;
+            let half = (SINC_HALF_TAPS as f64 * scale).ceil() as isize;
+            let max_lut_idx = lut.kernel_1d.len() - 1;
+            for f in 0..valid_44k {
+                let pos = (f as f64 * ratio).min(last);
+                let i0 = pos.floor() as isize;
                 let mut acc_l = 0.0f32;
                 let mut acc_r = 0.0f32;
                 let mut w_sum = 0.0f32;
-                let inv_r = 1.0 / ratio.max(1.0);
-                for idx in lo..=hi {
-                    let dist = ((idx as f64 - pos).abs() * inv_r) as f32;
-                    let w = (1.0 - dist).max(0.0);
-                    if w > 0.0 {
+                for tap in (i0 - half + 1)..=(i0 + half) {
+                    let u = ((tap as f64 - pos) * inv_scale).abs();
+                    let k_idx = (u * SINC_PHASES as f64).round() as usize;
+                    if k_idx >= max_lut_idx {
+                        continue;
+                    }
+                    let w = lut.kernel_1d[k_idx];
+                    let s_idx = reflect_index(tap, src_frames);
+                    if ch == 1 {
+                        let v = interleaved[s_idx] * w;
+                        acc_l += v;
+                        acc_r += v;
+                    } else {
+                        acc_l += interleaved[s_idx * ch] * w;
+                        acc_r += interleaved[s_idx * ch + 1] * w;
+                    }
+                    w_sum += w;
+                }
+                let inv_w = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
+                dst_l[f] = acc_l * inv_w;
+                dst_r[f] = acc_r * inv_w;
+            }
+        } else {
+            // Upsampling (src_sr < 44.1 kHz): direct 512-phase 32-tap Kaiser-sinc LUT.
+            let half_m1 = (SINC_HALF_TAPS - 1) as isize;
+            let half_p = SINC_HALF_TAPS as isize;
+            for f in 0..valid_44k {
+                let pos = (f as f64 * ratio).min(last);
+                let i0 = pos.floor() as isize;
+                let frac = pos - i0 as f64;
+                let phase = (frac * SINC_PHASES as f64).round() as usize;
+                let weights = &lut.polyphase[phase.min(SINC_PHASES)];
+                let mut acc_l = 0.0f32;
+                let mut acc_r = 0.0f32;
+                if i0 >= half_m1 && i0 + half_p < src_frames as isize {
+                    let base_f = (i0 - half_m1) as usize;
+                    if ch == 1 {
+                        for t in 0..SINC_TAPS {
+                            let v = interleaved[base_f + t] * weights[t];
+                            acc_l += v;
+                            acc_r += v;
+                        }
+                    } else {
+                        for t in 0..SINC_TAPS {
+                            let w = weights[t];
+                            let idx = (base_f + t) * ch;
+                            acc_l += interleaved[idx] * w;
+                            acc_r += interleaved[idx + 1] * w;
+                        }
+                    }
+                } else {
+                    for t in 0..SINC_TAPS {
+                        let s_idx = reflect_index(i0 - half_m1 + t as isize, src_frames);
+                        let w = weights[t];
                         if ch == 1 {
-                            let v = interleaved[idx] * w;
+                            let v = interleaved[s_idx] * w;
                             acc_l += v;
                             acc_r += v;
                         } else {
-                            acc_l += interleaved[idx * ch] * w;
-                            acc_r += interleaved[idx * ch + 1] * w;
+                            acc_l += interleaved[s_idx * ch] * w;
+                            acc_r += interleaved[s_idx * ch + 1] * w;
                         }
-                        w_sum += w;
                     }
                 }
-                let inv_w = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
-                dst_l[f] = acc_l * inv_w;
-                dst_r[f] = acc_r * inv_w;
-            } else {
-                let i0 = pos.floor() as usize;
-                let i1 = (i0 + 1).min(src_frames - 1);
-                let frac = (pos - i0 as f64) as f32;
-                if ch == 1 {
-                    let v = interleaved[i0] * (1.0 - frac) + interleaved[i1] * frac;
-                    dst_l[f] = v;
-                    dst_r[f] = v;
-                } else {
-                    let l = interleaved[i0 * ch] * (1.0 - frac) + interleaved[i1 * ch] * frac;
-                    let r = interleaved[i0 * ch + 1] * (1.0 - frac) + interleaved[i1 * ch + 1] * frac;
-                    dst_l[f] = l;
-                    dst_r[f] = r;
-                }
+                dst_l[f] = acc_l;
+                dst_r[f] = acc_r;
             }
         }
     }
 
-    // Smoothly reflect-taper short windows (2s bootstrap / EOF flush) to avoid hard step ringing.
-    let pad = (HTDEMUCS_CHUNK_FRAMES - valid_44k).min(2048).min(valid_44k);
-    if pad > 1 {
-        let inv = PI / pad as f32;
-        for k in 0..pad {
-            let src_idx = valid_44k - 1 - k;
-            let fade = 0.5 * (1.0 + (k as f32 * inv).cos());
-            dst_l[valid_44k + k] = dst_l[src_idx] * fade;
-            dst_r[valid_44k + k] = dst_r[src_idx] * fade;
+    // Ping-pong reflect-tile short windows (< 7.8s) across the full HTDemucs receptive field.
+    if valid_44k < HTDEMUCS_CHUNK_FRAMES {
+        for k in valid_44k..HTDEMUCS_CHUNK_FRAMES {
+            let src_idx = reflect_index(k as isize, valid_44k);
+            dst_l[k] = dst_l[src_idx];
+            dst_r[k] = dst_r[src_idx];
         }
     }
     valid_44k
@@ -516,40 +757,129 @@ fn resample_htdemucs_44k_to_src(
             }
         }
     } else {
+        let lut = kaiser_sinc_lut();
         let ratio = HTDEMUCS_SR as f64 / src_sr.max(1) as f64;
         let last = (valid_44k - 1) as f64;
-        for f in 0..src_frames {
-            let pos = (f as f64 * ratio).min(last);
-            let i0 = pos.floor() as usize;
-            let i1 = (i0 + 1).min(valid_44k - 1);
-            let frac = (pos - i0 as f64) as f32;
-            let inv_frac = 1.0 - frac;
-            if ch == 1 {
-                let mut v = [0.0f32; STEM_COUNT];
-                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
-                    let base = ht_s * stride_stem;
-                    let l = raw_44k[base + i0] * inv_frac + raw_44k[base + i1] * frac;
-                    let r = raw_44k[base + stride_ch + i0] * inv_frac
-                        + raw_44k[base + stride_ch + i1] * frac;
-                    v[deck_s] = 0.5 * (l + r);
+        let bases = [
+            HTDEMUCS_TO_DECK_STEM[0] * stride_stem,
+            HTDEMUCS_TO_DECK_STEM[1] * stride_stem,
+            HTDEMUCS_TO_DECK_STEM[2] * stride_stem,
+            HTDEMUCS_TO_DECK_STEM[3] * stride_stem,
+        ];
+
+        if src_sr >= HTDEMUCS_SR {
+            // Upsampling (44.1 kHz -> 48/88.2/96/192 kHz): hoist phase/tap lookup outside 8-ch FMA.
+            let half_m1 = (SINC_HALF_TAPS - 1) as isize;
+            let half_p = SINC_HALF_TAPS as isize;
+            let mut tap_idx = [0usize; SINC_TAPS];
+            for f in 0..src_frames {
+                let pos = (f as f64 * ratio).min(last);
+                let i0 = pos.floor() as isize;
+                let frac = pos - i0 as f64;
+                let phase = (frac * SINC_PHASES as f64).round() as usize;
+                let weights = &lut.polyphase[phase.min(SINC_PHASES)];
+                let interior = i0 >= half_m1 && i0 + half_p < valid_44k as isize;
+                let base_f = if interior { (i0 - half_m1) as usize } else { 0 };
+                if !interior {
+                    for t in 0..SINC_TAPS {
+                        tap_idx[t] = reflect_index(i0 - half_m1 + t as isize, valid_44k);
+                    }
                 }
-                out_slice[f] = v;
-            } else {
                 let mut vl = [0.0f32; STEM_COUNT];
                 let mut vr = [0.0f32; STEM_COUNT];
-                for (deck_s, &ht_s) in HTDEMUCS_TO_DECK_STEM.iter().enumerate() {
-                    let base = ht_s * stride_stem;
-                    vl[deck_s] = raw_44k[base + i0] * inv_frac + raw_44k[base + i1] * frac;
-                    vr[deck_s] = raw_44k[base + stride_ch + i0] * inv_frac
-                        + raw_44k[base + stride_ch + i1] * frac;
+                if interior {
+                    for s in 0..STEM_COUNT {
+                        let sl = &raw_44k[bases[s] + base_f..bases[s] + base_f + SINC_TAPS];
+                        let sr_s = &raw_44k[bases[s] + stride_ch + base_f..bases[s] + stride_ch + base_f + SINC_TAPS];
+                        let mut al = 0.0f32;
+                        let mut ar = 0.0f32;
+                        for t in 0..SINC_TAPS {
+                            let w = weights[t];
+                            al += sl[t] * w;
+                            ar += sr_s[t] * w;
+                        }
+                        vl[s] = al;
+                        vr[s] = ar;
+                    }
+                } else {
+                    for s in 0..STEM_COUNT {
+                        let b = bases[s];
+                        let mut al = 0.0f32;
+                        let mut ar = 0.0f32;
+                        for t in 0..SINC_TAPS {
+                            let w = weights[t];
+                            let idx = tap_idx[t];
+                            al += raw_44k[b + idx] * w;
+                            ar += raw_44k[b + stride_ch + idx] * w;
+                        }
+                        vl[s] = al;
+                        vr[s] = ar;
+                    }
                 }
-                out_slice[f * ch] = vl;
-                out_slice[f * ch + 1] = vr;
+                if ch == 1 {
+                    out_slice[f] = [
+                        0.5 * (vl[0] + vr[0]),
+                        0.5 * (vl[1] + vr[1]),
+                        0.5 * (vl[2] + vr[2]),
+                        0.5 * (vl[3] + vr[3]),
+                    ];
+                } else {
+                    out_slice[f * ch] = vl;
+                    out_slice[f * ch + 1] = vr;
+                }
+            }
+        } else {
+            // Decimation (44.1 kHz -> < 44.1 kHz): hoist tap weights & indices outside 8-ch FMA.
+            let scale = ratio;
+            let inv_scale = 1.0 / scale;
+            let half = (SINC_HALF_TAPS as f64 * scale).ceil() as isize;
+            let max_lut_idx = lut.kernel_1d.len() - 1;
+            let mut taps: Vec<(usize, f32)> = Vec::with_capacity((half as usize) * 2 + 2);
+            for f in 0..src_frames {
+                let pos = (f as f64 * ratio).min(last);
+                let i0 = pos.floor() as isize;
+                taps.clear();
+                let mut w_sum = 0.0f32;
+                for tap in (i0 - half + 1)..=(i0 + half) {
+                    let u = ((tap as f64 - pos) * inv_scale).abs();
+                    let k_idx = (u * SINC_PHASES as f64).round() as usize;
+                    if k_idx >= max_lut_idx {
+                        continue;
+                    }
+                    let w = lut.kernel_1d[k_idx];
+                    taps.push((reflect_index(tap, valid_44k), w));
+                    w_sum += w;
+                }
+                let inv_w = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
+                let mut vl = [0.0f32; STEM_COUNT];
+                let mut vr = [0.0f32; STEM_COUNT];
+                for s in 0..STEM_COUNT {
+                    let b = bases[s];
+                    let mut al = 0.0f32;
+                    let mut ar = 0.0f32;
+                    for &(idx, w) in &taps {
+                        al += raw_44k[b + idx] * w;
+                        ar += raw_44k[b + stride_ch + idx] * w;
+                    }
+                    vl[s] = al * inv_w;
+                    vr[s] = ar * inv_w;
+                }
+                if ch == 1 {
+                    out_slice[f] = [
+                        0.5 * (vl[0] + vr[0]),
+                        0.5 * (vl[1] + vr[1]),
+                        0.5 * (vl[2] + vr[2]),
+                        0.5 * (vl[3] + vr[3]),
+                    ];
+                } else {
+                    out_slice[f * ch] = vl;
+                    out_slice[f * ch + 1] = vr;
+                }
             }
         }
     }
 
-    apply_time_mixture_consistency(master_interleaved, out_slice);
+    apply_time_mixture_consistency_3band(master_interleaved, out_slice, ch, src_sr);
 }
 
 /// Pluggable 4-head spectral separator operating in the complex STFT domain.
@@ -800,13 +1130,13 @@ impl ColaStemProcessor {
 pub struct StemStream {
     pub epoch: u64,
     pub next_frame: u64,
+    pub has_emitted_first_frame: bool,
     pub cons: Consumer<[f32; STEM_COUNT]>,
     pub eof: Arc<AtomicBool>,
     pub pcm_dropped: Arc<AtomicU64>,
 }
 
 impl StemStream {
-    #[allow(dead_code)]
     pub fn is_eof(&self) -> bool {
         self.eof.load(Ordering::Acquire)
     }
@@ -815,6 +1145,14 @@ impl StemStream {
     /// introduce a permanent `Δt != 0` offset vs `Master[t]`.
     pub fn is_desynced(&self) -> bool {
         self.pcm_dropped.load(Ordering::Acquire) > 0
+    }
+
+    /// Aligns to `target_frame` and returns how many contiguous aligned stem frames are ready.
+    pub fn peek_aligned_frames(&mut self, target_frame: u64, ch: usize) -> usize {
+        if !self.align_to_frame(target_frame, ch) {
+            return 0;
+        }
+        self.cons.slots() / ch.max(1)
     }
 
     /// Discards stale stem frames behind `target_frame` so `Master[t]` and `Stems[t]` never
@@ -930,6 +1268,7 @@ impl StemWorker {
         Some(StemStream {
             epoch,
             next_frame: start_frame,
+            has_emitted_first_frame: false,
             cons,
             eof: stem_eof,
             pcm_dropped,
@@ -1040,8 +1379,10 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
         if j.finished {
             continue;
         }
-        if j.pcm_dropped.load(Ordering::Acquire) > 0 {
+        let dropped = j.pcm_dropped.load(Ordering::Acquire);
+        if dropped > 0 {
             // Input tee overflowed: stop producing phase-shifted stems for this epoch.
+            eprintln!("[stem-worker] stem tee overflowed ({dropped} frames dropped); disabling stems");
             j.stem_eof.store(true, Ordering::Release);
             j.finished = true;
             continue;
@@ -1135,14 +1476,14 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
                     if let Some(sess) = onnx_session.as_mut() {
                         if let Err(err) = ht.process_interleaved_f32(sess, &in_f32, &mut out_stems) {
                             eprintln!("[stem-worker] HTDemucs inference error ({err}); switching stream to COLA");
-                            // `ht.in_buf` starts at the exact next un-emitted frame (and already includes `in_f32`),
-                            // so feeding it to COLA preserves 0-sample alignment with `StemStream.next_frame`.
+                            // `ht.unemitted_pcm()` starts at the exact next un-emitted frame (skipping already-emitted
+                            // left guard when `chunks_emitted > 0`), preserving 0-sample alignment with `StemStream`.
                             let mut fallback = ColaStemProcessor::new(
                                 j.channels,
                                 j.sample_rate,
                                 Box::new(BandSplitColaBackend),
                             );
-                            fallback.process_interleaved_f32(&ht.in_buf, &mut out_stems);
+                            fallback.process_interleaved_f32(ht.unemitted_pcm(), &mut out_stems);
                             *proc = ActiveStemProcessor::Cola(fallback);
                             onnx_session = None;
                         }
@@ -1197,9 +1538,12 @@ fn apply_stem_cmd(
         StemCmd::SetWarm(active) => {
             warm_flag.store(active, Ordering::Release);
             if !active {
-                // Release ONNX GPU/VRAM session, FFT plans & working buffers when dormant.
-                *onnx_session = None;
-                *onnx_load_attempted = false;
+                // Keep CPU ONNX session cached after first open to avoid 7s cold reload;
+                // drop GPU/DirectML sessions when dormant to preserve 0 MB VRAM idle invariant.
+                if onnx_session.as_ref().is_some_and(|s| s.provider_label != "CPU") {
+                    *onnx_session = None;
+                    *onnx_load_attempted = false;
+                }
                 if let Some(j) = job.as_mut() {
                     j.processor = None;
                     j.pending.clear();
@@ -1475,7 +1819,7 @@ mod tests {
         }
 
         let sr = 48_000u32;
-        let frames = sr as usize * 10;
+        let frames = sr as usize * 15; // > 7.8s + 5.8s so second window triggers fallback
         let input = make_broadband_signal(frames, sr);
         let mut ht = HtDemucsStreamState::new(2, sr);
         let mut sep = FailAfterBootstrap { calls: 0 };
@@ -1487,7 +1831,7 @@ mod tests {
                 c.process_interleaved_f32(chunk, &mut out);
             } else if ht.process_interleaved_f32(&mut sep, chunk, &mut out).is_err() {
                 let mut fb = ColaStemProcessor::new(2, sr, Box::new(BandSplitColaBackend));
-                fb.process_interleaved_f32(&ht.in_buf, &mut out);
+                fb.process_interleaved_f32(ht.unemitted_pcm(), &mut out);
                 cola = Some(fb);
             }
         }
@@ -1499,6 +1843,89 @@ mod tests {
             out.len(),
             input.len()
         );
+    }
+
+    #[test]
+    fn three_band_mixture_consistency_isolates_silent_vocal_from_bass_and_hf_residual() {
+        let sr = 48_000u32;
+        let frames = sr as usize / 2; // 0.5 s
+        let mut master = Vec::with_capacity(frames * 2);
+        let mut stems = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let t = f as f32 / sr as f32;
+            let bass = 0.50 * (2.0 * PI * 70.0 * t).sin(); // -6 dBFS sub-bass
+            let hi_drums = 0.15 * (2.0 * PI * 8_000.0 * t).sin(); // HF cymbal/drums
+            let x = bass + hi_drums;
+            // Model estimates bass & 80% of hi_drums (20% HF residual), vocals completely silent (0.0).
+            for _ in 0..2 {
+                master.push(x);
+                stems.push([0.0, hi_drums * 0.80, bass, 0.0]);
+            }
+        }
+        apply_time_mixture_consistency_3band(&master, &mut stems, 2, sr);
+
+        let mut max_sum_err = 0.0f32;
+        let mut vocal_e = 0.0f64;
+        let mut bass_hf_bleed_e = 0.0f64;
+        // Skip first/last 30ms transient for steady-state energy check.
+        let skip = (sr as usize * 30 / 1000) * 2;
+        for (i, (s, &x)) in stems.iter().zip(master.iter()).enumerate() {
+            let sum = s[0] + s[1] + s[2] + s[3];
+            max_sum_err = max_sum_err.max((sum - x).abs());
+            if i >= skip && i < stems.len() - skip {
+                vocal_e += (s[0] as f64) * (s[0] as f64);
+                let t = (i / 2) as f32 / sr as f32;
+                let true_bass = 0.50 * (2.0 * PI * 70.0 * t).sin();
+                let diff = (s[2] - true_bass) as f64;
+                bass_hf_bleed_e += diff * diff;
+            }
+        }
+        let n = (stems.len() - 2 * skip) as f64;
+        let vocal_rms = (vocal_e / n).sqrt();
+        let bass_err_rms = (bass_hf_bleed_e / n).sqrt();
+        // Broadband energy-weighting would dump ~94.6% of the 0.0212 rms HF residual (~0.0201 rms) onto bass.
+        let broadband_expected_rms = (0.15 * 0.20 / std::f64::consts::SQRT_2) * (0.25 / (0.25 + 0.0144));
+        assert!(max_sum_err < 1e-5, "3-band sum-to-master error {max_sum_err}");
+        assert!(vocal_rms < 1e-4, "silent vocal stem received residual bleed: rms={vocal_rms}");
+        assert!(
+            bass_err_rms < 0.01 && bass_err_rms < broadband_expected_rms * 0.5,
+            "bass stem hijacked HF residual: rms={bass_err_rms} (broadband={broadband_expected_rms:.4})"
+        );
+    }
+
+    #[test]
+    fn kaiser_sinc_resampler_preserves_hf_tone_at_48k_and_96k() {
+        for &sr in &[48_000u32, 96_000u32] {
+            let frames = sr as usize / 2;
+            let mut input = Vec::with_capacity(frames * 2);
+            for f in 0..frames {
+                let t = f as f32 / sr as f32;
+                let v = 0.5 * (2.0 * PI * 12_000.0 * t).sin();
+                input.push(v);
+                input.push(v);
+            }
+            let mut mix_44k = vec![0.0f32; 2 * HTDEMUCS_CHUNK_FRAMES];
+            let valid_44k = resample_interleaved_to_planar_44k(&input, 2, sr, &mut mix_44k);
+            // Put the entire signal into Vocals (ht_s=3) and 0 into other stems.
+            let mut raw = vec![0.0f32; STEM_COUNT * 2 * HTDEMUCS_CHUNK_FRAMES];
+            let base = 3 * 2 * HTDEMUCS_CHUNK_FRAMES;
+            raw[base..base + HTDEMUCS_CHUNK_FRAMES].copy_from_slice(&mix_44k[..HTDEMUCS_CHUNK_FRAMES]);
+            raw[base + HTDEMUCS_CHUNK_FRAMES..base + 2 * HTDEMUCS_CHUNK_FRAMES]
+                .copy_from_slice(&mix_44k[HTDEMUCS_CHUNK_FRAMES..]);
+            let mut out = Vec::new();
+            resample_htdemucs_44k_to_src(&raw, valid_44k, frames, sr, 2, &input, &mut out);
+            // Check interior 12 kHz vocal fidelity (avoiding 5ms edges).
+            let skip = (sr as usize / 200) * 2;
+            let mut err_e = 0.0f64;
+            let mut sig_e = 0.0f64;
+            for i in skip..(out.len() - skip) {
+                let d = (out[i][0] - input[i]) as f64;
+                err_e += d * d;
+                sig_e += (input[i] as f64) * (input[i] as f64);
+            }
+            let rel_err = (err_e / sig_e).sqrt();
+            assert!(rel_err < 0.01, "12 kHz Kaiser-sinc roundtrip error {rel_err} too high at sr={sr}");
+        }
     }
 
     #[test]

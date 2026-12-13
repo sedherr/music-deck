@@ -86,6 +86,7 @@ app.innerHTML = `
 
 <div class="stem-strip" id="stem-strip" hidden role="region" aria-label="4-Stem Micro-Mixer">
   <span class="stem-strip-tag">STEMS</span>
+  <span class="stem-status-pill" id="stem-status-pill" hidden>Warming…</span>
   <div class="stem-faders" id="stem-faders">
     <div class="stem-ch" data-stem="0">
       <span class="stem-lbl">Vocals</span>
@@ -163,6 +164,7 @@ app.innerHTML = `
   </div>
 
   <div class="pb-right">
+    <button type="button" class="topbar-icon-btn stem-toggle-btn" id="stem-btn" aria-label="Toggle 4-Stem Micro-Mixer" aria-pressed="false" title="Stems (S)"><svg class="icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 2.5v11M8 2.5v11M12 2.5v11"/><circle cx="4" cy="5.5" r="1.4" fill="currentColor"/><circle cx="8" cy="10.5" r="1.4" fill="currentColor"/><circle cx="12" cy="6.5" r="1.4" fill="currentColor"/></svg><span class="stem-active-dot" id="stem-active-dot" hidden></span></button>
     <div class="fmt-badge" id="fmt-badge" title="">
       <span id="fmt-codec">—</span><span class="sep">|</span><span id="fmt-rate">—</span><span class="fmt-cue" id="fmt-cue" hidden>CUE</span><span class="sep">|</span><span id="fmt-mode">Shared</span>
     </div>
@@ -998,11 +1000,15 @@ function renderFormat() {
   volume.setAttribute("aria-disabled", String(locked));
   volume.title = locked ? "Bit-perfect: volume is bypassed (set it on the DAC/amp)" : "Volume";
   syncStemStripAvailability(s?.channels ?? null);
+  syncStemStatusUi(s?.stem_status ?? null);
 }
 
 // ---------------------------------------------------------------------------- 36px S Stem Micro-Strip
 
 const stemStrip = $("#stem-strip");
+const stemBtn = $<HTMLButtonElement>("#stem-btn");
+const stemActiveDot = $("#stem-active-dot");
+const stemStatusPill = $("#stem-status-pill");
 const stemNote = $("#stem-note");
 const stemResetBtn = $<HTMLButtonElement>("#stem-reset");
 const stemCloseBtn = $<HTMLButtonElement>("#stem-close");
@@ -1039,7 +1045,29 @@ const renderStemFader = (idx: number) => {
   }
 };
 
+const syncStemBtnIndicator = () => {
+  const deflected = stemGains.some((g) => g !== 0);
+  stemActiveDot.hidden = !deflected;
+  stemBtn.classList.toggle("has-deflected", deflected);
+};
+
+const syncStemStatusUi = (stemStatus: string | null) => {
+  const warming = stemStatus === "warming" && !stemStereoOnlyBlocked;
+  const desynced = stemStatus === "desynced";
+  stemBtn.classList.toggle("is-warming", warming);
+  if (warming) {
+    stemStatusPill.textContent = "Warming…";
+    stemStatusPill.hidden = false;
+  } else if (desynced) {
+    stemStatusPill.textContent = "Resync needed";
+    stemStatusPill.hidden = false;
+  } else {
+    stemStatusPill.hidden = true;
+  }
+};
+
 const pushStemGains = () => {
+  syncStemBtnIndicator();
   void api.setStemGains([stemGains[0], stemGains[1], stemGains[2], stemGains[3]]);
 };
 
@@ -1056,6 +1084,8 @@ function setStemStripOpen(open: boolean, returnFocus?: HTMLElement | null) {
   if (open === stemStripOpen) return;
   stemStripOpen = open;
   stemStrip.hidden = !open;
+  stemBtn.setAttribute("aria-pressed", String(open));
+  stemBtn.classList.toggle("is-active", open);
   if (open) {
     escapeStack.push("stem-strip", () => setStemStripOpen(false), returnFocus ?? null);
     void api.setStemStripOpen(true);
@@ -1064,6 +1094,8 @@ function setStemStripOpen(open: boolean, returnFocus?: HTMLElement | null) {
     void api.setStemStripOpen(false);
   }
 }
+
+stemBtn.addEventListener("click", () => setStemStripOpen(!stemStripOpen, stemBtn));
 
 stemStrip.querySelectorAll<HTMLElement>(".stem-ch").forEach((ch) => {
   const idx = Number(ch.dataset.stem);

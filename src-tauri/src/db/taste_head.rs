@@ -22,7 +22,7 @@ pub const MDTH_NUM_POLES: usize = 8;
 pub const MDTH_BILINEAR_RANK: usize = 16;
 pub const MDTH_MAX_ANCHORS: usize = 2_048;
 pub const MDTH_MIN_EVENTS_GATE: u32 = 25;
-pub const MDTH_RAMP_FULL_EVENTS: u32 = 75;
+pub const MDTH_RAMP_FULL_EVENTS: u32 = 100;
 pub const MDTH_MAX_FILE_BYTES: usize = 512 * 1024;
 
 /// Explainability chip returned alongside taste-reranked results.
@@ -114,13 +114,25 @@ impl MdthTasteHead {
         }
     }
 
-    /// Activation ramp: `0.0` when paused or `event_count < 25`, linear `0.0..=1.0` over `25..=75`.
+    /// Activation ramp: `0.0` when paused or `anchors.len() < 25`; otherwise scales linearly
+    /// over `25..=100` unique track anchors, weighted by pole diversity (`active_poles / 3.0`)
+    /// and negative-feedback coverage (`1.0` with negative anchors, `0.6` positive-only).
     pub fn activation_alpha(&self) -> f32 {
-        if self.paused || self.event_count < MDTH_MIN_EVENTS_GATE {
+        let unique_tracks = self.anchors.len() as u32;
+        if self.paused || unique_tracks < MDTH_MIN_EVENTS_GATE {
             return 0.0;
         }
         let span = (MDTH_RAMP_FULL_EVENTS - MDTH_MIN_EVENTS_GATE).max(1) as f32;
-        ((self.event_count - MDTH_MIN_EVENTS_GATE) as f32 / span).clamp(0.0, 1.0)
+        let base = ((unique_tracks - MDTH_MIN_EVENTS_GATE) as f32 / span).clamp(0.0, 1.0);
+        let active_poles = self
+            .pole_weights
+            .iter()
+            .filter(|&&w| w.abs() >= 1e-6)
+            .count() as f32;
+        let pole_diversity = (active_poles / 3.0).clamp(0.0, 1.0);
+        let has_neg = self.anchors.iter().any(|a| a.polarity < 0);
+        let polarity_factor = if has_neg { 1.0 } else { 0.6 };
+        (base * pole_diversity * polarity_factor).clamp(0.0, 1.0)
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -194,7 +206,7 @@ impl MdthTasteHead {
         } else {
             let pole = &mut self.poles[pole_idx];
             for d in 0..MDTH_PROJ_DIM {
-                pole[d] = (1.0 - lr) * pole[d] + lr * z[d] * r.signum();
+                pole[d] = (1.0 - lr) * pole[d] + lr * z[d];
             }
             normalize_64(pole);
             self.pole_weights[pole_idx] = ((1.0 - lr) * self.pole_weights[pole_idx] + lr * r).clamp(-1.0, 1.0);
@@ -241,21 +253,32 @@ impl MdthTasteHead {
     }
 
     fn select_pole_for_update(&self, z: &[f32; MDTH_PROJ_DIM]) -> usize {
+        const NOVELTY_COSINE_THRESHOLD: f32 = 0.52;
+        let mut best_i = None;
+        let mut best_sim = f32::NEG_INFINITY;
+        let mut first_empty = None;
         for i in 0..MDTH_NUM_POLES {
             if self.pole_weights[i].abs() < 1e-6 {
-                return i;
+                if first_empty.is_none() {
+                    first_empty = Some(i);
+                }
+                continue;
             }
-        }
-        let mut best_i = 0usize;
-        let mut best_sim = f32::NEG_INFINITY;
-        for i in 0..MDTH_NUM_POLES {
-            let sim = dot_64(z, &self.poles[i]).abs();
+            let sim = dot_64(z, &self.poles[i]);
             if sim > best_sim {
                 best_sim = sim;
-                best_i = i;
+                best_i = Some(i);
             }
         }
-        best_i
+        if let Some(idx) = best_i {
+            if best_sim >= NOVELTY_COSINE_THRESHOLD {
+                return idx;
+            }
+        }
+        if let Some(empty) = first_empty {
+            return empty;
+        }
+        best_i.unwrap_or(0)
     }
 
     /// Scores a candidate embedding against the learned preference poles and optional transition context.
@@ -630,25 +653,30 @@ mod tests {
         let pos = make_emb(1);
         let ctx = make_emb(2);
 
-        // < 25 events -> alpha == 0.0
-        for i in 0..24u32 {
-            head.observe_event(track_id_blake3_128(&format!("e{i}")), &pos, Some(&ctx), 1.0);
+        // Single-album / repeated-track guard: 40 listens on 12 unique tracks stay gated (alpha == 0.0)
+        // and cluster into 1 pole rather than filling all 8 poles.
+        for i in 0..40u32 {
+            head.observe_event(track_id_blake3_128(&format!("album{}", i % 12)), &pos, Some(&ctx), 1.0);
         }
+        assert_eq!(head.anchors.len(), 12);
         assert_eq!(head.activation_alpha(), 0.0);
         assert_eq!(head.score_candidate(&pos, Some(&ctx)).combined_boost, 0.0);
+        let active_poles = head.pole_weights.iter().filter(|&&w| w.abs() >= 1e-6).count();
+        assert_eq!(active_poles, 1, "similar tracks must cluster into a single pole");
 
-        // At 50 events -> alpha == 0.5
-        for i in 24..50u32 {
-            head.observe_event(track_id_blake3_128(&format!("e{i}")), &pos, Some(&ctx), 1.0);
+        // Reach 100 unique tracks across >=3 poles, positive-only -> capped at 0.6.
+        head.reset();
+        for i in 0..100u32 {
+            let emb = make_emb((i % 5) as u64 + 100);
+            head.observe_event(track_id_blake3_128(&format!("p{i}")), &emb, Some(&ctx), 1.0);
         }
-        assert!((head.activation_alpha() - 0.5).abs() < 1e-5);
+        assert!((head.activation_alpha() - 0.6).abs() < 1e-5, "positive-only alpha={}", head.activation_alpha());
 
-        // At 75 events -> alpha == 1.0, positive boost + provenance chips
-        for i in 50..75u32 {
-            head.observe_event(track_id_blake3_128(&format!("e{i}")), &pos, Some(&ctx), 1.0);
-        }
-        assert!((head.activation_alpha() - 1.0).abs() < 1e-5);
-        let bd = head.score_candidate(&pos, Some(&ctx));
+        // Add one negative anchor -> full 1.0 alpha, positive boost + provenance chips.
+        let neg_emb = make_emb(999);
+        head.observe_event(track_id_blake3_128("neg0"), &neg_emb, None, -1.0);
+        assert!((head.activation_alpha() - 1.0).abs() < 1e-5, "diverse alpha={}", head.activation_alpha());
+        let bd = head.score_candidate(&make_emb(100), Some(&ctx));
         assert!(bd.combined_boost > 0.0);
         assert!(!bd.provenance.is_empty());
 
@@ -659,7 +687,7 @@ mod tests {
         assert!((head.activation_alpha() - 1.0).abs() < 1e-5);
 
         // Full 2,048 anchors roundtrip must stay strictly < 512 KB.
-        for i in 75..2_100u32 {
+        for i in 100..2_200u32 {
             let r = if i % 2 == 0 { 0.8 } else { -0.8 };
             head.observe_event(track_id_blake3_128(&format!("a{i}")), &make_emb(i as u64 + 10), None, r);
         }

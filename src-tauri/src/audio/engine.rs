@@ -118,6 +118,7 @@ pub struct EngineStatus {
     pub duration_ms: Option<u64>,
     pub note: Option<String>,
     pub omakase_session: Option<String>,
+    pub stem_status: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1246,16 +1247,19 @@ impl Engine {
         let want_warm = self.stem_strip_open || !self.dsp_crossfade.is_unity_requested();
         self.stem_worker.set_warm(want_warm);
         if want_warm {
+            let buffered_frames = self.src_avail() as u64;
             if let Some(cur) = self.cur.as_mut() {
                 if cur.stem_stream.is_none() && self.fifo_ch > 0 && self.fifo_ch <= 2 {
-                    let frame = cur.cursor_frames;
+                    let frame = cur.cursor_frames.saturating_add(buffered_frames);
                     let mut stream = self.decode_worker.seek_with_tee(
                         frame,
                         cur.meta.sample_rate,
                         self.fifo_ch,
                         true,
                     );
-                    stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+                    if buffered_frames < 1024 {
+                        stream.wait_prefill(4096 * self.fifo_ch, Duration::from_millis(25));
+                    }
                     let stem_stream = stream.stem_cons.take().and_then(|sc| {
                         self.stem_worker.attach(
                             stream.epoch,
@@ -1666,11 +1670,11 @@ impl Engine {
         // Push already-decoded prefill frames straight into the circular FIFO (zero sleep).
         self.src_fifo.push_slice(&prep.prefill);
         let warm = self.stem_worker.is_warm();
-        let mut stream = self.decode_worker.attach_with_tee(prep.dec, self.fifo_ch, warm);
+        let mut stream = self.decode_worker.attach_with_tee_prefill(prep.dec, self.fifo_ch, warm, &prep.prefill);
         let stem_stream = stream.stem_cons.take().and_then(|sc| {
             self.stem_worker.attach(
                 stream.epoch,
-                (prep.prefill.len() / self.fifo_ch.max(1)) as u64,
+                0,
                 prep.meta.sample_rate,
                 self.fifo_ch,
                 sc,
@@ -2409,6 +2413,54 @@ impl Engine {
         let _ = self.evt.send(EngineEvent::RadioState(payload));
     }
 
+    /// Pulls `got` frame-aligned 4-stem frames into `self.stem_scratch[..got * ch]` if `stem_worker`
+    /// is caught up to `cur.cursor_frames`. Returns `true` when `self.stem_scratch[..got * ch]` is valid.
+    /// Peeks how many contiguous aligned stem frames are ready at `cur.cursor_frames`,
+    /// along with whether the current stem stream has emitted its first frame yet.
+    fn peek_aligned_stem_frames(&mut self, ch: usize) -> (usize, bool) {
+        let Some(cur) = self.cur.as_mut() else {
+            return (0, true);
+        };
+        let Some(ss) = cur.stem_stream.as_mut() else {
+            return (0, true);
+        };
+        if ss.epoch != cur.stream.epoch || ss.is_desynced() || ss.is_eof() {
+            return (0, true);
+        }
+        let avail = ss.peek_aligned_frames(cur.cursor_frames, ch);
+        (avail, ss.has_emitted_first_frame)
+    }
+
+    /// Pulls `got` frame-aligned stem samples into `self.stem_scratch`.
+    /// Returns `(has_stems, transitioned_to_ready)`.
+    fn pull_aligned_stems(&mut self, got: usize, ch: usize) -> (bool, bool) {
+        let got_samples = got * ch;
+        let Some(cur) = self.cur.as_mut() else {
+            return (false, false);
+        };
+        let Some(ss) = cur.stem_stream.as_mut() else {
+            return (false, false);
+        };
+        if ss.epoch == cur.stream.epoch && ss.align_to_frame(cur.cursor_frames, ch) {
+            if ss.cons.slots() >= got_samples {
+                self.stem_scratch.resize(got_samples, [0.0; STEM_COUNT]);
+                if let Ok(chunk) = ss.cons.read_chunk(got_samples) {
+                    let (s1, s2) = chunk.as_slices();
+                    self.stem_scratch[..s1.len()].copy_from_slice(s1);
+                    self.stem_scratch[s1.len()..got_samples].copy_from_slice(s2);
+                    chunk.commit_all();
+                    ss.next_frame += got as u64;
+                    let first_ready = !ss.has_emitted_first_frame;
+                    ss.has_emitted_first_frame = true;
+                    return (true, first_ready);
+                }
+            } else {
+                self.stem_worker.record_underrun();
+            }
+        }
+        (false, false)
+    }
+
     fn render_exclusive(
         &mut self,
         n: usize,
@@ -2475,7 +2527,21 @@ impl Engine {
             if self.src_avail() == 0 && !self.fill_src(n - produced)? {
                 break;
             }
-            let take = self.src_avail().min(n - produced);
+            let mut take = self.src_avail().min(n - produced);
+            let audition_active = self.preview.is_some() || self.fading_preview.is_some();
+            let ducking = audition_active || self.duck_gain < 0.999_95;
+            let (avail_stems, has_emitted_first_frame) = if !self.dsp_crossfade.is_unity_requested() {
+                self.peek_aligned_stem_frames(ch)
+            } else {
+                (0, true)
+            };
+            let hold_warmup_bypass = !self.dsp_crossfade.is_unity_requested()
+                && !has_emitted_first_frame
+                && avail_stems == 0
+                && !ducking;
+            if !hold_warmup_bypass && !self.dsp_crossfade.is_unity_requested() && avail_stems > 0 {
+                take = take.min(avail_stems);
+            }
             let samples = take * ch;
             self.exclusive_pcm.resize(samples, 0);
             let got = self.src_fifo.read_frames_into(take, ch, &mut self.exclusive_pcm[..samples]);
@@ -2483,9 +2549,7 @@ impl Engine {
             if got == 0 {
                 break;
             }
-            let audition_active = self.preview.is_some() || self.fading_preview.is_some();
-            let ducking = audition_active || self.duck_gain < 0.999_95;
-            if self.dsp_crossfade.is_bypass() && self.dsp_crossfade.is_unity_requested() && !ducking {
+            if hold_warmup_bypass || (self.dsp_crossfade.is_bypass() && self.dsp_crossfade.is_unity_requested() && !ducking) {
                 let written = wasapi_out::pack_int_into(
                     &self.exclusive_pcm[..got_samples],
                     store_bits,
@@ -2500,7 +2564,7 @@ impl Engine {
                 self.dsp_scratch.resize(got_samples, 0);
                 let out_sr = sample_rate.max(8000) as f32;
                 let mut block_duck = 1.0_f64;
-                let audition_opt = if ducking {
+                if ducking {
                     self.audition_scratch.resize(got_samples, 0.0);
                     for f in 0..got {
                         block_duck = self.step_duck_gain(out_sr) as f64;
@@ -2509,32 +2573,14 @@ impl Engine {
                             self.audition_scratch[f * ch + c] = prev[c.min(1)] * EXCLUSIVE_PREVIEW_GAIN;
                         }
                     }
-                    Some(&self.audition_scratch[..got_samples])
-                } else {
-                    None
-                };
-                // Pull exact frame-aligned 4-stem slice if stem_worker is caught up to cursor_frames.
-                let mut has_aligned_stems = false;
-                if let Some(cur) = self.cur.as_mut() {
-                    if let Some(ss) = cur.stem_stream.as_mut() {
-                        if ss.epoch == cur.stream.epoch && ss.align_to_frame(cur.cursor_frames, ch) {
-                            if ss.cons.slots() >= got_samples {
-                                self.stem_scratch.resize(got_samples, [0.0; STEM_COUNT]);
-                                if let Ok(chunk) = ss.cons.read_chunk(got_samples) {
-                                    let (s1, s2) = chunk.as_slices();
-                                    self.stem_scratch[..s1.len()].copy_from_slice(s1);
-                                    self.stem_scratch[s1.len()..got_samples].copy_from_slice(s2);
-                                    chunk.commit_all();
-                                    ss.next_frame += got as u64;
-                                    has_aligned_stems = true;
-                                }
-                            } else {
-                                self.stem_worker.record_underrun();
-                            }
-                        }
-                    }
                 }
-                let stems_opt = has_aligned_stems.then_some(&self.stem_scratch[..got_samples]);
+                // Pull exact frame-aligned 4-stem slice if stem_worker is caught up to cursor_frames.
+                let (has_aligned_stems, first_ready) = self.pull_aligned_stems(got, ch);
+                if first_ready {
+                    badge_changed = true;
+                }
+                let audition_opt = ducking.then(|| &self.audition_scratch[..got_samples]);
+                let stems_opt = has_aligned_stems.then(|| &self.stem_scratch[..got_samples]);
                 if self.dsp_crossfade.process_block(
                     &self.exclusive_pcm[..got_samples],
                     stems_opt,
@@ -2666,7 +2712,8 @@ impl Engine {
     }
 
     fn render_shared(&mut self, n: usize, ch: usize) -> Result<usize, String> {
-        let out_sr = self.out.as_ref().map(|o| o.sample_rate as f32).unwrap_or(48_000.0).max(8000.0);
+        let out_sr_u32 = self.out.as_ref().map(|o| o.sample_rate).unwrap_or(48_000).max(8000);
+        let out_sr = out_sr_u32 as f32;
         let vol = self.volume.powi(3);
 
         if !self.playing {
@@ -2687,29 +2734,90 @@ impl Engine {
         let mut produced = 0;
 
         if self.pitch == 0.0 {
+            let mut badge_changed = false;
             while produced < n {
                 if self.src_avail() == 0 && !self.fill_src(n - produced)? {
                     break;
                 }
-                let take = self.src_avail().min(n - produced);
-                for i in 0..take {
-                    let duck = self.step_duck_gain(out_sr);
-                    let prev = self.next_preview_frame(out_sr);
-                    let scale = base_scale * duck;
-                    let base = i * ch;
-                    for c in 0..ch {
-                        let mixed = (self.src_fifo.peek_sample(base + c) as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
-                        self.bytes.extend_from_slice(&mixed.to_le_bytes());
-                    }
-                    let _ = self.spec_tx.push(
-                        (self.src_fifo.peek_sample(base) as f32 + self.src_fifo.peek_sample(base + ch.min(2) - 1) as f32)
-                            * 0.5
-                            * scale,
-                    );
+                let mut take = self.src_avail().min(n - produced);
+                let (avail_stems, has_emitted_first_frame) = if !self.dsp_crossfade.is_unity_requested() {
+                    self.peek_aligned_stem_frames(ch)
+                } else {
+                    (0, true)
+                };
+                let hold_warmup_bypass = !self.dsp_crossfade.is_unity_requested()
+                    && !has_emitted_first_frame
+                    && avail_stems == 0;
+                if !hold_warmup_bypass && !self.dsp_crossfade.is_unity_requested() && avail_stems > 0 {
+                    take = take.min(avail_stems);
                 }
-                self.src_fifo.consume_frames(take, ch);
-                produced += take;
-                self.consumed(take);
+                if hold_warmup_bypass || (self.dsp_crossfade.is_bypass() && self.dsp_crossfade.is_unity_requested()) {
+                    for i in 0..take {
+                        let duck = self.step_duck_gain(out_sr);
+                        let prev = self.next_preview_frame(out_sr);
+                        let scale = base_scale * duck;
+                        let base = i * ch;
+                        for c in 0..ch {
+                            let mixed = (self.src_fifo.peek_sample(base + c) as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                            self.bytes.extend_from_slice(&mixed.to_le_bytes());
+                        }
+                        let _ = self.spec_tx.push(
+                            (self.src_fifo.peek_sample(base) as f32 + self.src_fifo.peek_sample(base + ch.min(2) - 1) as f32)
+                                * 0.5
+                                * scale,
+                        );
+                    }
+                    self.src_fifo.consume_frames(take, ch);
+                    produced += take;
+                    self.consumed(take);
+                } else {
+                    let samples = take * ch;
+                    self.exclusive_pcm.resize(samples, 0);
+                    let got = self.src_fifo.read_frames_into(take, ch, &mut self.exclusive_pcm[..samples]);
+                    if got == 0 {
+                        break;
+                    }
+                    let got_samples = got * ch;
+                    self.dsp_scratch.resize(got_samples, 0);
+                    let (has_aligned_stems, first_ready) = self.pull_aligned_stems(got, ch);
+                    if first_ready {
+                        badge_changed = true;
+                    }
+                    let stems_opt = has_aligned_stems.then(|| &self.stem_scratch[..got_samples]);
+                    if self.dsp_crossfade.process_block(
+                        &self.exclusive_pcm[..got_samples],
+                        stems_opt,
+                        None,
+                        1.0,
+                        false,
+                        ch,
+                        out_sr_u32,
+                        32,
+                        &mut self.dsp_scratch[..got_samples],
+                    ) {
+                        badge_changed = true;
+                    }
+                    for i in 0..got {
+                        let duck = self.step_duck_gain(out_sr);
+                        let prev = self.next_preview_frame(out_sr);
+                        let scale = base_scale * duck;
+                        let base = i * ch;
+                        for c in 0..ch {
+                            let mixed = (self.dsp_scratch[base + c] as f32 * scale + prev[c.min(1)] * vol).clamp(-0.99, 0.99);
+                            self.bytes.extend_from_slice(&mixed.to_le_bytes());
+                        }
+                        let _ = self.spec_tx.push(
+                            (self.dsp_scratch[base] as f32 + self.dsp_scratch[base + ch.min(2) - 1] as f32)
+                                * 0.5
+                                * scale,
+                        );
+                    }
+                    produced += got;
+                    self.consumed(got);
+                }
+            }
+            if badge_changed {
+                let _ = self.rt_bridge_tx.push(RtBridgeMsg::StatusSnapshot(Box::new(self.build_status())));
             }
             return Ok(produced);
         }
@@ -2828,6 +2936,21 @@ impl Engine {
                     self.pitch,
                 )
             };
+        let stem_status = if !self.stem_worker.is_warm() {
+            None
+        } else if self.fifo_ch > 2 {
+            Some("stereo_only".into())
+        } else if let Some(ss) = self.cur.as_ref().and_then(|c| c.stem_stream.as_ref()) {
+            if ss.is_desynced() {
+                Some("desynced".into())
+            } else if ss.has_emitted_first_frame {
+                Some("ready".into())
+            } else {
+                Some("warming".into())
+            }
+        } else {
+            Some("warming".into())
+        };
         EngineStatus {
             playing: self.playing,
             track_id: radio_tid,
@@ -2847,6 +2970,7 @@ impl Engine {
             duration_ms,
             note: self.note.clone(),
             omakase_session: self.cur.as_ref().and_then(|c| c.track.omakase_session.clone()),
+            stem_status,
         }
     }
 
@@ -3235,5 +3359,41 @@ mod tests {
         // Unpinned: DefaultDeviceChanged with no active track succeeds cleanly without error.
         eng.preferred_device = None;
         assert!(eng.handle(EngineCmd::DefaultDeviceChanged));
+    }
+
+    #[test]
+    fn render_shared_and_exclusive_non_unity_stems_do_not_panic_when_stem_scratch_empty() {
+        let (mut eng, _rx) = dummy_engine();
+        eng.playing = true;
+        eng.volume = 1.0;
+        eng.fifo_ch = 2;
+        eng.dsp_crossfade.set_stem_gains_db([-60.0, 0.0, 0.0, 0.0]);
+        assert!(eng.stem_scratch.is_empty());
+        assert!(eng.audition_scratch.is_empty());
+
+        // Push 1024 stereo frames (~21 ms at 48 kHz) of constant half-scale signal so the 15 ms crossfade engages.
+        let frames = 1024usize;
+        let half_scale: i32 = 1 << 30;
+        let pcm = vec![half_scale; frames * 2];
+
+        // 1. SharedFloat path must not panic and must attenuate output (not stay at unity).
+        eng.src_fifo.push_slice(&pcm);
+        eng.bytes.clear();
+        let produced = eng.render_shared(frames, 2).expect("render_shared succeeds");
+        assert_eq!(produced, frames);
+        assert_eq!(eng.bytes.len(), frames * 2 * 4);
+        let tail_sample = f32::from_le_bytes(eng.bytes[eng.bytes.len() - 4..].try_into().unwrap());
+        assert!(
+            tail_sample < 0.45,
+            "expected non-unity stem gain to attenuate SharedFloat output below 0.45 (unity ~0.50), got {tail_sample}"
+        );
+
+        // 2. Exclusive path must likewise not panic with empty stem_scratch / audition_scratch.
+        eng.src_fifo.clear();
+        eng.src_fifo.push_slice(&pcm);
+        eng.bytes.clear();
+        eng.bytes.reserve(frames * 2 * 4);
+        let produced_ex = eng.render_exclusive(frames, 2, 32, 24, 48_000).expect("render_exclusive succeeds");
+        assert_eq!(produced_ex, frames);
     }
 }

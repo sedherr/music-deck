@@ -8,7 +8,7 @@
     "file_bytes": 215040,
     "min_events_gate": 25,
     "paused": false,
-    "ramp_full_events": 75
+    "ramp_full_events": 100
   },
   "min": {
     "active": false,
@@ -19,6 +19,6 @@
     "file_bytes": 0,
     "min_events_gate": 25,
     "paused": false,
-    "ramp_full_events": 75
+    "ramp_full_events": 100
   }
 }

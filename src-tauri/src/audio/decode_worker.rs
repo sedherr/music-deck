@@ -18,6 +18,7 @@ use super::decoder::TrackDecoder;
 /// via [`decode_ring_samples_for`] so 7.8s neural stem lookahead never starves at 88.2–192 kHz.
 pub const DECODE_RING_SAMPLES: usize = 1 << 20;
 const DECODE_RING_MAX_SAMPLES: usize = 1 << 23; // 32 MB cap (192 kHz stereo = ~21.8 s)
+const STEM_TEE_RING_MAX_SAMPLES: usize = 1 << 24; // 64 MB cap so stem tee always has >=12 s slack over master ring
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
 /// Computes a ring capacity holding at least ~12 seconds of interleaved PCM at `sample_rate`
@@ -28,6 +29,15 @@ pub fn decode_ring_samples_for(sample_rate: u32, channels: usize) -> usize {
     let target = sr.saturating_mul(ch).saturating_mul(12);
     let rounded = (target.saturating_add(4095) / 4096).saturating_mul(4096);
     rounded.clamp(DECODE_RING_SAMPLES, DECODE_RING_MAX_SAMPLES)
+}
+
+/// Computes the stem-tee ring capacity: strictly 2x the master decode ring (up to 64 MB) so
+/// cold-start ONNX model loading (~4 s) + first 7.8 s chunk inference never overflows the tee
+/// while playback drains the master ring at 1x realtime.
+pub fn stem_tee_ring_samples_for(sample_rate: u32, channels: usize) -> usize {
+    decode_ring_samples_for(sample_rate, channels)
+        .saturating_mul(2)
+        .min(STEM_TEE_RING_MAX_SAMPLES)
 }
 
 pub struct DecodeStream {
@@ -102,16 +112,32 @@ impl DecodeWorker {
     }
 
     pub fn attach_with_tee(&self, dec: TrackDecoder, out_channels: usize, enable_stem_tee: bool) -> DecodeStream {
+        self.attach_with_tee_prefill(dec, out_channels, enable_stem_tee, &[])
+    }
+
+    pub fn attach_with_tee_prefill(
+        &self,
+        dec: TrackDecoder,
+        out_channels: usize,
+        enable_stem_tee: bool,
+        prefill: &[i32],
+    ) -> DecodeStream {
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let cap = decode_ring_samples_for(dec.sample_rate, out_channels);
         let (prod, cons) = RingBuffer::<i32>::new(cap);
+        let dropped_stem_frames = Arc::new(AtomicU64::new(0));
         let (stem_prod, stem_cons) = if enable_stem_tee {
-            let (sp, sc) = RingBuffer::<i32>::new(cap);
+            let stem_cap = stem_tee_ring_samples_for(dec.sample_rate, out_channels);
+            let (mut sp, sc) = RingBuffer::<i32>::new(stem_cap);
+            if !prefill.is_empty() {
+                let mut opt_sp = Some(sp);
+                tee_to_stem(&mut opt_sp, &dropped_stem_frames, out_channels, prefill);
+                sp = opt_sp.expect("stem producer");
+            }
             (Some(sp), Some(sc))
         } else {
             (None, None)
         };
-        let dropped_stem_frames = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         let err = Arc::new(Mutex::new(None));
         let _ = self.tx.send(DecodeCmd::Attach {
@@ -142,7 +168,8 @@ impl DecodeWorker {
         let cap = decode_ring_samples_for(sample_rate, out_channels);
         let (prod, cons) = RingBuffer::<i32>::new(cap);
         let (stem_prod, stem_cons) = if enable_stem_tee {
-            let (sp, sc) = RingBuffer::<i32>::new(cap);
+            let stem_cap = stem_tee_ring_samples_for(sample_rate, out_channels);
+            let (sp, sc) = RingBuffer::<i32>::new(stem_cap);
             (Some(sp), Some(sc))
         } else {
             (None, None)

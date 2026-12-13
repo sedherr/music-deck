@@ -8,4 +8,4 @@ mode: "Shared" | "Bit-Perfect" | "DSP Active" | "DSP Pitch" | "32f DJ", codec: s
 /**
  * Negotiated exclusive container, e.g. `"32/24"`.
  */
-container: string | null, device: string | null, preferred_device: string | null, dac_locked: boolean, volume: number, pitch: number, position_ms: number, duration_ms: number | null, note: string | null, omakase_session: string | null, };
+container: string | null, device: string | null, preferred_device: string | null, dac_locked: boolean, volume: number, pitch: number, position_ms: number, duration_ms: number | null, note: string | null, omakase_session: string | null, stem_status: string | null, };

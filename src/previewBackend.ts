@@ -173,6 +173,7 @@ export function createPreviewBackend(): Backend {
     duration_ms: null,
     note: "Browser preview — transport is simulated; the Rust engine owns real playback.",
     omakase_session: null,
+    stem_status: null,
   };
   let queued: string | null = null;
   let bands = new Array(12).fill(0);

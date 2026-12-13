@@ -73,6 +73,8 @@ export class SettingsController {
   private lastDiag: Diagnostics | null = null;
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
+  private confirmingStemClear = false;
+  private confirmingTasteReset = false;
   private aiReadiness: AiReadiness | null = null;
   private localSidecar: LocalSidecarStatus | null = null;
   private tasteHead: TasteHeadStatus | null = null;
@@ -1801,7 +1803,12 @@ export class SettingsController {
           </div>
           <div class="settings-row" style="margin-top:8px;gap:8px;">
             <button type="button" class="settings-btn" id="set-stem-prune"${!st || st.bytes <= st.cap_bytes ? " disabled" : ""}>Trim to Limit</button>
-            <button type="button" class="settings-btn" id="set-stem-clear"${!st || st.file_count === 0 ? " disabled" : ""}>Clear Saved Stems</button>
+            ${
+              this.confirmingStemClear
+                ? `<button type="button" class="settings-btn danger" id="set-stem-clear-confirm">Confirm Clear (${st?.file_count ?? 0} files)</button>
+                   <button type="button" class="settings-btn" id="set-stem-clear-cancel">Cancel</button>`
+                : `<button type="button" class="settings-btn" id="set-stem-clear"${!st || st.file_count === 0 ? " disabled" : ""}>Clear Saved Stems</button>`
+            }
           </div>
           <div class="settings-hint">${esc(st?.path ?? store.appConfig?.index_root ?? "Local Data")} · ~60–80 MB per saved song (4 lossless stems). Lowering the limit automatically removes the oldest saved stems first.</div>
         </div>
@@ -1824,10 +1831,10 @@ export class SettingsController {
             <span>${
               this.tasteHead
                 ? this.tasteHead.paused
-                  ? `Paused (${this.tasteHead.event_count} listens)`
+                  ? `Paused (${this.tasteHead.anchor_count} unique tracks, ${this.tasteHead.event_count} listens)`
                   : this.tasteHead.active
-                    ? `Active · ${Math.round(this.tasteHead.alpha * 100)}% weight (${this.tasteHead.event_count} listens, ${this.tasteHead.anchor_count} likes)`
-                    : `Warming up · ${this.tasteHead.event_count} / ${this.tasteHead.min_events_gate} listens`
+                    ? `Active · ${Math.round(this.tasteHead.alpha * 100)}% weight (${this.tasteHead.anchor_count} / ${this.tasteHead.ramp_full_events} unique tracks, ${this.tasteHead.event_count} listens)`
+                    : `Warming up · ${this.tasteHead.anchor_count} / ${this.tasteHead.min_events_gate} unique tracks (${this.tasteHead.event_count} listens)`
                 : "Checking…"
             }</span>
           </div>
@@ -1837,7 +1844,12 @@ export class SettingsController {
           </div>
           <div class="settings-row" style="margin-top:8px;gap:8px;">
             <button type="button" class="settings-btn" id="set-taste-toggle-pause">${this.tasteHead?.paused ? "Resume Learning" : "Pause Learning"}</button>
-            <button type="button" class="settings-btn" id="set-taste-reset">Reset Taste</button>
+            ${
+              this.confirmingTasteReset
+                ? `<button type="button" class="settings-btn danger" id="set-taste-reset-confirm">Confirm Reset</button>
+                   <button type="button" class="settings-btn" id="set-taste-reset-cancel">Cancel</button>`
+                : `<button type="button" class="settings-btn" id="set-taste-reset">Reset Taste</button>`
+            }
           </div>
           <div class="settings-hint">Learns privately on-device from full listens, ratings, and your feedback. Zero cloud telemetry.</div>
         </div>
@@ -1894,16 +1906,22 @@ export class SettingsController {
     body.querySelector<HTMLSelectElement>("#set-stem-cache-cap")?.addEventListener("change", async (ev) => {
       const gb = Number((ev.target as HTMLSelectElement).value);
       if (!Number.isFinite(gb) || gb < 1) return;
+      const prevCap = store.appConfig?.config.stem_cache_cap_gb ?? gb;
       const ok = await this.saveConfigPatch({ stem_cache_cap_gb: gb });
       if (ok) {
-        this.stemStats = await api.getStemCacheStats().catch(() => this.stemStats);
-        toast(`Stem cache limit set to ${gb} GB`);
+        this.confirmingStemClear = false;
+        this.stemStats =
+          gb < prevCap
+            ? await api.pruneStemCache(false).catch(() => this.stemStats)
+            : await api.getStemCacheStats().catch(() => this.stemStats);
+        toast(gb < prevCap ? `Stem cache limit set to ${gb} GB and trimmed` : `Stem cache limit set to ${gb} GB`);
         this.renderBody();
       }
     });
 
     body.querySelector("#set-stem-prune")?.addEventListener("click", async () => {
       try {
+        this.confirmingStemClear = false;
         this.stemStats = await api.pruneStemCache(false);
         toast("Pruned stem cache to limit");
         this.renderBody();
@@ -1912,8 +1930,19 @@ export class SettingsController {
       }
     });
 
-    body.querySelector("#set-stem-clear")?.addEventListener("click", async () => {
+    body.querySelector("#set-stem-clear")?.addEventListener("click", () => {
+      this.confirmingStemClear = true;
+      this.renderBody();
+    });
+
+    body.querySelector("#set-stem-clear-cancel")?.addEventListener("click", () => {
+      this.confirmingStemClear = false;
+      this.renderBody();
+    });
+
+    body.querySelector("#set-stem-clear-confirm")?.addEventListener("click", async () => {
       try {
+        this.confirmingStemClear = false;
         this.stemStats = await api.pruneStemCache(true);
         toast("Stem cache cleared");
         this.renderBody();
@@ -1933,8 +1962,19 @@ export class SettingsController {
       }
     });
 
-    body.querySelector("#set-taste-reset")?.addEventListener("click", async () => {
+    body.querySelector("#set-taste-reset")?.addEventListener("click", () => {
+      this.confirmingTasteReset = true;
+      this.renderBody();
+    });
+
+    body.querySelector("#set-taste-reset-cancel")?.addEventListener("click", () => {
+      this.confirmingTasteReset = false;
+      this.renderBody();
+    });
+
+    body.querySelector("#set-taste-reset-confirm")?.addEventListener("click", async () => {
       try {
+        this.confirmingTasteReset = false;
         this.tasteHead = await api.resetTasteHead();
         toast("Taste profile reset");
         this.renderBody();
