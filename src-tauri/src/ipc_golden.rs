@@ -1723,3 +1723,78 @@ mod non_finite_floats {
     }
 }
 
+mod projection_ipc {
+    use super::*;
+    use crate::db::projection::{BulkSelectionSummary, ProjectionMeta, ProjectionQuery};
+
+    #[test]
+    fn projection_meta() {
+        assert_output(
+            "projection_meta",
+            vec![
+                ("min", ProjectionMeta { projection_id: 1, total_rows: 0, catalog_size: 0 }),
+                ("full", ProjectionMeta { projection_id: 42, total_rows: 150_000, catalog_size: 150_000 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn bulk_selection_summary() {
+        assert_output(
+            "bulk_selection_summary",
+            vec![
+                (
+                    "min",
+                    BulkSelectionSummary {
+                        requested: 0,
+                        resolved: 0,
+                        invalid: 0,
+                        total_duration_ms: 0,
+                        unique_artists: 0,
+                        unique_albums: 0,
+                    },
+                ),
+                (
+                    "full",
+                    BulkSelectionSummary {
+                        requested: 50_000,
+                        resolved: 49_998,
+                        invalid: 2,
+                        total_duration_ms: 12_345_678_900,
+                        unique_artists: 842,
+                        unique_albums: 3_120,
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn projection_query() {
+        assert_input(
+            "projection_query",
+            via_serde::<ProjectionQuery>,
+            vec![
+                ("min", json!({})),
+                (
+                    "full",
+                    json!({
+                        "search": "坂本龍一",
+                        "genre": "Ambient",
+                        "scene": "Late Night",
+                        "artist": "Boards of Canada",
+                        "album": "Geogaddi",
+                        "musical_key": "8A",
+                        "min_rating": 4.0,
+                        "min_bpm": 90.0,
+                        "max_bpm": 130.0,
+                        "unplayed_only": true,
+                        "sort_key": "bpm",
+                        "sort_desc": true
+                    }),
+                ),
+            ],
+        );
+    }
+}
+

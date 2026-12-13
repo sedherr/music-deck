@@ -19,6 +19,7 @@ import type { AppConfigPayload } from "./bindings/AppConfigPayload";
 import type { ApprovedMovePair } from "./bindings/ApprovedMovePair";
 import type { AudioDeviceInfo } from "./bindings/AudioDeviceInfo";
 import type { AudioPositionEvent } from "./bindings/AudioPositionEvent";
+import type { BulkSelectionSummary } from "./bindings/BulkSelectionSummary";
 import type { CoreStatus } from "./bindings/CoreStatus";
 import type { EngineStatus } from "./bindings/EngineStatus";
 import type { IncomingScanResult } from "./bindings/IncomingScanResult";
@@ -33,6 +34,8 @@ import type { PlaylistMutationOp } from "./bindings/PlaylistMutationOp";
 import type { PlaylistMutationResult } from "./bindings/PlaylistMutationResult";
 import type { PlaylistSummary } from "./bindings/PlaylistSummary";
 import type { PreviewResolved } from "./bindings/PreviewResolved";
+import type { ProjectionMeta } from "./bindings/ProjectionMeta";
+import type { ProjectionQuery } from "./bindings/ProjectionQuery";
 import type { RadioCrates } from "./bindings/RadioCrates";
 import type { RadioDeckAction } from "./bindings/RadioDeckAction";
 import type { RadioParams } from "./bindings/RadioParams";
@@ -71,6 +74,9 @@ import type { WantlistItem } from "./bindings/WantlistItem";
  *  map and the Rust signatures disagree. */
 export interface Commands {
   list_tracks: { args: {}; ret: Track[] };
+  query_library_projection: { args: { query: ProjectionQuery }; ret: ProjectionMeta };
+  fetch_track_window_bin: { args: { offset: number; limit: number }; ret: ArrayBuffer };
+  bulk_select_dense_bin: { args: {}; ret: BulkSelectionSummary };
   list_scenes: { args: {}; ret: Record<string, unknown>[] };
   list_playlists: { args: {}; ret: PlaylistSummary[] };
   get_playlist: { args: { id: string }; ret: PlaylistDetail };

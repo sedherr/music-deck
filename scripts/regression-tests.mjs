@@ -893,3 +893,111 @@ test("failed play clears stale transport state unless a restored session is pend
   assert.match(statusHandler, /nowPlayingChanged[\s\S]*store\.emit\("nowplaying"\)/);
   assert.match(statusHandler, /positionChanged[\s\S]*store\.emit\("position"\)/);
 });
+
+test("RFC-001 Phase 1 binary IPC: MDPG v1 round-trip, 50k packed u32 burst, and LRU PagedWindowCache", async () => {
+  const { decodeTrackWindowBin, encodeTrackWindowBin, encodeDenseSelectionBin, PagedWindowCache } =
+    await loadPureModule("src/binaryPaging.ts");
+
+  const sampleRows = [
+    {
+      denseId: 7,
+      id: "trk_000007",
+      title: "Merry Christmas Mr. Lawrence",
+      artist: "坂本龍一",
+      album: "1996",
+      codec: "FLAC",
+      musicalKey: "8A",
+      path: "D:\\Music\\坂本龍一\\01.flac",
+      durationMs: 284_000,
+      trackNo: 1,
+      year: 1996,
+      sampleRate: 96_000,
+      bitDepth: 24,
+      channels: 2,
+      playCount: 12,
+      bpm: 108.5,
+      dr: 11.2,
+      rating: 5.0,
+      tastePrior: 0.875,
+      hasCue: true,
+      hasAtlas: true,
+    },
+    {
+      denseId: 8,
+      id: "trk_000008",
+      title: "Minimal Nulls",
+      artist: "Unknown",
+      album: "",
+      codec: null,
+      musicalKey: null,
+      path: "D:\\Music\\02.wav",
+      durationMs: null,
+      trackNo: null,
+      year: null,
+      sampleRate: null,
+      bitDepth: null,
+      channels: null,
+      playCount: 0,
+      bpm: null,
+      dr: null,
+      rating: null,
+      tastePrior: null,
+      hasCue: false,
+      hasAtlas: false,
+    },
+  ];
+
+  const bin = encodeTrackWindowBin(sampleRows, 150_000);
+  const decoded = decodeTrackWindowBin(bin);
+  assert.equal(decoded.totalRows, 150_000);
+  assert.equal(decoded.rows.length, 2);
+  assert.deepEqual(decoded.rows[0], sampleRows[0]);
+  assert.deepEqual(decoded.rows[1], sampleRows[1]);
+
+  // 50,000 dense u32 track IDs pack into exactly 200,000 bytes (200 KB).
+  const fiftyK = new Uint32Array(50_000);
+  for (let i = 0; i < 50_000; i++) fiftyK[i] = i * 3;
+  const packed = encodeDenseSelectionBin(fiftyK);
+  assert.equal(packed.byteLength, 200_000);
+  const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  assert.equal(dv.getUint32(0, true), 0);
+  assert.equal(dv.getUint32(49_999 * 4, true), 49_999 * 3);
+
+  // PagedWindowCache coalesces concurrent fetches, enforces LRU max pages, and drops stale projections.
+  let fetches = 0;
+  let notified = 0;
+  const cache = new PagedWindowCache(
+    2,
+    2,
+    async (offset, limit) => {
+      fetches++;
+      return encodeTrackWindowBin(
+        Array.from({ length: limit }, (_, j) => ({
+          ...sampleRows[1],
+          denseId: offset + j,
+          id: `trk_${offset + j}`,
+          title: `Row ${offset + j}`,
+        })),
+        10,
+      );
+    },
+    () => {
+      notified++;
+    },
+  );
+  cache.reset(1, 10);
+  assert.equal(cache.getRow(0), null);
+  const [p0a, p0b] = await Promise.all([cache.ensurePage(0), cache.ensurePage(0)]);
+  assert.equal(fetches, 1, "concurrent fetches for same page must coalesce");
+  assert.equal(p0a[0].id, "trk_0");
+  assert.equal(p0b[1].id, "trk_1");
+  assert.equal(cache.getRow(1)?.title, "Row 1");
+
+  await cache.ensurePage(1);
+  await cache.ensurePage(2);
+  assert.equal(cache.getCachedPageCount(), 2, "LRU must evict oldest page when exceeding maxCachedPages");
+  assert.equal(notified, 3);
+
+  cache.reset(2, 10);
+  assert.equal(cache.getCachedPageCount(), 0, "new projectionId must invalidate cached pages");
+});

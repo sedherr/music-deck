@@ -4,7 +4,11 @@ use super::*;
 
 #[tauri::command]
 pub fn rate_track(state: State<'_, AppState>, track_id: String, stars: Option<f64>) -> R<()> {
-    state.with_telemetry(|t| t.rate_track(&track_id, stars, "manual"))
+    state.with_telemetry(|t| t.rate_track(&track_id, stars, "manual"))?;
+    if let Ok(mut proj) = state.projection.lock() {
+        proj.update_rating(&track_id, stars);
+    }
+    Ok(())
 }
 
 /// Surprise Me: picks (prior-weighted, disliked banned) and starts playback.

@@ -4,19 +4,48 @@ use super::*;
 
 #[tauri::command]
 pub fn list_tracks(state: State<'_, AppState>) -> R<Vec<Track>> {
-    let (mut tracks, seeds) = state.with_catalog(|c| Ok((c.tracks()?, c.preference_seeds().unwrap_or_default())))?;
-    let (counts, ratings) = state
-        .with_telemetry(|t| Ok((t.play_counts()?, t.ratings()?)))
-        .unwrap_or_default();
-    for t in tracks.iter_mut() {
-        t.play_count = counts.get(&t.id).copied().unwrap_or(0);
-        t.rating = ratings.get(&t.id).copied();
-        if t.taste_prior.is_none() {
-            // Map RYM seed stars (0.5★..5.0★) into the [-1.0, +1.0] taste_prior_score range.
-            t.taste_prior = seeds.get(&t.id).map(|&s| ((s - 2.75) / 2.25).clamp(-1.0, 1.0));
-        }
+    let tracks = state.load_merged_tracks()?;
+    if let Ok(mut proj) = state.projection.lock() {
+        proj.load_tracks(tracks.clone());
     }
     Ok(tracks)
+}
+
+#[tauri::command]
+pub fn query_library_projection(state: State<'_, AppState>, query: ProjectionQuery) -> R<ProjectionMeta> {
+    state.ensure_projection_loaded()?;
+    let mut proj = state
+        .projection
+        .lock()
+        .map_err(|_| "projection lock poisoned".to_string())?;
+    Ok(proj.query(query))
+}
+
+#[tauri::command]
+pub fn fetch_track_window_bin(state: State<'_, AppState>, offset: u32, limit: u32) -> R<Response> {
+    state.ensure_projection_loaded()?;
+    let proj = state
+        .projection
+        .lock()
+        .map_err(|_| "projection lock poisoned".to_string())?;
+    Ok(Response::new(proj.encode_window_bin(offset, limit)))
+}
+
+#[tauri::command]
+pub fn bulk_select_dense_bin(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> R<BulkSelectionSummary> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => b.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("bulk_select_dense_bin requires a raw binary u32 ArrayBuffer body".to_string());
+        }
+    };
+    let dense_ids = projection::decode_packed_dense_ids(bytes)?;
+    state.ensure_projection_loaded()?;
+    let proj = state
+        .projection
+        .lock()
+        .map_err(|_| "projection lock poisoned".to_string())?;
+    Ok(proj.summarize_dense_selection(&dense_ids))
 }
 
 #[tauri::command]

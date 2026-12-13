@@ -20,6 +20,7 @@ use crate::audio::radio::{
 use crate::core_client::{CoreClient, CoreStatus, SearchHit};
 use crate::db::catalog::{Catalog, Track, UmapPoint};
 use crate::db::playlists::{self, PlaylistDetail, PlaylistMutationOp, PlaylistMutationResult, PlaylistSummary};
+use crate::db::projection::{self, BulkSelectionSummary, LibraryProjection, ProjectionMeta, ProjectionQuery};
 use crate::db::taste::{self, TasteProfile};
 use crate::db::telemetry::{OmakasePick, Telemetry, WantlistItem};
 use crate::file_ops::{self, MoveExecuteResult, MovePreviewResult};
@@ -42,6 +43,7 @@ pub struct AppState {
     pub external_tracks: Mutex<std::collections::HashMap<String, Track>>,
     pub radio_intent_gen: AtomicU64,
     pub active_move: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    pub projection: Mutex<LibraryProjection>,
 }
 
 impl AppState {
@@ -59,6 +61,7 @@ impl AppState {
             external_tracks: Mutex::new(std::collections::HashMap::new()),
             radio_intent_gen: AtomicU64::new(0),
             active_move: Mutex::new(None),
+            projection: Mutex::new(LibraryProjection::default()),
         };
         if let Err(e) = st.with_catalog(|_| Ok(())) {
             st.push_log("catalog", &e);
@@ -81,6 +84,45 @@ impl AppState {
         if let Ok(mut idx) = self.path_index.lock() {
             *idx = None;
         }
+        if let Ok(mut proj) = self.projection.lock() {
+            proj.invalidate();
+        }
+    }
+
+    pub fn load_merged_tracks(&self) -> R<Vec<Track>> {
+        let (mut tracks, seeds) = self.with_catalog(|c| Ok((c.tracks()?, c.preference_seeds().unwrap_or_default())))?;
+        let (counts, ratings) = self
+            .with_telemetry(|t| Ok((t.play_counts()?, t.ratings()?)))
+            .unwrap_or_default();
+        for t in tracks.iter_mut() {
+            t.play_count = counts.get(&t.id).copied().unwrap_or(0);
+            t.rating = ratings.get(&t.id).copied();
+            if t.taste_prior.is_none() {
+                // Map RYM seed stars (0.5★..5.0★) into the [-1.0, +1.0] taste_prior_score range.
+                t.taste_prior = seeds.get(&t.id).map(|&s| ((s - 2.75) / 2.25).clamp(-1.0, 1.0));
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub fn ensure_projection_loaded(&self) -> R<()> {
+        let loaded = self
+            .projection
+            .lock()
+            .map_err(|_| "projection lock poisoned".to_string())?
+            .is_loaded();
+        if loaded {
+            return Ok(());
+        }
+        let tracks = self.load_merged_tracks()?;
+        let mut proj = self
+            .projection
+            .lock()
+            .map_err(|_| "projection lock poisoned".to_string())?;
+        if !proj.is_loaded() {
+            proj.load_tracks(tracks);
+        }
+        Ok(())
     }
 
     /// Runs `f` against the read-only catalog, (re)opening it lazily.

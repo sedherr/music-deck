@@ -7,6 +7,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { encodeDenseSelectionBin } from "./binaryPaging";
 import type { Commands, EventMap } from "./commands";
 
 export type { Commands, EventMap };
@@ -18,6 +19,7 @@ import type { AppConfig } from "./bindings/AppConfig";
 import type { AppConfigPayload } from "./bindings/AppConfigPayload";
 import type { ApprovedMovePair } from "./bindings/ApprovedMovePair";
 import type { AudioDeviceInfo } from "./bindings/AudioDeviceInfo";
+import type { BulkSelectionSummary } from "./bindings/BulkSelectionSummary";
 import type { CatalogMode } from "./bindings/CatalogMode";
 import type { CoreStatus } from "./bindings/CoreStatus";
 import type { Diagnostics as DiagnosticsWire } from "./bindings/Diagnostics";
@@ -41,6 +43,8 @@ import type { PlaylistMutationResult } from "./bindings/PlaylistMutationResult";
 import type { PlaylistSummary } from "./bindings/PlaylistSummary";
 import type { AudioPositionEvent as PositionEvent } from "./bindings/AudioPositionEvent";
 import type { PreviewResolved } from "./bindings/PreviewResolved";
+import type { ProjectionMeta } from "./bindings/ProjectionMeta";
+import type { ProjectionQuery } from "./bindings/ProjectionQuery";
 import type { RadioArcItem } from "./bindings/RadioArcItem";
 import type { RadioCrate } from "./bindings/RadioCrate";
 import type { RadioCrates } from "./bindings/RadioCrates";
@@ -93,6 +97,7 @@ export type {
   AppConfigPayload,
   ApprovedMovePair,
   AudioDeviceInfo,
+  BulkSelectionSummary,
   CatalogMode,
   CoreStatus,
   EngineStatus,
@@ -115,6 +120,8 @@ export type {
   PlaylistSummary,
   PositionEvent,
   PreviewResolved,
+  ProjectionMeta,
+  ProjectionQuery,
   RadioArcItem,
   RadioCrate,
   RadioCrates,
@@ -325,6 +332,14 @@ export const on = backend.on;
 
 export const api = {
   listTracks: () => backend.call("list_tracks"),
+  queryLibraryProjection: (query: ProjectionQuery) => backend.call("query_library_projection", { query }),
+  fetchTrackWindowBin: (offset: number, limit: number) => backend.call("fetch_track_window_bin", { offset, limit }),
+  bulkSelectDenseBin: (denseIds: readonly number[] | Uint32Array): Promise<BulkSelectionSummary> => {
+    const packed = encodeDenseSelectionBin(denseIds);
+    return IS_TAURI
+      ? invoke<BulkSelectionSummary>("bulk_select_dense_bin", packed)
+      : backend.call("bulk_select_dense_bin");
+  },
   listScenes: () => backend.call("list_scenes"),
   listPlaylists: () => backend.call("list_playlists"),
   getPlaylist: (id: string) => backend.call("get_playlist", { id }),

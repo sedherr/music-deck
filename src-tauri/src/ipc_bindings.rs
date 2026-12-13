@@ -28,6 +28,9 @@ fn export_all(out_dir: &Path) {
     }
     roots!(
         crate::db::catalog::Track,                       // 64-bit ints, Option, f64 arrays
+        crate::db::projection::ProjectionQuery,
+        crate::db::projection::ProjectionMeta,
+        crate::db::projection::BulkSelectionSummary,
         crate::db::playlists::PlaylistMutationOp,        // tag = "op", input optionals
         crate::file_ops::MovePreviewItem,                // skip_serializing_if -> optional
         crate::commands::MoveExecuteResponse,            // flatten

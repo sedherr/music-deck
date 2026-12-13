@@ -1,0 +1,18 @@
+{
+  "full": {
+    "invalid": 2,
+    "requested": 50000,
+    "resolved": 49998,
+    "total_duration_ms": 12345678900,
+    "unique_albums": 3120,
+    "unique_artists": 842
+  },
+  "min": {
+    "invalid": 0,
+    "requested": 0,
+    "resolved": 0,
+    "total_duration_ms": 0,
+    "unique_albums": 0,
+    "unique_artists": 0
+  }
+}

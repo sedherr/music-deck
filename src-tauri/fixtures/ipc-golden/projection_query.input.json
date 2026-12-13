@@ -1,0 +1,49 @@
+{
+  "full": {
+    "parsed": {
+      "album": "Geogaddi",
+      "artist": "Boards of Canada",
+      "genre": "Ambient",
+      "max_bpm": 130.0,
+      "min_bpm": 90.0,
+      "min_rating": 4.0,
+      "musical_key": "8A",
+      "scene": "Late Night",
+      "search": "坂本龍一",
+      "sort_desc": true,
+      "sort_key": "bpm",
+      "unplayed_only": true
+    },
+    "send": {
+      "album": "Geogaddi",
+      "artist": "Boards of Canada",
+      "genre": "Ambient",
+      "max_bpm": 130.0,
+      "min_bpm": 90.0,
+      "min_rating": 4.0,
+      "musical_key": "8A",
+      "scene": "Late Night",
+      "search": "坂本龍一",
+      "sort_desc": true,
+      "sort_key": "bpm",
+      "unplayed_only": true
+    }
+  },
+  "min": {
+    "parsed": {
+      "album": null,
+      "artist": null,
+      "genre": null,
+      "max_bpm": null,
+      "min_bpm": null,
+      "min_rating": null,
+      "musical_key": null,
+      "scene": null,
+      "search": null,
+      "sort_desc": false,
+      "sort_key": null,
+      "unplayed_only": false
+    },
+    "send": {}
+  }
+}

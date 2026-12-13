@@ -1,0 +1,12 @@
+{
+  "full": {
+    "catalog_size": 150000,
+    "projection_id": 42,
+    "total_rows": 150000
+  },
+  "min": {
+    "catalog_size": 0,
+    "projection_id": 1,
+    "total_rows": 0
+  }
+}

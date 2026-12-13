@@ -121,6 +121,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_tracks,
+            commands::query_library_projection,
+            commands::fetch_track_window_bin,
+            commands::bulk_select_dense_bin,
             commands::list_scenes,
             commands::list_playlists,
             commands::get_playlist,

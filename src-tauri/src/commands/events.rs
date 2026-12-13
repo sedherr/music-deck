@@ -49,6 +49,9 @@ pub fn forward_engine_events(app: AppHandle, rx: Receiver<EngineEvent>) {
                                 )
                             }) {
                                 Ok(id) => {
+                                    if let Ok(mut proj) = state.projection.lock() {
+                                        proj.increment_play_count(&track_id);
+                                    }
                                     open_events.insert(playback_seq, (track_id, id));
                                     if open_events.len() > 64 {
                                         if let Some(&oldest) = open_events.keys().min() {

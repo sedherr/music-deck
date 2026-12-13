@@ -2,6 +2,7 @@
 // synthetic data, simulated transport, no audio output. Loaded with a dynamic import() from
 // api.ts only when not running inside Tauri, so it is split out of the desktop bundle's entry chunk.
 
+import { encodeTrackWindowBin } from "./binaryPaging";
 import type {
   AiReadiness,
   AppConfig,
@@ -580,6 +581,46 @@ export function createPreviewBackend(): Backend {
 
   const handlers: PreviewHandlers = {
     list_tracks: () => tracks.map((t) => ({ ...t })),
+    query_library_projection: () => ({
+      projection_id: 1,
+      total_rows: tracks.length,
+      catalog_size: tracks.length,
+    }),
+    fetch_track_window_bin: ({ offset, limit }) => {
+      const slice = tracks.slice(offset, offset + Math.min(limit, 4096));
+      const rows = slice.map((t, idx) => ({
+        denseId: offset + idx,
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        codec: t.codec,
+        musicalKey: t.musical_key,
+        path: t.path,
+        durationMs: t.duration_ms,
+        trackNo: t.track_no,
+        year: t.year,
+        sampleRate: t.sample_rate,
+        bitDepth: t.bit_depth,
+        channels: t.channels,
+        playCount: t.play_count,
+        bpm: t.bpm,
+        dr: t.dr,
+        rating: t.rating,
+        tastePrior: t.taste_prior,
+        hasCue: t.cue_start_sample != null,
+        hasAtlas: t.atlas_id != null,
+      }));
+      return encodeTrackWindowBin(rows, tracks.length);
+    },
+    bulk_select_dense_bin: () => ({
+      requested: 0,
+      resolved: 0,
+      invalid: 0,
+      total_duration_ms: 0,
+      unique_artists: 0,
+      unique_albums: 0,
+    }),
     list_scenes: () => scenes.map((name, i) => ({ id: i + 1, name })),
     list_playlists: () =>
       playlists.map((p) => ({
