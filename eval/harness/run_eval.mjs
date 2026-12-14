@@ -173,22 +173,10 @@ const challengerCfgObj = JSON.parse(fs.readFileSync(path.resolve(root, challenge
 const stemBackend =
   stemBackendFlag ??
   (challengerCfgObj?.stem_backend?.kind === "BandSplitColaBackend" ? "cola" : "onnx");
-
-const rust = runRustSystems();
-const stemEval = runRustEvalStems(["--manifest", manifestPath, "--backend", stemBackend]);
-const stemSmoke = smokeSyntheticStems
-  ? runRustEvalStems(["--smoke-synthetic", "--backend", stemBackend])
-  : null;
-const canaryArgs = ["--manifest", manifestPath, "--clap-dir", clapDir];
-if (smokeSyntheticCanaries) canaryArgs.push("--smoke-synthetic");
-const canaryEval = runRustEvalCanaries(canaryArgs);
-const uiBench = benchUi150kScrollCommit(rust.metrics?.projection_150k_window_p99_ms ?? 999);
-
-// Estimate hot RSS: live harness RSS + projected 150k×24 MDVC hot RAM (230.4 MB) + SQLite/audio/WebView2 budget.
-const rssMb = process.memoryUsage().rss / (1024 * 1024);
-const projected150kMdvcMb = 230.4;
-const projectedTotalHotRssMb = Number((rssMb + projected150kMdvcMb + 160 + 90 + 350).toFixed(2));
-const hotRamOk = projectedTotalHotRssMb < 1200.0;
+const expectedClapEncoder =
+  challengerCfgObj?.clap_encoder?.checkpoint_id ??
+  challengerCfgObj?.audio_encoder?.checkpoint_id ??
+  null;
 
 const evalSha = hashTree(evaluatorPath);
 const threshHash = hashTree(thresholdsPath);
@@ -207,6 +195,12 @@ let holdoutAudit = {
   tier_retired: false,
 };
 
+// P1: Reserve a holdout read BEFORE launching any evaluator that touches sealed holdout assets.
+if (holdoutProvisioned && !recordLedger) {
+  throw new Error(
+    "Sealed holdout_v1 manifest detected: pass --record-ledger to commit challenger and reserve a holdout read before scoring."
+  );
+}
 if (recordLedger) {
   const commitRec = runEvalLock([
     "commit-challenger",
@@ -249,6 +243,26 @@ if (recordLedger) {
   ]);
   holdoutAudit = lease.holdout_access_audit;
 }
+
+const rust = runRustSystems();
+const stemEval = holdoutProvisioned
+  ? runRustEvalStems(["--manifest", manifestPath, "--backend", stemBackend])
+  : { status: "pending_holdout_v1", shipped_streaming_4stem_min_sisdr_db: null, tracks_evaluated: 0 };
+const stemSmoke = smokeSyntheticStems
+  ? runRustEvalStems(["--smoke-synthetic", "--backend", stemBackend])
+  : null;
+const canaryArgs = ["--clap-dir", clapDir];
+if (holdoutProvisioned) canaryArgs.push("--manifest", manifestPath);
+if (expectedClapEncoder) canaryArgs.push("--expected-encoder", String(expectedClapEncoder));
+if (smokeSyntheticCanaries) canaryArgs.push("--smoke-synthetic");
+const canaryEval = runRustEvalCanaries(canaryArgs);
+const uiBench = benchUi150kScrollCommit(rust.metrics?.projection_150k_window_p99_ms ?? 999);
+
+// Estimate hot RSS: live harness RSS + projected 150k×24 MDVC hot RAM (230.4 MB) + SQLite/audio/WebView2 budget.
+const rssMb = process.memoryUsage().rss / (1024 * 1024);
+const projected150kMdvcMb = 230.4;
+const projectedTotalHotRssMb = Number((rssMb + projected150kMdvcMb + 160 + 90 + 350).toFixed(2));
+const hotRamOk = projectedTotalHotRssMb < 1200.0;
 
 const guardrails = {
   clustered_exact_recall_at_50_gte_0_90: Boolean(rust.guardrails?.clustered_exact_recall_at_50_gte_0_90),

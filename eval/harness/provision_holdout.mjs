@@ -138,8 +138,10 @@ if (hasFlag("--scan")) {
   const seal = hasFlag("--seal");
   const errors = [];
 
-  // 1. Scan stem_holdout
+  // 1. Scan stem_holdout (P1: require explicit provenance + non-empty audio + both MoisesDB & >=15 private DAW)
   const stemTracks = [];
+  let dawTrackCount = 0;
+  let moisesTrackCount = 0;
   const stemDir = path.join(dataDir, "stem_holdout");
   if (fs.existsSync(stemDir)) {
     for (const entry of fs.readdirSync(stemDir, { withFileTypes: true })) {
@@ -148,7 +150,7 @@ if (hasFlag("--scan")) {
       const findAudio = (stem) => {
         for (const ext of [".wav", ".flac"]) {
           const p = path.join(tDir, `${stem}${ext}`);
-          if (fs.existsSync(p)) return p;
+          if (fs.existsSync(p) && fs.statSync(p).size > 44) return p;
         }
         return null;
       };
@@ -158,40 +160,60 @@ if (hasFlag("--scan")) {
       const other = findAudio("other");
       const mix = findAudio("mix");
       const metaPath = path.join(tDir, "meta.json");
-      const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
-      const bad = isContaminated(entry.name) || isContaminated(meta.source);
+      if (!fs.existsSync(metaPath)) {
+        errors.push(`stem_holdout/${entry.name} missing required meta.json provenance`);
+        continue;
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      const source = String(meta.source || "").trim();
+      const bad = isContaminated(entry.name) || isContaminated(source);
       if (bad) {
         errors.push(`M1 contamination rejected in stem_holdout/${entry.name}: matches '${bad}'`);
         continue;
       }
-      if (!vocals || !drums || !bass || !other) {
-        errors.push(`stem_holdout/${entry.name} missing one of vocals/drums/bass/other audio files`);
+      if (source !== "private_daw_2026" && source !== "moisesdb_heldout") {
+        errors.push(`stem_holdout/${entry.name} invalid meta.source '${source}' (must be 'private_daw_2026' or 'moisesdb_heldout')`);
         continue;
       }
+      if (!vocals || !drums || !bass || !other) {
+        errors.push(`stem_holdout/${entry.name} missing non-empty vocals/drums/bass/other audio files`);
+        continue;
+      }
+      if (source === "private_daw_2026") dawTrackCount++;
+      if (source === "moisesdb_heldout") moisesTrackCount++;
       stemTracks.push({
         id: entry.name,
-        source: meta.source ?? "unlabeled",
+        source,
         vocals: relFromManifest(vocals),
         drums: relFromManifest(drums),
         bass: relFromManifest(bass),
         other: relFromManifest(other),
         ...(mix ? { mix: relFromManifest(mix) } : {}),
-        sha256_vocals: sha256File(vocals),
+        sha256: {
+          vocals: sha256File(vocals),
+          drums: sha256File(drums),
+          bass: sha256File(bass),
+          other: sha256File(other),
+          ...(mix ? { mix: sha256File(mix) } : {}),
+        },
       });
     }
   }
 
-  // 2. Scan harmonic_phase_holdout
+  // 2. Scan harmonic_phase_holdout (require non-empty audio + >=64 beats on unquantized live drummer)
   const phaseTracks = [];
+  let liveDrummer16BarCount = 0;
   const phaseDir = path.join(dataDir, "harmonic_phase_holdout");
   if (fs.existsSync(phaseDir)) {
     for (const entry of fs.readdirSync(phaseDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const tDir = path.join(phaseDir, entry.name);
       const gtPath = path.join(tDir, "ground_truth.json");
-      const audio = [".wav", ".flac"].map((e) => path.join(tDir, `audio${e}`)).find((p) => fs.existsSync(p));
+      const audio = [".wav", ".flac"]
+        .map((e) => path.join(tDir, `audio${e}`))
+        .find((p) => fs.existsSync(p) && fs.statSync(p).size > 44);
       if (!audio || !fs.existsSync(gtPath)) {
-        errors.push(`harmonic_phase_holdout/${entry.name} requires audio.(wav|flac) and ground_truth.json`);
+        errors.push(`harmonic_phase_holdout/${entry.name} requires non-empty audio.(wav|flac) and ground_truth.json`);
         continue;
       }
       const gt = JSON.parse(fs.readFileSync(gtPath, "utf8"));
@@ -200,41 +222,68 @@ if (hasFlag("--scan")) {
         errors.push(`M1 contamination rejected in harmonic_phase_holdout/${entry.name}: matches '${bad}'`);
         continue;
       }
+      const beats = Array.isArray(gt.beats_sec) ? gt.beats_sec.filter((x) => typeof x === "number" && Number.isFinite(x)) : [];
+      if (beats.length === 0) {
+        errors.push(`harmonic_phase_holdout/${entry.name} has empty beats_sec`);
+        continue;
+      }
+      const isLive = Boolean(gt.unquantized_live_drummer);
+      if (isLive && beats.length >= 64) liveDrummer16BarCount++;
       phaseTracks.push({
         id: entry.name,
         source: gt.source ?? "private_daw_midi",
         audio: relFromManifest(audio),
+        audio_sha256: sha256File(audio),
         nominal_bpm: gt.nominal_bpm ?? 120.0,
         camelot_key: gt.camelot_key ?? null,
-        unquantized_live_drummer: Boolean(gt.unquantized_live_drummer),
-        beats_sec: Array.isArray(gt.beats_sec) ? gt.beats_sec : [],
+        unquantized_live_drummer: isLive,
+        beats_sec: beats,
       });
     }
   }
 
-  // 3. Scan curation_query_suite
-  const queries = [];
+  // 3. Scan curation_query_suite (P2: validate distinct IDs per split + 0..3 relevance scale; keep payloads private)
   const suiteDir = path.join(dataDir, "curation_query_suite");
-  let judgedCount = 0;
-  let externalCount = 0;
-  for (const fname of ["internal_200.json", "external_50_sealed.json"]) {
+  const seenIds = new Set();
+  let internalValid = 0;
+  let externalValid = 0;
+  let judgedValid = 0;
+  const suiteFiles = {};
+  for (const [split, fname] of [
+    ["internal", "internal_200.json"],
+    ["external", "external_50_sealed.json"],
+  ]) {
     const p = path.join(suiteDir, fname);
     if (!fs.existsSync(p)) continue;
+    suiteFiles[split] = { path: relFromManifest(p), sha256: sha256File(p) };
     const obj = JSON.parse(fs.readFileSync(p, "utf8"));
     for (const q of obj.queries ?? []) {
-      queries.push(q);
-      if (q.split === "external" || fname.includes("external")) externalCount++;
-      if (q.pooled_judgments && Object.keys(q.pooled_judgments).length > 0) judgedCount++;
+      const qid = typeof q?.id === "string" ? q.id.trim() : "";
+      const qtext = typeof q?.query_text === "string" ? q.query_text.trim() : "";
+      if (!qid || !qtext || seenIds.has(qid)) {
+        errors.push(`curation_query_suite/${fname}: invalid or duplicate query id '${qid}'`);
+        continue;
+      }
+      seenIds.add(qid);
+      if (split === "internal") internalValid++;
+      else externalValid++;
+      const j = q.pooled_judgments;
+      if (j && typeof j === "object" && Object.keys(j).length > 0) {
+        const allValidScores = Object.values(j).every((v) => Number.isInteger(v) && v >= 0 && v <= 3);
+        if (allValidScores) judgedValid++;
+        else errors.push(`curation_query_suite/${fname}/${qid}: relevance scores must be integers in 0..3`);
+      }
     }
   }
 
   const readyToSeal =
     errors.length === 0 &&
-    stemTracks.length >= 15 &&
-    phaseTracks.length >= 1 &&
-    queries.length >= 250 &&
-    externalCount >= 50 &&
-    judgedCount >= 250;
+    dawTrackCount >= 15 &&
+    moisesTrackCount >= 1 &&
+    liveDrummer16BarCount >= 1 &&
+    internalValid >= 200 &&
+    externalValid >= 50 &&
+    judgedValid >= 250;
 
   if (seal && !readyToSeal) {
     console.error(
@@ -243,11 +292,12 @@ if (hasFlag("--scan")) {
           status: "cannot_seal",
           reason: "RFC-001 holdout_v1 minimums not met",
           counts: {
-            stem_tracks: `${stemTracks.length}/15`,
-            harmonic_phase_tracks: `${phaseTracks.length}/1`,
-            curation_queries_total: `${queries.length}/250`,
-            curation_queries_external: `${externalCount}/50`,
-            curation_queries_judged: `${judgedCount}/250`,
+            stem_tracks_private_daw: `${dawTrackCount}/15`,
+            stem_tracks_moisesdb_heldout: `${moisesTrackCount}/1`,
+            harmonic_phase_16bar_live_drummer: `${liveDrummer16BarCount}/1`,
+            curation_queries_internal: `${internalValid}/200`,
+            curation_queries_external: `${externalValid}/50`,
+            curation_queries_judged: `${judgedValid}/250`,
           },
           errors,
         },
@@ -266,18 +316,18 @@ if (hasFlag("--scan")) {
     required_assets: {
       stem_holdout: {
         description: "Uncontaminated MoisesDB held-out split + 15 private post-cutoff DAW-rendered multitracks (V, D, B, Other)",
-        status: stemTracks.length >= 15 ? "provisioned" : "pending",
+        status: dawTrackCount >= 15 && moisesTrackCount >= 1 ? "provisioned" : "pending",
         tracks: stemTracks,
       },
       harmonic_phase_holdout: {
         description: "DAW MIDI beat-grids, micro-timing swing offsets, unquantized 16-bar live drummer tracks, and human-verified Camelot key maps",
-        status: phaseTracks.length >= 1 ? "provisioned" : "pending",
+        status: liveDrummer16BarCount >= 1 ? "provisioned" : "pending",
         tracks: phaseTracks,
       },
       curation_query_suite: {
-        description: "250-query Listener/Producer Curation Suite (200 internal + 50 sealed external) with pooled multi-system relevance judgments",
-        status: queries.length >= 250 && externalCount >= 50 && judgedCount >= 250 ? "provisioned" : "pending",
-        queries: seal && readyToSeal ? queries : [],
+        description: "250-query Listener/Producer Curation Suite (200 internal + 50 sealed external) with pooled multi-system relevance judgments (payloads kept private in gitignored dropbox)",
+        status: internalValid >= 200 && externalValid >= 50 && judgedValid >= 250 ? "provisioned" : "pending",
+        suite_files: seal && readyToSeal ? suiteFiles : {},
       },
     },
   };
@@ -292,11 +342,12 @@ if (hasFlag("--scan")) {
         status: seal && readyToSeal ? "sealed" : "scan_only_not_sealed",
         ready_to_seal: readyToSeal,
         counts: {
-          stem_tracks: stemTracks.length,
-          harmonic_phase_tracks: phaseTracks.length,
-          curation_queries_total: queries.length,
-          curation_queries_external: externalCount,
-          curation_queries_judged: judgedCount,
+          stem_tracks_private_daw: dawTrackCount,
+          stem_tracks_moisesdb_heldout: moisesTrackCount,
+          harmonic_phase_16bar_live_drummer: liveDrummer16BarCount,
+          curation_queries_internal: internalValid,
+          curation_queries_external: externalValid,
+          curation_queries_judged: judgedValid,
         },
         errors,
       },

@@ -920,8 +920,7 @@ pub fn run_rt_torture_report(duration_secs: u64, with_gpu_stems: bool) -> Value 
     use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
     use crate::audio::rt_metrics::{self, RtDeadlineMonitor};
     use crate::audio::stem_worker::{
-        resolve_stem_model_path, separate_interleaved_f32_cola_baseline,
-        separate_interleaved_f32_streaming_onnx, OnnxHtDemucsSession,
+        resolve_stem_model_path, separate_interleaved_f32_streaming_onnx, OnnxHtDemucsSession,
     };
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
@@ -983,31 +982,61 @@ pub fn run_rt_torture_report(duration_secs: u64, with_gpu_stems: bool) -> Value 
         .ok();
 
     let stem_load_flag = stop_load.clone();
+    let (stem_ready_tx, stem_ready_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
     let stem_load_thread = if with_gpu_stems {
         thread::Builder::new()
             .name("rt-torture-gpu-stem".into())
-            .spawn(move || -> (String, u64) {
-                let mut session = resolve_stem_model_path().and_then(|p| OnnxHtDemucsSession::load(&p).ok());
-                let provider = session
-                    .as_ref()
-                    .map(|s| s.provider_label.to_string())
-                    .unwrap_or_else(|| "COLA".to_string());
-                let (mix, _) = make_synthetic_4stem_multitrack(48_000 * 2, 48_000);
-                let mut chunks = 0u64;
-                while !stem_load_flag.load(Ordering::Relaxed) {
-                    if let Some(ref mut sess) = session {
-                        let _ = separate_interleaved_f32_streaming_onnx(sess, &mix, 2, 48_000);
-                    } else {
-                        let out = separate_interleaved_f32_cola_baseline(&mix, 2, 48_000);
-                        std::hint::black_box(out.len());
+            .spawn(move || -> (String, u64, u64, Option<String>) {
+                let mut session = match resolve_stem_model_path() {
+                    Some(p) => match OnnxHtDemucsSession::load(&p) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = stem_ready_tx.send(Err(format!("ONNX load failed: {e}")));
+                            return ("NONE".to_string(), 0, 1, Some(e));
+                        }
+                    },
+                    None => {
+                        let msg = "no local HTDemucs ONNX model found for --with-gpu-stems".to_string();
+                        let _ = stem_ready_tx.send(Err(msg.clone()));
+                        return ("NONE".to_string(), 0, 1, Some(msg));
                     }
-                    chunks += 1;
+                };
+                let provider = session.provider_label.to_string();
+                let is_gpu = provider != "CPU" && provider != "COLA" && provider != "NONE";
+                if !is_gpu {
+                    let msg = format!("--with-gpu-stems requires GPU provider, got '{provider}'");
+                    let _ = stem_ready_tx.send(Err(msg.clone()));
+                    return (provider, 0, 1, Some(msg));
                 }
-                (provider, chunks)
+                let (mix, _) = make_synthetic_4stem_multitrack(48_000 * 2, 48_000);
+                // Signal RT thread that GPU session is loaded & ready before timing begins.
+                let _ = stem_ready_tx.send(Ok(provider.clone()));
+                let mut chunks = 0u64;
+                let mut errs = 0u64;
+                let mut last_err: Option<String> = None;
+                while !stem_load_flag.load(Ordering::Relaxed) {
+                    match separate_interleaved_f32_streaming_onnx(&mut session, &mix, 2, 48_000) {
+                        Ok(_) => chunks += 1,
+                        Err(e) => {
+                            errs += 1;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                (provider, chunks, errs, last_err)
             })
             .ok()
     } else {
+        drop(stem_ready_tx);
         None
+    };
+
+    let stem_gpu_ready = if with_gpu_stems {
+        stem_ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| Err("timed out waiting for GPU stem session initialization".to_string()))
+    } else {
+        Ok("DISABLED".to_string())
     };
 
     let wav_for_rt = wav_path.clone();
@@ -1154,16 +1183,36 @@ pub fn run_rt_torture_report(duration_secs: u64, with_gpu_stems: bool) -> Value 
 
     stop_load.store(true, Ordering::Relaxed);
     let load_iters = load_thread.and_then(|h| h.join().ok()).unwrap_or(0);
-    let stem_load = stem_load_thread
-        .and_then(|h| h.join().ok())
-        .map(|(provider, chunks)| json!({ "enabled": true, "provider": provider, "chunks_completed": chunks }))
-        .unwrap_or_else(|| json!({ "enabled": false, "provider": null, "chunks_completed": 0 }));
+    let (stem_load, stem_gpu_ok) = if with_gpu_stems {
+        let (provider, chunks, errs, last_err) = stem_load_thread
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| ("NONE".to_string(), 0, 1, Some("gpu stem thread panicked".to_string())));
+        let is_gpu = provider != "CPU" && provider != "COLA" && provider != "NONE";
+        let ok = stem_gpu_ready.is_ok() && is_gpu && chunks > 0 && errs == 0;
+        let err_msg = stem_gpu_ready.err().or(last_err);
+        (
+            json!({
+                "enabled": true,
+                "provider": provider,
+                "is_gpu": is_gpu,
+                "chunks_completed": chunks,
+                "errors": errs,
+                "error": err_msg,
+                "pass": ok,
+            }),
+            ok,
+        )
+    } else {
+        (json!({ "enabled": false, "provider": null, "is_gpu": false, "chunks_completed": 0, "errors": 0, "pass": true }), true)
+    };
     if wav_writable {
         let _ = std::fs::remove_file(&wav_path);
     }
 
     let mut final_report = rt_report;
     if let Some(obj) = final_report.as_object_mut() {
+        let rt_pass = obj.get("pass").and_then(Value::as_bool).unwrap_or(false);
+        obj.insert("pass".into(), json!(rt_pass && stem_gpu_ok));
         obj.insert("duration_secs".into(), json!(duration_secs));
         obj.insert("concurrent_150k_load_iters".into(), json!(load_iters));
         obj.insert("gpu_stem_load".into(), stem_load);
@@ -2460,6 +2509,10 @@ pub fn run_eval_canaries_report(args: &[String]) -> Value {
         .find(|w| w[0] == "--clap-dir")
         .map(|w| std::path::PathBuf::from(&w[1]))
         .unwrap_or_else(|| std::path::PathBuf::from("eval/canaries/clap_counterfactual"));
+    let expected_encoder = args
+        .windows(2)
+        .find(|w| w[0] == "--expected-encoder")
+        .map(|w| w[1].clone());
     let smoke_synthetic = args.iter().any(|a| a == "--smoke-synthetic");
 
     // 1. Canary: unquantized_live_drummer_16bar_phase_track
@@ -2495,7 +2548,11 @@ pub fn run_eval_canaries_report(args: &[String]) -> Value {
                     .cloned()
                     .unwrap_or_default();
                 let mut all_ok = !tracks.is_empty();
+                let mut eligible_live_16bar = 0usize;
                 for trk in &tracks {
+                    if trk.get("unquantized_live_drummer").and_then(Value::as_bool) != Some(true) {
+                        continue;
+                    }
                     let Some(audio_p) = trk.get("audio").and_then(Value::as_str) else {
                         all_ok = false;
                         continue;
@@ -2505,10 +2562,12 @@ pub fn run_eval_canaries_report(args: &[String]) -> Value {
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_f64).collect())
                         .unwrap_or_default();
-                    if gt.is_empty() {
+                    // RFC-001 §2.2 requires an unquantized 16-bar (>= 64 beats in 4/4) live-drummer span.
+                    if gt.len() < 64 {
                         all_ok = false;
                         continue;
                     }
+                    eligible_live_16bar += 1;
                     let nom_bpm = trk.get("nominal_bpm").and_then(Value::as_f64).unwrap_or(120.0);
                     let abs_audio = {
                         let p = std::path::PathBuf::from(audio_p);
@@ -2535,7 +2594,7 @@ pub fn run_eval_canaries_report(args: &[String]) -> Value {
                         }
                     }
                 }
-                if phase_tracks_evaluated > 0 {
+                if phase_tracks_evaluated > 0 && eligible_live_16bar > 0 {
                     phase_status = "measured".to_string();
                     phase_pass = all_ok;
                 }
@@ -2553,43 +2612,90 @@ pub fn run_eval_canaries_report(args: &[String]) -> Value {
     let mut clap_pass = false;
     let mut clap_status = "pending_clap_counterfactual_assets".to_string();
     let mut clap_triplets_evaluated = 0usize;
+    let mut clap_invalid_files = 0usize;
     let mut clap_min_margin = f64::INFINITY;
 
     if clap_dir_arg.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&clap_dir_arg) {
             let mut all_ok = true;
+            let mut saw_json = false;
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                let Ok(raw) = std::fs::read_to_string(&p) else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
-                let parse_vec = |k: &str| -> Option<Vec<f32>> {
-                    v.get(k)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                saw_json = true;
+                let Ok(raw) = std::fs::read_to_string(&p) else {
+                    clap_invalid_files += 1;
+                    all_ok = false;
+                    continue;
                 };
-                if let (Some(q), Some(iso), Some(mix), Some(abl)) = (
-                    parse_vec("query_vec"),
-                    parse_vec("isolated_vec"),
-                    parse_vec("full_mix_vec"),
-                    parse_vec("ablated_vec"),
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                    clap_invalid_files += 1;
+                    all_ok = false;
+                    continue;
+                };
+                // P1: Bind CLAP triplets to the committed challenger encoder checkpoint.
+                let Some(enc) = v.get("encoder_checkpoint_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                    clap_invalid_files += 1;
+                    all_ok = false;
+                    continue;
+                };
+                if let Some(ref exp) = expected_encoder {
+                    if enc != exp {
+                        clap_invalid_files += 1;
+                        all_ok = false;
+                        continue;
+                    }
+                } else {
+                    // Fail closed if caller did not bind an expected challenger encoder.
+                    clap_invalid_files += 1;
+                    all_ok = false;
+                    continue;
+                }
+                let parse_strict_vec = |k: &str| -> Option<Vec<f32>> {
+                    let arr = v.get(k)?.as_array()?;
+                    if arr.is_empty() {
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for x in arr {
+                        let f = x.as_f64()?;
+                        if !f.is_finite() {
+                            return None;
+                        }
+                        out.push(f as f32);
+                    }
+                    Some(out)
+                };
+                match (
+                    parse_strict_vec("query_vec"),
+                    parse_strict_vec("isolated_vec"),
+                    parse_strict_vec("full_mix_vec"),
+                    parse_strict_vec("ablated_vec"),
                 ) {
-                    let s_iso = cosine_sim_slice(&iso, &q);
-                    let s_mix = cosine_sim_slice(&mix, &q);
-                    let s_abl = cosine_sim_slice(&abl, &q);
-                    let margin = s_iso - s_abl;
-                    clap_triplets_evaluated += 1;
-                    clap_min_margin = clap_min_margin.min(margin);
-                    if !(s_iso > s_mix && s_mix > s_abl && margin >= 0.10) {
+                    (Some(q), Some(iso), Some(mix), Some(abl))
+                        if q.len() == iso.len() && q.len() == mix.len() && q.len() == abl.len() =>
+                    {
+                        let s_iso = cosine_sim_slice(&iso, &q);
+                        let s_mix = cosine_sim_slice(&mix, &q);
+                        let s_abl = cosine_sim_slice(&abl, &q);
+                        let margin = s_iso - s_abl;
+                        clap_triplets_evaluated += 1;
+                        clap_min_margin = clap_min_margin.min(margin);
+                        if !(s_iso > s_mix && s_mix > s_abl && margin >= 0.10) {
+                            all_ok = false;
+                        }
+                    }
+                    _ => {
+                        clap_invalid_files += 1;
                         all_ok = false;
                     }
                 }
             }
-            if clap_triplets_evaluated > 0 {
-                clap_status = "measured".to_string();
-                clap_pass = all_ok;
+            if saw_json {
+                clap_status = if clap_invalid_files > 0 { "invalid_fixtures".to_string() } else { "measured".to_string() };
+                clap_pass = all_ok && clap_triplets_evaluated > 0 && clap_invalid_files == 0;
             }
         }
     }

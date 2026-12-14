@@ -44,13 +44,23 @@ if (fs.existsSync(registryPath)) {
 }
 
 let artifactSha256 = null;
+let storedArtifact = null;
 if (artifact) {
   const absArt = path.resolve(root, artifact);
   if (!fs.existsSync(absArt)) {
     console.error(`Artifact not found: ${absArt}`);
     process.exit(2);
   }
-  artifactSha256 = crypto.createHash("sha256").update(fs.readFileSync(absArt)).digest("hex");
+  const bytes = fs.readFileSync(absArt);
+  artifactSha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  const ext = path.extname(absArt) || ".bin";
+  const evidenceDir = path.join(path.dirname(registryPath), "evidence");
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const destPath = path.join(evidenceDir, `${artifactSha256}${ext}`);
+  if (!fs.existsSync(destPath)) {
+    fs.writeFileSync(destPath, bytes);
+  }
+  storedArtifact = path.relative(root, destPath).replace(/\\/g, "/");
 }
 
 const body = {
@@ -59,7 +69,7 @@ const body = {
   category,
   id,
   summary,
-  artifact: artifact ? path.relative(root, path.resolve(root, artifact)).replace(/\\/g, "/") : null,
+  artifact: storedArtifact,
   artifact_sha256: artifactSha256,
   prev_entry_sha256: prevHash,
 };
