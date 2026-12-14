@@ -72,7 +72,8 @@ fn main() {
             .and_then(|w| w[1].parse::<u64>().ok())
             .unwrap_or(2)
             .max(1);
-        let code = verify::run_rt_torture(secs);
+        let with_gpu_stems = cli_args.iter().any(|a| a == "--with-gpu-stems");
+        let code = verify::run_rt_torture(secs, with_gpu_stems);
         std::process::exit(code);
     }
     if std::env::args().any(|a| a == "--eval-systems") {
@@ -85,6 +86,12 @@ fn main() {
         attach_parent_console();
         let cli_args: Vec<String> = std::env::args().skip(1).collect();
         let code = verify::run_eval_stems_sisdr(&cli_args);
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--eval-canaries") {
+        attach_parent_console();
+        let cli_args: Vec<String> = std::env::args().skip(1).collect();
+        let code = verify::run_eval_canaries(&cli_args);
         std::process::exit(code);
     }
     if std::env::args().any(|a| a == "--build-sidecar") {

@@ -908,17 +908,21 @@ pub fn run_stage4() -> i32 {
 /// `music-deck --rt-torture`: RFC-001 M5 hard-RT gate (pinned 256f @ 48 kHz Exclusive,
 /// MMCSS "Pro Audio", dual QPC work + inter-wakeup deadline checks, under concurrent
 /// DecodeWorker + ExclusiveDspCrossfade 0.0 dB <-> -0.1 dB deflection + 150k projection load).
-pub fn run_rt_torture(duration_secs: u64) -> i32 {
-    let report = run_rt_torture_report(duration_secs);
+pub fn run_rt_torture(duration_secs: u64, with_gpu_stems: bool) -> i32 {
+    let report = run_rt_torture_report(duration_secs, with_gpu_stems);
     let pass = report["pass"].as_bool() == Some(true);
     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     if pass { 0 } else { 1 }
 }
 
-pub fn run_rt_torture_report(duration_secs: u64) -> Value {
+pub fn run_rt_torture_report(duration_secs: u64, with_gpu_stems: bool) -> Value {
     use crate::audio::decode_worker::DecodeWorker;
     use crate::audio::dsp_crossfade::ExclusiveDspCrossfade;
     use crate::audio::rt_metrics::{self, RtDeadlineMonitor};
+    use crate::audio::stem_worker::{
+        resolve_stem_model_path, separate_interleaved_f32_cola_baseline,
+        separate_interleaved_f32_streaming_onnx, OnnxHtDemucsSession,
+    };
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
 
@@ -927,8 +931,9 @@ pub fn run_rt_torture_report(duration_secs: u64) -> Value {
     let wav_path = std::env::temp_dir().join("music_deck_rt_torture_48k.wav");
     let wav_path_str = wav_path.to_string_lossy().to_string();
     let wav_writable = crate::paths::assert_writable(&wav_path_str).is_ok();
-    // Silent 16-bit 48 kHz stereo PCM (inaudible on hardware DAC while exercising full decode).
-    let wav_frames = 48_000usize * (duration_secs as usize).min(10).max(2);
+    // Silent 16-bit 48 kHz stereo PCM (inaudible on hardware DAC while exercising full decode
+    // for up to the full 10-minute / 600s RFC-001 §5.1 torture window without hitting EOF).
+    let wav_frames = 48_000usize * (duration_secs as usize).min(600).max(2);
     let data_bytes = (wav_frames * 2 * 2) as u32;
     if wav_writable {
         if let Ok(mut f) = std::fs::File::create(&wav_path) {
@@ -976,6 +981,34 @@ pub fn run_rt_torture_report(duration_secs: u64) -> Value {
             iter
         })
         .ok();
+
+    let stem_load_flag = stop_load.clone();
+    let stem_load_thread = if with_gpu_stems {
+        thread::Builder::new()
+            .name("rt-torture-gpu-stem".into())
+            .spawn(move || -> (String, u64) {
+                let mut session = resolve_stem_model_path().and_then(|p| OnnxHtDemucsSession::load(&p).ok());
+                let provider = session
+                    .as_ref()
+                    .map(|s| s.provider_label.to_string())
+                    .unwrap_or_else(|| "COLA".to_string());
+                let (mix, _) = make_synthetic_4stem_multitrack(48_000 * 2, 48_000);
+                let mut chunks = 0u64;
+                while !stem_load_flag.load(Ordering::Relaxed) {
+                    if let Some(ref mut sess) = session {
+                        let _ = separate_interleaved_f32_streaming_onnx(sess, &mix, 2, 48_000);
+                    } else {
+                        let out = separate_interleaved_f32_cola_baseline(&mix, 2, 48_000);
+                        std::hint::black_box(out.len());
+                    }
+                    chunks += 1;
+                }
+                (provider, chunks)
+            })
+            .ok()
+    } else {
+        None
+    };
 
     let wav_for_rt = wav_path.clone();
     let rt_report = thread::Builder::new()
@@ -1121,6 +1154,10 @@ pub fn run_rt_torture_report(duration_secs: u64) -> Value {
 
     stop_load.store(true, Ordering::Relaxed);
     let load_iters = load_thread.and_then(|h| h.join().ok()).unwrap_or(0);
+    let stem_load = stem_load_thread
+        .and_then(|h| h.join().ok())
+        .map(|(provider, chunks)| json!({ "enabled": true, "provider": provider, "chunks_completed": chunks }))
+        .unwrap_or_else(|| json!({ "enabled": false, "provider": null, "chunks_completed": 0 }));
     if wav_writable {
         let _ = std::fs::remove_file(&wav_path);
     }
@@ -1129,6 +1166,7 @@ pub fn run_rt_torture_report(duration_secs: u64) -> Value {
     if let Some(obj) = final_report.as_object_mut() {
         obj.insert("duration_secs".into(), json!(duration_secs));
         obj.insert("concurrent_150k_load_iters".into(), json!(load_iters));
+        obj.insert("gpu_stem_load".into(), stem_load);
         obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
     }
     final_report
@@ -1160,6 +1198,7 @@ pub fn run_eval_systems(args: &[String]) -> i32 {
         .unwrap_or(2048)
         .max(256);
     let skip_hw_rt = args.iter().any(|a| a == "--skip-hw-rt");
+    let with_gpu_stems = args.iter().any(|a| a == "--with-gpu-stems");
 
     let started = Instant::now();
 
@@ -1506,7 +1545,7 @@ pub fn run_eval_systems(args: &[String]) -> i32 {
     let rt_report = if skip_hw_rt {
         json!({ "gate": "pinned_256f_48khz_rt_deadline_misses_zero", "pass": false, "skipped": true })
     } else {
-        run_rt_torture_report(rt_secs)
+        run_rt_torture_report(rt_secs, with_gpu_stems)
     };
     let rt_ok = rt_report["pass"].as_bool() == Some(true);
 
@@ -2128,6 +2167,463 @@ pub fn run_eval_stems_sisdr(args: &[String]) -> i32 {
     }
 }
 
+/// Ellis (2007)-style onset-strength + dynamic-programming unquantized beat/phase tracker.
+/// Tracks local tempo drift and human swing micro-timing without locking to a rigid grid.
+pub fn track_unquantized_phase(mono: &[f32], sr: u32, nominal_bpm: f64) -> Vec<f64> {
+    if mono.is_empty() || sr == 0 || nominal_bpm <= 20.0 {
+        return Vec::new();
+    }
+    let hop = ((sr as f64 * 0.005).round() as usize).clamp(64, 512); // ~5 ms resolution
+    let win = hop * 2;
+    if mono.len() < win {
+        return Vec::new();
+    }
+    let n_frames = (mono.len() - win) / hop + 1;
+    let mut rms = vec![0.0f64; n_frames];
+    for f in 0..n_frames {
+        let start = f * hop;
+        let mut e = 0.0f64;
+        for &s in &mono[start..start + win] {
+            e += (s as f64) * (s as f64);
+        }
+        rms[f] = (e / win as f64).sqrt();
+    }
+    // Half-wave rectified log-energy onset envelope
+    let mut odf = vec![0.0f64; n_frames];
+    for f in 1..n_frames {
+        let cur = (1.0 + 100.0 * rms[f]).ln();
+        let prev = (1.0 + 100.0 * rms[f - 1]).ln();
+        odf[f] = (cur - prev).max(0.0);
+    }
+    // Normalize ODF to [0, 1]
+    let max_odf = odf.iter().copied().fold(0.0f64, f64::max);
+    if max_odf <= 1e-12 {
+        return Vec::new();
+    }
+    for v in &mut odf {
+        *v /= max_odf;
+    }
+
+    let fps = sr as f64 / hop as f64;
+    let period_f = (60.0 / nominal_bpm) * fps;
+    let min_lag = ((period_f * 0.80).floor() as usize).max(1);
+    let max_lag = ((period_f * 1.25).ceil() as usize).max(min_lag + 1);
+    // Tightness penalty balances onset snap vs tempo smoothness (allows ±15% drift + swing)
+    let tightness = 18.0f64;
+
+    let mut score = vec![0.0f64; n_frames];
+    let mut back = vec![usize::MAX; n_frames];
+    for t in 0..n_frames {
+        let mut best_prev_score = 0.0f64;
+        let mut best_prev = usize::MAX;
+        if t >= min_lag {
+            let lo = t.saturating_sub(max_lag);
+            let hi = t - min_lag;
+            for p in lo..=hi {
+                let dt = (t - p) as f64;
+                let ratio = (dt / period_f).ln();
+                let penalty = -tightness * ratio * ratio;
+                let cand = score[p] + penalty;
+                if best_prev == usize::MAX || cand > best_prev_score {
+                    best_prev_score = cand;
+                    best_prev = p;
+                }
+            }
+        }
+        score[t] = odf[t] + best_prev_score;
+        back[t] = best_prev;
+    }
+
+    // Backtrack from highest-scoring beat in the final 1.25 periods
+    let tail_start = n_frames.saturating_sub(max_lag);
+    let mut cur = tail_start;
+    let mut best_end = f64::NEG_INFINITY;
+    for t in tail_start..n_frames {
+        if score[t] > best_end {
+            best_end = score[t];
+            cur = t;
+        }
+    }
+
+    let mut frames = Vec::new();
+    while cur != usize::MAX {
+        frames.push(cur);
+        cur = back[cur];
+    }
+    frames.reverse();
+
+    // Trim leading/trailing silent non-onset frames and convert to seconds
+    frames
+        .into_iter()
+        .filter(|&f| odf[f] > 0.05)
+        .map(|f| (f * hop) as f64 / sr as f64)
+        .collect()
+}
+
+/// Evaluate estimated beat timestamps against ground truth within `tol_secs` (standard 35 ms).
+/// Returns `(f1, mean_abs_err_ms)`.
+pub fn evaluate_beat_phase_f1(est: &[f64], gt: &[f64], tol_secs: f64) -> (f64, f64) {
+    if est.is_empty() || gt.is_empty() {
+        return (0.0, 999.0);
+    }
+    let mut used = vec![false; est.len()];
+    let mut tp = 0usize;
+    let mut err_sum_ms = 0.0f64;
+    for &g in gt {
+        let mut best_idx = None;
+        let mut best_err = tol_secs + 1e-9;
+        for (i, &e) in est.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let d = (e - g).abs();
+            if d <= tol_secs && d < best_err {
+                best_err = d;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            used[idx] = true;
+            tp += 1;
+            err_sum_ms += best_err * 1000.0;
+        }
+    }
+    let prec = tp as f64 / est.len() as f64;
+    let rec = tp as f64 / gt.len() as f64;
+    let f1 = if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 };
+    let mean_err = if tp > 0 { err_sum_ms / tp as f64 } else { 999.0 };
+    (f1, mean_err)
+}
+
+/// Deterministic 16-bar (64-beat) unquantized live-drummer smoke fixture:
+/// nominal 120 BPM with ±5% sinusoidal tempo drift + ±14 ms human micro-timing swing.
+fn make_synthetic_unquantized_16bar_drummer(sr: u32) -> (Vec<f32>, Vec<f64>, f64) {
+    let nominal_bpm = 120.0f64;
+    let base_ioi = 60.0 / nominal_bpm;
+    let n_beats = 64usize; // 16 bars of 4/4
+    let mut beats = Vec::with_capacity(n_beats);
+    let mut t = 0.25f64;
+    for b in 0..n_beats {
+        // Sinusoidal tempo drift (±5%) + deterministic swing micro-timing (±14 ms)
+        let drift = 1.0 + 0.05 * (2.0 * std::f64::consts::PI * b as f64 / 32.0).sin();
+        let swing = if b % 2 == 1 { 0.014 } else { -0.004 };
+        beats.push(t + swing);
+        t += base_ioi * drift;
+    }
+    let total_secs = t + 0.5;
+    let total_samples = (total_secs * sr as f64).ceil() as usize;
+    let mut pcm = vec![0.0f32; total_samples];
+    let hit_len = (sr as f64 * 0.09) as usize;
+    let two_pi = 2.0 * std::f64::consts::PI;
+    for (bi, &bt) in beats.iter().enumerate() {
+        let start = (bt * sr as f64).round() as usize;
+        let is_kick = bi % 2 == 0;
+        for k in 0..hit_len {
+            let idx = start + k;
+            if idx >= total_samples {
+                break;
+            }
+            let dt = k as f64 / sr as f64;
+            let env = (-dt * if is_kick { 35.0 } else { 55.0 }).exp();
+            let s = if is_kick {
+                let freq = 55.0 + 110.0 * (-dt * 45.0).exp();
+                (two_pi * freq * dt).sin() * env * 0.85
+            } else {
+                // Snare body + deterministic burst
+                let body = (two_pi * 195.0 * dt).sin();
+                let click = (two_pi * 1850.0 * dt).sin() * 0.4;
+                (body + click) * env * 0.72
+            };
+            pcm[idx] += s as f32;
+        }
+    }
+    (pcm, beats, nominal_bpm)
+}
+
+fn cosine_sim_slice(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..n {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = (na * nb).sqrt();
+    if denom <= 1e-12 { 0.0 } else { dot / denom }
+}
+
+/// Deterministic synthetic counterfactual instrument-isolation geometry smoke check on `MdvcIndex`.
+fn run_synthetic_clap_isolation_smoke() -> Value {
+    use crate::db::vector_sidecar::{MdvcBuilder, MdvcIndex, MDVC_DIM};
+
+    let dir = std::env::temp_dir().join(format!("music_deck_canary_clap_{}", uuid::Uuid::new_v4()));
+    let dir_str = dir.to_string_lossy().to_string();
+    if crate::paths::assert_writable(&dir_str).is_err() {
+        return json!({ "pass": false, "error": "temp dir not writable" });
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("clap_canary.bin");
+
+    // 4 orthogonal instrument subspaces (Vocals, Drums, Bass, Other) in 256-D
+    let mut bases = [[0.0f32; MDVC_DIM]; 4];
+    for inst in 0..4 {
+        let start = inst * 64;
+        for d in start..start + 64 {
+            bases[inst][d] = 1.0 / 8.0; // unit norm: 64 * (1/64) = 1.0
+        }
+    }
+    let norm = |v: &mut [f32; MDVC_DIM]| {
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+        for x in v.iter_mut() {
+            *x /= n;
+        }
+    };
+
+    // Build 3 variants per instrument: isolated (slot 3*k), full_mix (slot 3*k+1), ablated (slot 3*k+2)
+    let mut tracks: Vec<([u8; 16], Vec<[f32; MDVC_DIM]>)> = Vec::new();
+    for inst in 0..4usize {
+        for variant in 0..3usize {
+            let mut v = [0.0f32; MDVC_DIM];
+            for d in 0..MDVC_DIM {
+                let mut sum = 0.0f32;
+                for j in 0..4 {
+                    let w = match variant {
+                        0 => if j == inst { 1.0 } else { 0.05 }, // isolated target stem
+                        1 => if j == inst { 0.65 } else { 0.45 }, // full mix
+                        _ => if j == inst { 0.02 } else { 0.58 }, // counterfactual ablated (target removed)
+                    };
+                    sum += w * bases[j][d];
+                }
+                v[d] = sum;
+            }
+            norm(&mut v);
+            let mut id = [0u8; 16];
+            id[0] = (inst * 3 + variant) as u8;
+            tracks.push((id, vec![v]));
+        }
+    }
+
+    let mut top1_hits = 0usize;
+    let mut min_margin = f64::INFINITY;
+    if MdvcBuilder::build_to_file(&file_path, [0u8; 32], 4, &tracks).is_ok() {
+        if let Ok(idx) = MdvcIndex::open(&file_path) {
+            for inst in 0..4usize {
+                if let Ok(res) = idx.search(&bases[inst], 12, None, None, None) {
+                    let iso_slot = (inst * 3) as u32;
+                    let mix_slot = (inst * 3 + 1) as u32;
+                    let abl_slot = (inst * 3 + 2) as u32;
+                    if res.hits.first().map(|h| h.slot_id) == Some(iso_slot) {
+                        top1_hits += 1;
+                    }
+                    let s_iso = res.hits.iter().find(|h| h.slot_id == iso_slot).map(|h| h.score as f64).unwrap_or(-1.0);
+                    let s_mix = res.hits.iter().find(|h| h.slot_id == mix_slot).map(|h| h.score as f64).unwrap_or(-1.0);
+                    let s_abl = res.hits.iter().find(|h| h.slot_id == abl_slot).map(|h| h.score as f64).unwrap_or(1.0);
+                    if s_iso > s_mix && s_mix > s_abl {
+                        min_margin = min_margin.min(s_iso - s_abl);
+                    } else {
+                        min_margin = -1.0;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let pass = top1_hits == 4 && min_margin >= 0.20;
+    json!({
+        "pass": pass,
+        "top1_hits": top1_hits,
+        "instruments": 4,
+        "min_isolation_margin": if min_margin.is_finite() { (min_margin * 10000.0).round() / 10000.0 } else { -1.0 },
+    })
+}
+
+/// `music-deck --eval-canaries [--manifest <path>] [--clap-dir <dir>] [--smoke-synthetic]`
+///
+/// Evaluates the remaining two RFC-001 canaries:
+///   1. `unquantized_live_drummer_16bar_phase_track`
+///   2. `clap_counterfactual_instrument_isolation`
+/// Never fabricates holdout/real-CLAP passes when assets are unprovisioned.
+pub fn run_eval_canaries_report(args: &[String]) -> Value {
+    let manifest_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--manifest")
+        .map(|w| w[1].clone());
+    let clap_dir_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--clap-dir")
+        .map(|w| std::path::PathBuf::from(&w[1]))
+        .unwrap_or_else(|| std::path::PathBuf::from("eval/canaries/clap_counterfactual"));
+    let smoke_synthetic = args.iter().any(|a| a == "--smoke-synthetic");
+
+    // 1. Canary: unquantized_live_drummer_16bar_phase_track
+    let phase_smoke = if smoke_synthetic {
+        let (pcm, gt, bpm) = make_synthetic_unquantized_16bar_drummer(48_000);
+        let est = track_unquantized_phase(&pcm, 48_000, bpm);
+        let (f1, err_ms) = evaluate_beat_phase_f1(&est, &gt, 0.035);
+        Some(json!({
+            "pass": f1 >= 0.90 && err_ms <= 35.0,
+            "f1": (f1 * 10000.0).round() / 10000.0,
+            "mean_abs_err_ms": (err_ms * 100.0).round() / 100.0,
+            "beats_ref": gt.len(),
+            "beats_est": est.len(),
+        }))
+    } else {
+        None
+    };
+
+    let mut phase_pass = false;
+    let mut phase_status = "pending_holdout_v1".to_string();
+    let mut phase_tracks_evaluated = 0usize;
+    let mut phase_min_f1 = f64::INFINITY;
+    let mut phase_max_err_ms = 0.0f64;
+
+    if let Some(ref mf_str) = manifest_arg {
+        let mf_path = std::path::PathBuf::from(mf_str);
+        let mf_dir = mf_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if let Ok(raw) = std::fs::read_to_string(&mf_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let tracks = parsed
+                    .pointer("/required_assets/harmonic_phase_holdout/tracks")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut all_ok = !tracks.is_empty();
+                for trk in &tracks {
+                    let Some(audio_p) = trk.get("audio").and_then(Value::as_str) else {
+                        all_ok = false;
+                        continue;
+                    };
+                    let gt: Vec<f64> = trk
+                        .get("beats_sec")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                        .unwrap_or_default();
+                    if gt.is_empty() {
+                        all_ok = false;
+                        continue;
+                    }
+                    let nom_bpm = trk.get("nominal_bpm").and_then(Value::as_f64).unwrap_or(120.0);
+                    let abs_audio = {
+                        let p = std::path::PathBuf::from(audio_p);
+                        if p.is_absolute() { p } else { mf_dir.join(p) }
+                    };
+                    match decode_full_f32(&abs_audio) {
+                        Ok((pcm, ch, sr)) => {
+                            let ch = ch.max(1);
+                            let mono: Vec<f32> = pcm
+                                .chunks_exact(ch)
+                                .map(|fr| fr.iter().sum::<f32>() / ch as f32)
+                                .collect();
+                            let est = track_unquantized_phase(&mono, sr, nom_bpm);
+                            let (f1, err_ms) = evaluate_beat_phase_f1(&est, &gt, 0.035);
+                            phase_tracks_evaluated += 1;
+                            phase_min_f1 = phase_min_f1.min(f1);
+                            phase_max_err_ms = phase_max_err_ms.max(err_ms);
+                            if f1 < 0.90 || err_ms > 35.0 {
+                                all_ok = false;
+                            }
+                        }
+                        Err(_) => {
+                            all_ok = false;
+                        }
+                    }
+                }
+                if phase_tracks_evaluated > 0 {
+                    phase_status = "measured".to_string();
+                    phase_pass = all_ok;
+                }
+            }
+        }
+    }
+
+    // 2. Canary: clap_counterfactual_instrument_isolation
+    let clap_smoke = if smoke_synthetic {
+        Some(run_synthetic_clap_isolation_smoke())
+    } else {
+        None
+    };
+
+    let mut clap_pass = false;
+    let mut clap_status = "pending_clap_counterfactual_assets".to_string();
+    let mut clap_triplets_evaluated = 0usize;
+    let mut clap_min_margin = f64::INFINITY;
+
+    if clap_dir_arg.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&clap_dir_arg) {
+            let mut all_ok = true;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                let parse_vec = |k: &str| -> Option<Vec<f32>> {
+                    v.get(k)
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                };
+                if let (Some(q), Some(iso), Some(mix), Some(abl)) = (
+                    parse_vec("query_vec"),
+                    parse_vec("isolated_vec"),
+                    parse_vec("full_mix_vec"),
+                    parse_vec("ablated_vec"),
+                ) {
+                    let s_iso = cosine_sim_slice(&iso, &q);
+                    let s_mix = cosine_sim_slice(&mix, &q);
+                    let s_abl = cosine_sim_slice(&abl, &q);
+                    let margin = s_iso - s_abl;
+                    clap_triplets_evaluated += 1;
+                    clap_min_margin = clap_min_margin.min(margin);
+                    if !(s_iso > s_mix && s_mix > s_abl && margin >= 0.10) {
+                        all_ok = false;
+                    }
+                }
+            }
+            if clap_triplets_evaluated > 0 {
+                clap_status = "measured".to_string();
+                clap_pass = all_ok;
+            }
+        }
+    }
+
+    json!({
+        "status": if phase_pass && clap_pass { "ok" } else { "pending_assets" },
+        "canaries": {
+            "unquantized_live_drummer_16bar_phase_track": phase_pass,
+            "clap_counterfactual_instrument_isolation": clap_pass,
+        },
+        "unquantized_phase": {
+            "status": phase_status,
+            "pass": phase_pass,
+            "tracks_evaluated": phase_tracks_evaluated,
+            "min_f1": if phase_min_f1.is_finite() { json!((phase_min_f1 * 10000.0).round() / 10000.0) } else { Value::Null },
+            "max_mean_abs_err_ms": if phase_tracks_evaluated > 0 { json!((phase_max_err_ms * 100.0).round() / 100.0) } else { Value::Null },
+            "synthetic_smoke": phase_smoke,
+        },
+        "clap_counterfactual": {
+            "status": clap_status,
+            "pass": clap_pass,
+            "triplets_evaluated": clap_triplets_evaluated,
+            "min_margin": if clap_min_margin.is_finite() { json!((clap_min_margin * 10000.0).round() / 10000.0) } else { Value::Null },
+            "synthetic_smoke": clap_smoke,
+        },
+    })
+}
+
+pub fn run_eval_canaries(args: &[String]) -> i32 {
+    let report = run_eval_canaries_report(args);
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    0
+}
+
 #[cfg(test)]
 mod eval_stems_tests {
     use super::*;
@@ -2183,6 +2679,41 @@ mod eval_stems_tests {
         assert_eq!(report["status"].as_str(), Some("pending_holdout_v1"));
         assert!(report["shipped_streaming_4stem_min_sisdr_db"].is_null());
         assert_eq!(report["tracks_evaluated"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn unquantized_live_drummer_phase_tracker_tracks_16bar_drift_and_swing() {
+        let (pcm, gt, bpm) = make_synthetic_unquantized_16bar_drummer(48_000);
+        let est = track_unquantized_phase(&pcm, 48_000, bpm);
+        let (f1, mean_err_ms) = evaluate_beat_phase_f1(&est, &gt, 0.035);
+        assert!(f1 >= 0.95, "expected F1 >= 0.95 on 16-bar live drummer, got {f1} (est={}, gt={})", est.len(), gt.len());
+        assert!(mean_err_ms <= 20.0, "expected mean abs err <= 20 ms, got {mean_err_ms} ms");
+    }
+
+    #[test]
+    fn eval_canaries_empty_manifest_honestly_reports_pending_with_passing_smoke() {
+        let dir = std::env::temp_dir().join(format!("music_deck_eval_canaries_{}", uuid::Uuid::new_v4()));
+        let dir_str = dir.to_string_lossy().to_string();
+        crate::paths::assert_writable(&dir_str).expect("temp writable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mf = dir.join("empty_holdout.json");
+        std::fs::write(&mf, r#"{"required_assets":{"harmonic_phase_holdout":{"tracks":[]}}}"#).unwrap();
+
+        let args = vec![
+            "--eval-canaries".to_string(),
+            "--manifest".to_string(),
+            mf.to_string_lossy().to_string(),
+            "--clap-dir".to_string(),
+            dir.join("missing_clap").to_string_lossy().to_string(),
+            "--smoke-synthetic".to_string(),
+        ];
+        let report = run_eval_canaries_report(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report["canaries"]["unquantized_live_drummer_16bar_phase_track"].as_bool(), Some(false));
+        assert_eq!(report["canaries"]["clap_counterfactual_instrument_isolation"].as_bool(), Some(false));
+        assert_eq!(report["unquantized_phase"]["synthetic_smoke"]["pass"].as_bool(), Some(true));
+        assert_eq!(report["clap_counterfactual"]["synthetic_smoke"]["pass"].as_bool(), Some(true));
     }
 }
 

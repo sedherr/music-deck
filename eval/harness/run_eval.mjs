@@ -31,9 +31,12 @@ const outPath = getFlag("--out", `eval/runs/${runId}_scorecard.json`);
 const rtSecs = getFlag("--rt-secs", "2");
 const vectorSlots = getFlag("--vector-slots", "2048");
 const skipHwRt = hasFlag("--skip-hw-rt");
+const withGpuStems = hasFlag("--with-gpu-stems");
 const recordLedger = hasFlag("--record-ledger");
 const smokeSyntheticStems = hasFlag("--smoke-synthetic-stems");
+const smokeSyntheticCanaries = hasFlag("--smoke-synthetic-canaries") || smokeSyntheticStems;
 const stemBackendFlag = getFlag("--stem-backend", null);
+const clapDir = getFlag("--clap-dir", "eval/canaries/clap_counterfactual");
 
 const isWin = process.platform === "win32";
 const exeExt = isWin ? ".exe" : "";
@@ -65,6 +68,7 @@ function gitSha() {
 function runRustSystems() {
   const sysArgs = ["--eval-systems", "--rt-secs", String(rtSecs), "--vector-slots", String(vectorSlots)];
   if (skipHwRt) sysArgs.push("--skip-hw-rt");
+  if (withGpuStems) sysArgs.push("--with-gpu-stems");
   let stdout;
   try {
     if (fs.existsSync(releaseBin)) {
@@ -89,6 +93,29 @@ function runRustSystems() {
 
 function runRustEvalStems(stemArgs) {
   const fullArgs = ["--eval-stems-sisdr", ...stemArgs];
+  let stdout;
+  try {
+    if (fs.existsSync(releaseBin)) {
+      stdout = execFileSync(releaseBin, fullArgs, { cwd: root, encoding: "utf8" });
+    } else {
+      stdout = execFileSync(
+        "cargo",
+        ["run", "--release", "--manifest-path", "src-tauri/Cargo.toml", "--", ...fullArgs],
+        { cwd: root, encoding: "utf8" }
+      );
+    }
+  } catch (err) {
+    if (err && typeof err.stdout === "string" && err.stdout.trim().startsWith("{")) {
+      stdout = err.stdout;
+    } else {
+      throw err;
+    }
+  }
+  return JSON.parse(stdout);
+}
+
+function runRustEvalCanaries(canaryArgs) {
+  const fullArgs = ["--eval-canaries", ...canaryArgs];
   let stdout;
   try {
     if (fs.existsSync(releaseBin)) {
@@ -152,6 +179,9 @@ const stemEval = runRustEvalStems(["--manifest", manifestPath, "--backend", stem
 const stemSmoke = smokeSyntheticStems
   ? runRustEvalStems(["--smoke-synthetic", "--backend", stemBackend])
   : null;
+const canaryArgs = ["--manifest", manifestPath, "--clap-dir", clapDir];
+if (smokeSyntheticCanaries) canaryArgs.push("--smoke-synthetic");
+const canaryEval = runRustEvalCanaries(canaryArgs);
 const uiBench = benchUi150kScrollCommit(rust.metrics?.projection_150k_window_p99_ms ?? 999);
 
 // Estimate hot RSS: live harness RSS + projected 150k×24 MDVC hot RAM (230.4 MB) + SQLite/audio/WebView2 budget.
@@ -235,10 +265,10 @@ const faderCanaryOk =
   (stemSmoke ? Boolean(stemSmoke.fader_deflection_onnx_ok) : true);
 
 const canaries = {
-  clap_counterfactual_instrument_isolation: false,
+  clap_counterfactual_instrument_isolation: Boolean(canaryEval.canaries?.clap_counterfactual_instrument_isolation),
   tauri_50k_selection_binary_ipc_burst: Boolean(rust.canaries?.tauri_50k_selection_binary_ipc_burst),
   fader_deflection_0_to_minus0_1db_click_and_comb: faderCanaryOk,
-  unquantized_live_drummer_16bar_phase_track: false,
+  unquantized_live_drummer_16bar_phase_track: Boolean(canaryEval.canaries?.unquantized_live_drummer_16bar_phase_track),
 };
 
 const guardrailsAllPassed = Object.values(guardrails).every(Boolean);
@@ -278,6 +308,7 @@ const scorecard = {
     rust_systems: rust.metrics,
     stem_sisdr_eval: stemEval,
     ...(stemSmoke ? { stem_onnx_smoke: stemSmoke } : {}),
+    canary_eval: canaryEval,
     ui_150k_scroll_commit: uiBench,
     hot_ram_rss_mb: {
       harness_rss_mb: Number(rssMb.toFixed(2)),

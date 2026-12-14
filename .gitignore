@@ -7,3 +7,6 @@ src-tauri/gen/
 
 # Local smoke-test scripts (docs/smoke-test-plan.md)
 .smoke/
+
+# Private sealed holdout audio assets (RFC-001 M1/M4 — never commit WAVs/MoisesDB)
+eval/holdout_v1_data/
