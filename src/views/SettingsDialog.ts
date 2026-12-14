@@ -8,6 +8,7 @@ import {
   type AppConfig,
   type ApprovedMovePair,
   type AudioDeviceInfo,
+  type CudaRuntimeStatus,
   type Diagnostics,
   type LocalSidecarStatus,
   type MovePreviewItem,
@@ -81,6 +82,8 @@ export class SettingsController {
   private lastDiag: Diagnostics | null = null;
   private devices: AudioDeviceInfo[] = [];
   private stemStats: StemCacheStats | null = null;
+  private cudaRuntime: CudaRuntimeStatus | null = null;
+  private confirmingCudaRemove = false;
   private confirmingStemClear = false;
   private confirmingTasteReset = false;
   private aiReadiness: AiReadiness | null = null;
@@ -304,6 +307,36 @@ export class SettingsController {
     store.sub("update", () => {
       if (this.dialog.open && this.activeTab === "diag") this.renderBody();
     });
+    store.sub("cuda-runtime", () => {
+      const p = store.cudaRuntimeProgress;
+      if (p && (p.stage === "ready" || p.stage === "cancelled" || p.stage === "error")) {
+        void api.getCudaRuntimeStatus().then((st) => {
+          this.cudaRuntime = st;
+          if (this.dialog.open && this.activeTab === "audio") this.renderBody();
+        }).catch(() => {});
+      } else if (this.dialog.open && this.activeTab === "audio") {
+        this.updateCudaProgressUi();
+      }
+    });
+  }
+
+  private updateCudaProgressUi() {
+    const p = store.cudaRuntimeProgress;
+    if (!p) return;
+    const statusEl = this.dialog.querySelector<HTMLElement>("#set-cuda-status-text");
+    const barFill = this.dialog.querySelector<HTMLElement>("#set-cuda-bar-fill");
+    const progEl = this.dialog.querySelector<HTMLElement>("#set-cuda-progress-text");
+    if (!statusEl || !barFill || !progEl) {
+      // Transitioned into downloading state (progress bar not yet rendered): re-render once.
+      this.renderBody();
+      return;
+    }
+    const pct = p.total_bytes > 0 ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100)) : 0;
+    const verb =
+      p.stage === "verifying" ? "Verifying SHA-256" : p.stage === "extracting" ? "Extracting DLLs" : "Downloading";
+    statusEl.textContent = `${verb} ${p.component_index}/${p.component_count} · ${p.component_name}`;
+    barFill.style.width = `${pct}%`;
+    progEl.textContent = `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.total_bytes)} (${pct}%)`;
   }
 
   private isMoveProgressActive(prog: MoveProgress | null): boolean {
@@ -552,7 +585,7 @@ export class SettingsController {
     const resolved = normalizeTab(tab);
     if (resolved === "audio") {
       try {
-        const [devs, st, sidecar, taste] = await Promise.all([
+        const [devs, st, sidecar, taste, cudaSt] = await Promise.all([
           api.listAudioDevices().catch((e) => {
             toast(`Could not list audio devices: ${e}`, "error");
             return this.devices;
@@ -560,11 +593,13 @@ export class SettingsController {
           api.getStemCacheStats().catch(() => null),
           api.localSidecarStatus().catch(() => null),
           api.getTasteHeadStatus().catch(() => null),
+          api.getCudaRuntimeStatus().catch(() => null),
         ]);
         this.devices = devs;
         this.stemStats = st;
         this.localSidecar = sidecar;
         this.tasteHead = taste;
+        this.cudaRuntime = cudaSt;
         if (this.dialog.open && this.activeTab === "audio") this.renderBody();
       } catch {
         /* ignore */
@@ -736,6 +771,46 @@ export class SettingsController {
           ? "ok"
           : "muted";
 
+    const cr = this.cudaRuntime;
+    const crProg = store.cudaRuntimeProgress;
+    const crDownloading = Boolean(
+      cr?.downloading ||
+        (crProg && (crProg.stage === "downloading" || crProg.stage === "verifying" || crProg.stage === "extracting")),
+    );
+    const crPct =
+      crProg && crProg.total_bytes > 0
+        ? Math.min(100, Math.round((crProg.downloaded_bytes / crProg.total_bytes) * 100))
+        : 0;
+    const crEnabled = Boolean(cfg?.stem_gpu_cuda_enabled ?? cr?.enabled);
+    const crTone: "ok" | "warn" | "err" | "muted" = !cr
+      ? "muted"
+      : crDownloading
+        ? "warn"
+        : cr.restart_required
+          ? "warn"
+          : cr.installed && crEnabled
+            ? "ok"
+            : cr.last_error
+              ? "err"
+              : "muted";
+    const crStatusText = !cr
+      ? "Checking…"
+      : !cr.supported_platform
+        ? "Windows x64 only (using CPU stems)"
+        : crDownloading
+          ? crProg
+            ? `${crProg.stage === "verifying" ? "Verifying SHA-256" : crProg.stage === "extracting" ? "Extracting DLLs" : "Downloading"} ${crProg.component_index}/${crProg.component_count} · ${crProg.component_name}`
+            : "Downloading CUDA runtime…"
+          : cr.restart_required
+            ? "Installed · restart music-deck to switch active stem engine to CUDA"
+            : cr.installed
+              ? crEnabled
+                ? `Ready (${cr.active_provider ?? "CUDA"} · ${fmtBytes(cr.installed_bytes)} on disk)`
+                : `Installed (${fmtBytes(cr.installed_bytes)} on disk · disabled, using CPU)`
+              : cr.nvidia_gpu_name
+                ? "Not installed (using CPU stems)"
+                : "No NVIDIA GPU detected (using CPU stems)";
+
     body.innerHTML = `
       <div class="settings-section">
         <h3>Audio Output</h3>
@@ -836,6 +911,55 @@ export class SettingsController {
       </div>
 
       <div class="settings-section">
+        <h3>GPU Stem Acceleration (NVIDIA CUDA)</h3>
+        <div class="settings-info-card">
+          <div class="settings-hint settings-hint-top">Opt-in NVIDIA CUDA 12 + cuDNN 9 runtime for real-time HTDemucs live stems. Falls back cleanly to CPU if unavailable.</div>
+          <div class="settings-kv-row">
+            <span class="muted">NVIDIA GPU</span>
+            <span class="settings-kv-val">${esc(cr ? (cr.nvidia_gpu_name ?? "None detected") : "Checking…")}</span>
+          </div>
+          <div class="settings-kv-row">
+            <span class="muted">Runtime Status</span>
+            <span class="settings-kv-val">${statusDot(crTone)}<span id="set-cuda-status-text">${esc(crStatusText)}</span></span>
+          </div>
+          ${
+            crDownloading
+              ? `<div class="settings-bar"><div class="settings-bar-fill" id="set-cuda-bar-fill" style="width:${crPct}%"></div></div>
+                 <div class="settings-kv-row">
+                   <span class="muted">Progress</span>
+                   <span class="settings-kv-val" id="set-cuda-progress-text">${crProg ? `${fmtBytes(crProg.downloaded_bytes)} / ${fmtBytes(crProg.total_bytes)} (${crPct}%)` : "Starting…"}</span>
+                 </div>
+                 <div class="settings-row">
+                   <button type="button" class="settings-btn" id="set-cuda-cancel">Cancel Download</button>
+                 </div>`
+              : cr?.supported_platform
+                ? cr.installed
+                  ? `<label class="settings-toggle-card" style="margin-top:8px">
+                       <div>
+                         <div class="settings-card-title">Use NVIDIA CUDA for live stems</div>
+                         <div class="settings-hint">Loads pinned ONNX Runtime GPU + CUDA 12 / cuDNN 9 DLLs from local app data.</div>
+                       </div>
+                       <input type="checkbox" id="set-cuda-enabled" ${crEnabled ? "checked" : ""} />
+                     </label>
+                     <div class="settings-row" style="margin-top:8px">
+                       ${
+                         this.confirmingCudaRemove
+                           ? `<button type="button" class="settings-btn danger" id="set-cuda-remove-confirm">Confirm Remove (${fmtBytes(cr.installed_bytes)})</button>
+                              <button type="button" class="settings-btn" id="set-cuda-remove-cancel">Cancel</button>`
+                           : `<button type="button" class="settings-btn" id="set-cuda-remove">Remove Runtime</button>`
+                       }
+                     </div>`
+                  : `<div class="settings-row">
+                       <button type="button" class="settings-btn" id="set-cuda-install"${!cr.nvidia_gpu_name ? " disabled" : ""}>Download &amp; Enable (~1.9 GB)</button>
+                     </div>`
+                : ""
+          }
+          ${cr?.last_error ? `<div class="settings-hint" style="color:var(--danger,#e06c75)">${esc(cr.last_error)}</div>` : ""}
+          ${cr?.install_dir ? `<div class="settings-hint">${esc(cr.install_dir)} · ${esc(cr.pack_version)} · SHA-256 verified</div>` : ""}
+        </div>
+      </div>
+
+      <div class="settings-section">
         <h3>Saved Stems (Optional)</h3>
         <div class="settings-info-card">
           <div class="settings-hint settings-hint-top">Saves separated instrument tracks (Vocals, Drums, Bass, Other) only when you export or pre-split songs. Live Stem Strip (S) playback runs in memory and uses 0 MB on disk.</div>
@@ -932,6 +1056,56 @@ export class SettingsController {
         this.renderBody();
       } catch (e) {
         toast(`Could not reset taste profile: ${e}`, "error");
+      }
+    });
+
+    body.querySelector("#set-cuda-install")?.addEventListener("click", async () => {
+      try {
+        toast("Downloading NVIDIA CUDA stem runtime (~1.9 GB)…");
+        this.cudaRuntime = await api.installCudaRuntime();
+        const saved = await this.saveConfigPatch({ stem_gpu_cuda_enabled: true });
+        toast(saved ? "NVIDIA CUDA stem runtime installed and enabled" : "CUDA runtime installed, but saving preference failed", saved ? undefined : "error");
+        this.renderBody();
+      } catch (e) {
+        this.cudaRuntime = await api.getCudaRuntimeStatus().catch(() => this.cudaRuntime);
+        toast(`CUDA runtime install: ${e}`, "error");
+        this.renderBody();
+      }
+    });
+    body.querySelector("#set-cuda-cancel")?.addEventListener("click", async () => {
+      try {
+        await api.cancelCudaRuntimeInstall();
+        toast("Cancelling CUDA runtime download…");
+      } catch (e) {
+        toast(`Could not cancel download: ${e}`, "error");
+      }
+    });
+    body.querySelector<HTMLInputElement>("#set-cuda-enabled")?.addEventListener("change", async (e) => {
+      const enabled = (e.target as HTMLInputElement).checked;
+      const ok = await this.saveConfigPatch({ stem_gpu_cuda_enabled: enabled });
+      if (ok) {
+        this.cudaRuntime = await api.getCudaRuntimeStatus().catch(() => this.cudaRuntime);
+        toast(enabled ? "NVIDIA CUDA stems enabled" : "Switched live stems to CPU");
+        this.renderBody();
+      }
+    });
+    body.querySelector("#set-cuda-remove")?.addEventListener("click", () => {
+      this.confirmingCudaRemove = true;
+      this.renderBody();
+    });
+    body.querySelector("#set-cuda-remove-cancel")?.addEventListener("click", () => {
+      this.confirmingCudaRemove = false;
+      this.renderBody();
+    });
+    body.querySelector("#set-cuda-remove-confirm")?.addEventListener("click", async () => {
+      try {
+        this.confirmingCudaRemove = false;
+        this.cudaRuntime = await api.removeCudaRuntime();
+        await this.saveConfigPatch({ stem_gpu_cuda_enabled: false });
+        toast("NVIDIA CUDA stem runtime removed");
+        this.renderBody();
+      } catch (e) {
+        toast(`Could not remove CUDA runtime: ${e}`, "error");
       }
     });
 

@@ -8,6 +8,7 @@ import {
   type CoreEnrichStatus,
   type CoreStatus,
   type CoreSyncStatus,
+  type CudaRuntimeProgress,
   type EngineStatus,
   type MoveProgress,
   type RadioStatePayload,
@@ -60,7 +61,8 @@ export type StoreEvent =
   | "scan"
   | "move-progress"
   | "incoming"
-  | "update";
+  | "update"
+  | "cuda-runtime";
 
 class Store extends EventTarget {
   tracks: Track[] = [];
@@ -102,6 +104,7 @@ class Store extends EventTarget {
   updateInfo: UpdateInfo | null = null;
   updateProgress: UpdateProgressEvent | null = null;
   updateInstalling = false;
+  cudaRuntimeProgress: CudaRuntimeProgress | null = null;
   /** Tracks currently visible (sorted/filtered) in the library table — used as the play queue. */
   visibleIds: string[] = [];
   /** Human-readable description of the active Library filter (null when showing All Tracks). */
@@ -779,6 +782,10 @@ export function initStoreEvents(): void {
   on("update-progress", (p) => {
     store.updateProgress = p;
     store.emit("update");
+  });
+  on("cuda-runtime://progress", (p) => {
+    store.cudaRuntimeProgress = p;
+    store.emit("cuda-runtime");
   });
   on("audio://status", (s) => {
     store.status = s;

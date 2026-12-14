@@ -403,6 +403,7 @@ mod library_playlists_config {
         c.core_tailscale_ip = Some("100.64.0.1".into());
         c.stems_root = Some(r"D:\Stems".into());
         c.stem_cache_cap_gb = 20;
+        c.stem_gpu_cuda_enabled = true;
         c.packs_root = Some(r"D:\Packs".into());
         c.ableton_path = Some(r"C:\Ableton\Live.exe".into());
         c.global_hotkeys.insert("radio".into(), "Ctrl+Alt+R".into());
@@ -1950,6 +1951,77 @@ mod projection_ipc {
                         ],
                         unheard: true,
                         delta_camelot: Some(0),
+                    },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn cuda_runtime_types() {
+        use crate::audio::cuda_runtime::{CudaRuntimeProgress, CudaRuntimeStatus, CUDA_PACK_VERSION};
+        assert_output(
+            "cuda_runtime_status",
+            vec![
+                (
+                    "min",
+                    CudaRuntimeStatus {
+                        supported_platform: false,
+                        nvidia_gpu_name: None,
+                        installed: false,
+                        enabled: false,
+                        active_provider: None,
+                        restart_required: false,
+                        installed_bytes: 0,
+                        pack_version: CUDA_PACK_VERSION.into(),
+                        install_dir: "".into(),
+                        downloading: false,
+                        last_error: None,
+                    },
+                ),
+                (
+                    "full",
+                    CudaRuntimeStatus {
+                        supported_platform: true,
+                        nvidia_gpu_name: Some("NVIDIA GeForce RTX 4090".into()),
+                        installed: true,
+                        enabled: true,
+                        active_provider: Some("CUDA".into()),
+                        restart_required: false,
+                        installed_bytes: 2_100_000_000,
+                        pack_version: CUDA_PACK_VERSION.into(),
+                        install_dir: r"C:\Users\dev\AppData\Local\music-deck\runtime\cuda".into(),
+                        downloading: false,
+                        last_error: Some("fallback note".into()),
+                    },
+                ),
+            ],
+        );
+        assert_output(
+            "cuda_runtime_progress",
+            vec![
+                (
+                    "min",
+                    CudaRuntimeProgress {
+                        stage: "downloading".into(),
+                        component_index: 1,
+                        component_count: 7,
+                        component_name: "onnxruntime-win-x64-gpu_cuda12-1.32.0".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 2_000_000_000,
+                        message: None,
+                    },
+                ),
+                (
+                    "full",
+                    CudaRuntimeProgress {
+                        stage: "ready".into(),
+                        component_index: 7,
+                        component_count: 7,
+                        component_name: CUDA_PACK_VERSION.into(),
+                        downloaded_bytes: 2_000_000_000,
+                        total_bytes: 2_000_000_000,
+                        message: Some("NVIDIA CUDA stem runtime installed".into()),
                     },
                 ),
             ],

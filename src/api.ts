@@ -22,6 +22,8 @@ import type { AudioDeviceInfo } from "./bindings/AudioDeviceInfo";
 import type { BulkSelectionSummary } from "./bindings/BulkSelectionSummary";
 import type { CatalogMode } from "./bindings/CatalogMode";
 import type { CoreStatus } from "./bindings/CoreStatus";
+import type { CudaRuntimeProgress } from "./bindings/CudaRuntimeProgress";
+import type { CudaRuntimeStatus } from "./bindings/CudaRuntimeStatus";
 import type { Diagnostics as DiagnosticsWire } from "./bindings/Diagnostics";
 import type { EngineStatus } from "./bindings/EngineStatus";
 import type { HybridTrackHit } from "./bindings/HybridTrackHit";
@@ -105,6 +107,8 @@ export type {
   BulkSelectionSummary,
   CatalogMode,
   CoreStatus,
+  CudaRuntimeProgress,
+  CudaRuntimeStatus,
   EngineStatus,
   HybridTrackHit,
   IncomingScanResult,
@@ -452,6 +456,10 @@ export const api = {
   generateCoreToken: () => backend.call("generate_core_token"),
   checkForUpdates: () => backend.call("check_for_updates"),
   installUpdate: () => backend.call("install_update"),
+  getCudaRuntimeStatus: () => backend.call("get_cuda_runtime_status"),
+  installCudaRuntime: () => backend.call("install_cuda_runtime"),
+  cancelCudaRuntimeInstall: () => backend.call("cancel_cuda_runtime_install"),
+  removeCudaRuntime: () => backend.call("remove_cuda_runtime"),
   getTasteProfile: () => backend.call("get_taste_profile"),
   scoutSnapshot: () => backend.call("scout_snapshot"),
   scoutRefresh: (chaos = 0.5, reroll = false) => backend.call("scout_refresh", { chaos, reroll }),

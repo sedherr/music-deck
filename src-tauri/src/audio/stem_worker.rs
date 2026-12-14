@@ -26,7 +26,7 @@ use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
+use super::cuda_runtime;
 use super::dsp_crossfade::STEM_COUNT;
 use super::stem_cache::{self, StemCacheReader, StemCacheWriter, StemTrackKey};
 
@@ -63,17 +64,35 @@ const HTDEMUCS_TO_DECK_STEM: [usize; STEM_COUNT] = [3, 0, 1, 2];
 
 const INV_I32_FULL_SCALE: f32 = 1.0 / 2_147_483_648.0;
 
-static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+static ORT_ENV: Mutex<Option<(ort::environment::Environment, bool)>> = Mutex::new(None);
 
-fn ort_environment() -> Result<ort::environment::Environment, String> {
-    ORT_ENV
-        .get_or_init(|| {
-            ort::init()
-                .with_name("music-deck-stems")
-                .build()
-                .map_err(|e| format!("ort::init failed: {e}"))
-        })
-        .clone()
+fn ort_environment() -> Result<(ort::environment::Environment, bool), String> {
+    let mut guard = ORT_ENV
+        .lock()
+        .map_err(|_| "ORT_ENV mutex poisoned".to_string())?;
+    if let Some(cached) = guard.as_ref() {
+        return Ok(cached.clone());
+    }
+    let Some((dll_path, has_cuda)) = cuda_runtime::resolve_ort_dylib_path() else {
+        return Err(
+            "ONNX Runtime dynamic library not installed (enable GPU Stem Acceleration in Settings or place onnxruntime.dll next to the executable)"
+                .to_string(),
+        );
+    };
+    if let Some(parent) = dll_path.parent() {
+        if let Err(e) = cuda_runtime::register_dll_directory(parent) {
+            eprintln!("[stem-worker] warning: {e}");
+        }
+    }
+    let builder = ort::init_from(&dll_path)
+        .map_err(|e| format!("ort::init_from({}) failed: {e}", dll_path.display()))?;
+    let env = builder
+        .with_name("music-deck-stems")
+        .build()
+        .map_err(|e| format!("ort::init failed: {e}"))?;
+    cuda_runtime::record_ort_dylib_loaded(has_cuda);
+    *guard = Some((env.clone(), has_cuda));
+    Ok((env, has_cuda))
 }
 
 /// Resolves the local HTDemucs FP16 ONNX checkpoint path if available.
@@ -233,7 +252,16 @@ trait ChunkStemSeparator {
     fn separate_chunk(&mut self, mix_44k_planar: &[f32], raw_out: &mut Vec<f32>) -> Result<(), String>;
 }
 
-/// ONNX Runtime session wrapping `htdemucs_fp16weights.onnx` with DirectML (Windows) + CPU fallback.
+/// Execution provider preference for `OnnxHtDemucsSession::load_with_ep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StemEpPreference {
+    Auto,
+    Cuda,
+    #[allow(dead_code)]
+    Cpu,
+}
+
+/// ONNX Runtime session wrapping `htdemucs_fp16weights.onnx` with NVIDIA CUDA + CPU fallback.
 pub struct OnnxHtDemucsSession {
     session: ort::session::Session,
     pub provider_label: &'static str,
@@ -241,30 +269,57 @@ pub struct OnnxHtDemucsSession {
 
 impl OnnxHtDemucsSession {
     pub fn load(model_path: &Path) -> Result<Self, String> {
-        let env = ort_environment()?;
-        #[cfg(all(target_os = "windows", feature = "ort-directml"))]
-        {
-            let ep_pref = std::env::var("MUSIC_DECK_STEM_EP")
-                .unwrap_or_else(|_| "cpu".to_string())
-                .to_ascii_lowercase();
-            if ep_pref == "dml" || ep_pref == "directml" {
-                let try_dml = || -> ort::Result<ort::session::Session> {
-                    let dml = ort::ep::DirectML::default()
-                        .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
-                        .build();
-                    let mut builder = ort::session::Session::builder(&env)?;
-                    builder = builder
-                        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)?
-                        .with_memory_pattern(false)?
-                        .with_parallel_execution(false)?
-                        .with_execution_providers([dml])?;
-                    builder.commit_from_file(model_path)
-                };
-                if let Ok(session) = try_dml() {
+        Self::load_with_ep(model_path, StemEpPreference::Auto)
+    }
+
+    pub fn load_with_ep(model_path: &Path, ep_pref: StemEpPreference) -> Result<Self, String> {
+        let (env, has_cuda_dylib) = ort_environment()?;
+        let want_cuda = match ep_pref {
+            StemEpPreference::Cuda => true,
+            StemEpPreference::Cpu => false,
+            StemEpPreference::Auto => {
+                if let Ok(raw) = std::env::var("MUSIC_DECK_STEM_EP") {
+                    let v = raw.trim().to_ascii_lowercase();
+                    if v == "cuda" || v == "gpu" {
+                        true
+                    } else if v == "cpu" {
+                        false
+                    } else {
+                        crate::config::get().stem_gpu_cuda_enabled
+                    }
+                } else {
+                    crate::config::get().stem_gpu_cuda_enabled
+                }
+            }
+        };
+
+        if want_cuda && has_cuda_dylib {
+            let try_cuda = || -> ort::Result<ort::session::Session> {
+                let cuda = ort::ep::CUDA::default()
+                    .with_device_id(0)
+                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                    .build()
+                    .error_on_failure();
+                let mut builder = ort::session::Session::builder(&env)?;
+                builder = builder
+                    .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
+                    .with_execution_providers([cuda])?;
+                builder.commit_from_file(model_path)
+            };
+            match try_cuda() {
+                Ok(session) => {
+                    cuda_runtime::record_active_provider("CUDA");
+                    cuda_runtime::record_last_error(None);
                     return Ok(Self {
                         session,
-                        provider_label: "DirectML",
+                        provider_label: "CUDA",
                     });
+                }
+                Err(err) => {
+                    let msg = format!("CUDA EP unavailable ({err}); falling back to CPU");
+                    eprintln!("[stem-worker] {msg}");
+                    cuda_runtime::record_last_error(Some(msg));
                 }
             }
         }
@@ -281,6 +336,7 @@ impl OnnxHtDemucsSession {
         };
         let session = load_cpu()
             .map_err(|e| format!("failed to load ONNX stem model {}: {e}", model_path.display()))?;
+        cuda_runtime::record_active_provider("CPU");
         Ok(Self {
             session,
             provider_label: "CPU",
@@ -1465,7 +1521,7 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             }
 
             if j.processor.is_none() {
-                if !onnx_load_attempted {
+                if !onnx_load_attempted || (onnx_session.is_none() && cuda_runtime::resolve_ort_dylib_path().is_some()) {
                     onnx_load_attempted = true;
                     if let Some(mp) = model_path.as_deref() {
                         match OnnxHtDemucsSession::load(mp) {
@@ -2100,6 +2156,10 @@ mod tests {
             eprintln!("[skip] no local HTDemucs ONNX model found");
             return;
         };
+        if cuda_runtime::resolve_ort_dylib_path().is_none() {
+            eprintln!("[skip] no local onnxruntime dynamic library installed");
+            return;
+        }
         let t0 = std::time::Instant::now();
         let mut sess = OnnxHtDemucsSession::load(&model_path).expect("load HTDemucs ONNX");
         let load_ms = t0.elapsed().as_millis();

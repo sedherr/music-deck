@@ -24,6 +24,7 @@
       "onboarding_completed": false,
       "packs_root": null,
       "stem_cache_cap_gb": 2,
+      "stem_gpu_cuda_enabled": false,
       "stems_root": null,
       "version": 1
     },
@@ -60,6 +61,7 @@
       "onboarding_completed": true,
       "packs_root": "D:\\Packs",
       "stem_cache_cap_gb": 20,
+      "stem_gpu_cuda_enabled": true,
       "stems_root": "D:\\Stems",
       "version": 1
     },
@@ -93,6 +95,7 @@
       "onboarding_completed": true,
       "packs_root": "D:\\Packs",
       "stem_cache_cap_gb": 20,
+      "stem_gpu_cuda_enabled": true,
       "stems_root": "D:\\Stems",
       "version": 1
     }
@@ -124,6 +127,7 @@
       "onboarding_completed": true,
       "packs_root": null,
       "stem_cache_cap_gb": 2,
+      "stem_gpu_cuda_enabled": false,
       "stems_root": null,
       "version": 1
     },
@@ -159,6 +163,7 @@
       "onboarding_completed": false,
       "packs_root": null,
       "stem_cache_cap_gb": 2,
+      "stem_gpu_cuda_enabled": false,
       "stems_root": null,
       "version": 1
     },

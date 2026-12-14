@@ -1,5 +1,6 @@
 #[cfg(not(windows))]
 pub mod cpal_out;
+pub mod cuda_runtime;
 pub mod decode_worker;
 pub mod decoder;
 pub mod dsp_crossfade;

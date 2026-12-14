@@ -29,7 +29,7 @@ symphonia = { version = "0.5", features = ["all"] }
 rtrb = "0.3"
 rustfft = "6"
 biquad = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
@@ -48,12 +48,12 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 roaring = "0.10"
 half = "2"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "api-31"] }
 
 [features]
 default = []
-# Opt-in DirectML GPU EP on Windows (copies DirectML.dll; keep off by default for zero-DLL static CPU ORT).
-ort-directml = ["ort/directml", "ort/copy-dylibs"]
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"
@@ -70,6 +70,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

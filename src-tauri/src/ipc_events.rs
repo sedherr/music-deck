@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::Emitter;
 
+use crate::audio::cuda_runtime::CudaRuntimeProgress;
 use crate::audio::engine::EngineStatus;
 use crate::audio::radio::RadioStatePayload;
 use crate::commands::{
@@ -72,6 +73,7 @@ pub const CORE_SYNC: Channel<Value> = Channel::new("core://sync");
 pub const CORE_STATUS: Channel<CoreStatus> = Channel::new("core://status");
 pub const CORE_ERROR: Channel<str> = Channel::new("core://error");
 pub const UPDATE_PROGRESS: Channel<UpdateProgressEvent> = Channel::new("update-progress");
+pub const CUDA_RUNTIME_PROGRESS: Channel<CudaRuntimeProgress> = Channel::new("cuda-runtime://progress");
 pub const INDEXER_PROGRESS: Channel<ScanProgress> = Channel::new("indexer://progress");
 pub const LIBRARY_UPDATED: Channel<ScanProgress> = Channel::new("library://updated");
 pub const SCOUT_PROGRESS: Channel<ScoutProgress> = Channel::new("scout://progress");

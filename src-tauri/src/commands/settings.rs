@@ -509,3 +509,34 @@ pub async fn install_update(app: AppHandle) -> R<()> {
 
     app.restart();
 }
+
+#[tauri::command]
+pub async fn get_cuda_runtime_status() -> R<crate::audio::cuda_runtime::CudaRuntimeStatus> {
+    let gpu = tokio::task::spawn_blocking(crate::audio::cuda_runtime::detect_nvidia_gpu_name)
+        .await
+        .ok()
+        .flatten();
+    Ok(crate::audio::cuda_runtime::status_snapshot(gpu))
+}
+
+#[tauri::command]
+pub async fn install_cuda_runtime(app: AppHandle) -> R<crate::audio::cuda_runtime::CudaRuntimeStatus> {
+    let app_cb = app.clone();
+    crate::audio::cuda_runtime::install_cuda_runtime_with_progress(move |prog| {
+        app_cb.emit_event(crate::ipc_events::CUDA_RUNTIME_PROGRESS, &prog);
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_cuda_runtime_install() -> R<()> {
+    crate::audio::cuda_runtime::request_cancel();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_cuda_runtime() -> R<crate::audio::cuda_runtime::CudaRuntimeStatus> {
+    tokio::task::spawn_blocking(crate::audio::cuda_runtime::remove_cuda_runtime)
+        .await
+        .map_err(|e| format!("remove CUDA runtime join: {e}"))?
+}

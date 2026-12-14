@@ -564,6 +564,7 @@ export function createPreviewBackend(): Backend {
     core_tailscale_ip: null,
     stems_root: "D:\\Music_Stems",
     stem_cache_cap_gb: 2,
+    stem_gpu_cuda_enabled: false,
     packs_root: "D:\\Ableton_Roulette_Packs",
     ableton_path: null,
     global_hotkeys: { previous: "F9", toggle: "F10", next: "F11" },
@@ -1237,6 +1238,39 @@ export function createPreviewBackend(): Backend {
     }),
     install_update: (): void => {
       throw "In-app updates are only available in the desktop app";
+    },
+    get_cuda_runtime_status: () => ({
+      supported_platform: true,
+      nvidia_gpu_name: "Preview GPU",
+      installed: false,
+      enabled: Boolean(appConfig.stem_gpu_cuda_enabled),
+      active_provider: null,
+      restart_required: false,
+      installed_bytes: 0,
+      pack_version: "ort-1.32.0-cu12-cudnn9",
+      install_dir: "C:\\Users\\demo\\AppData\\Local\\music-deck\\runtime\\cuda",
+      downloading: false,
+      last_error: null,
+    }),
+    install_cuda_runtime: () => {
+      throw "CUDA runtime download is only available in the desktop app";
+    },
+    cancel_cuda_runtime_install: () => undefined,
+    remove_cuda_runtime: () => {
+      appConfig.stem_gpu_cuda_enabled = false;
+      return {
+        supported_platform: true,
+        nvidia_gpu_name: "Preview GPU",
+        installed: false,
+        enabled: false,
+        active_provider: null,
+        restart_required: false,
+        installed_bytes: 0,
+        pack_version: "ort-1.32.0-cu12-cudnn9",
+        install_dir: "C:\\Users\\demo\\AppData\\Local\\music-deck\\runtime\\cuda",
+        downloading: false,
+        last_error: null,
+      };
     },
     get_taste_profile: (): TasteProfile => ({
       top_artists: [],

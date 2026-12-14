@@ -21,6 +21,8 @@ import type { AudioDeviceInfo } from "./bindings/AudioDeviceInfo";
 import type { AudioPositionEvent } from "./bindings/AudioPositionEvent";
 import type { BulkSelectionSummary } from "./bindings/BulkSelectionSummary";
 import type { CoreStatus } from "./bindings/CoreStatus";
+import type { CudaRuntimeProgress } from "./bindings/CudaRuntimeProgress";
+import type { CudaRuntimeStatus } from "./bindings/CudaRuntimeStatus";
 import type { EngineStatus } from "./bindings/EngineStatus";
 import type { HybridTrackHit } from "./bindings/HybridTrackHit";
 import type { IncomingScanResult } from "./bindings/IncomingScanResult";
@@ -153,6 +155,10 @@ export interface Commands {
   generate_core_token: { args: {}; ret: string };
   check_for_updates: { args: {}; ret: UpdateInfo };
   install_update: { args: {}; ret: void };
+  get_cuda_runtime_status: { args: {}; ret: CudaRuntimeStatus };
+  install_cuda_runtime: { args: {}; ret: CudaRuntimeStatus };
+  cancel_cuda_runtime_install: { args: {}; ret: void };
+  remove_cuda_runtime: { args: {}; ret: CudaRuntimeStatus };
   get_taste_profile: { args: {}; ret: TasteProfile };
   scout_snapshot: { args: {}; ret: ScoutSnapshot };
   scout_refresh: { args: { chaos?: number | null; reroll?: boolean | null }; ret: ScoutSnapshot };
@@ -203,6 +209,7 @@ export interface EventMap {
   "core://status": CoreStatus;
   "core://error": string;
   "update-progress": UpdateProgressEvent;
+  "cuda-runtime://progress": CudaRuntimeProgress;
   "indexer://progress": ScanProgress;
   "library://updated": ScanProgress;
   "scout://progress": ScoutProgress;

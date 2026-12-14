@@ -64,6 +64,8 @@ pub struct AppConfig {
     pub stems_root: Option<String>,
     #[serde(default = "default_stem_cache_cap_gb")]
     pub stem_cache_cap_gb: u32,
+    #[serde(default)]
+    pub stem_gpu_cuda_enabled: bool,
     pub packs_root: Option<String>,
     pub ableton_path: Option<String>,
     pub global_hotkeys: HashMap<String, String>,
@@ -90,6 +92,7 @@ impl Default for AppConfig {
             core_tailscale_ip: None,
             stems_root: None,
             stem_cache_cap_gb: DEFAULT_STEM_CACHE_CAP_GB,
+            stem_gpu_cuda_enabled: false,
             packs_root: None,
             ableton_path: None,
             global_hotkeys: default_global_hotkeys(),

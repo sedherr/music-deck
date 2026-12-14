@@ -1,0 +1,20 @@
+{
+  "full": {
+    "component_count": 7,
+    "component_index": 7,
+    "component_name": "ort-1.32.0-cu12-cudnn9",
+    "downloaded_bytes": 2000000000,
+    "message": "NVIDIA CUDA stem runtime installed",
+    "stage": "ready",
+    "total_bytes": 2000000000
+  },
+  "min": {
+    "component_count": 7,
+    "component_index": 1,
+    "component_name": "onnxruntime-win-x64-gpu_cuda12-1.32.0",
+    "downloaded_bytes": 0,
+    "message": null,
+    "stage": "downloading",
+    "total_bytes": 2000000000
+  }
+}

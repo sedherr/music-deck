@@ -1,0 +1,28 @@
+{
+  "full": {
+    "active_provider": "CUDA",
+    "downloading": false,
+    "enabled": true,
+    "install_dir": "C:\\Users\\dev\\AppData\\Local\\music-deck\\runtime\\cuda",
+    "installed": true,
+    "installed_bytes": 2100000000,
+    "last_error": "fallback note",
+    "nvidia_gpu_name": "NVIDIA GeForce RTX 4090",
+    "pack_version": "ort-1.32.0-cu12-cudnn9",
+    "restart_required": false,
+    "supported_platform": true
+  },
+  "min": {
+    "active_provider": null,
+    "downloading": false,
+    "enabled": false,
+    "install_dir": "",
+    "installed": false,
+    "installed_bytes": 0,
+    "last_error": null,
+    "nvidia_gpu_name": null,
+    "pack_version": "ort-1.32.0-cu12-cudnn9",
+    "restart_required": false,
+    "supported_platform": false
+  }
+}

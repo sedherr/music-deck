@@ -988,7 +988,10 @@ pub fn run_rt_torture_report(duration_secs: u64, with_gpu_stems: bool) -> Value 
             .name("rt-torture-gpu-stem".into())
             .spawn(move || -> (String, u64, u64, Option<String>) {
                 let mut session = match resolve_stem_model_path() {
-                    Some(p) => match OnnxHtDemucsSession::load(&p) {
+                    Some(p) => match OnnxHtDemucsSession::load_with_ep(
+                        &p,
+                        crate::audio::stem_worker::StemEpPreference::Cuda,
+                    ) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = stem_ready_tx.send(Err(format!("ONNX load failed: {e}")));

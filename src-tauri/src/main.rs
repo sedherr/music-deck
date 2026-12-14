@@ -38,6 +38,9 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    // Finish any deferred CUDA runtime directory cleanup before ORT DLLs can be loaded.
+    audio::cuda_runtime::cleanup_pending_removal();
+
     // Isolate dev builds' WebView2 user-data directory so `npm run tauri dev` never collides
     // (HRESULT 0x800700AA) with a running release `music-deck.exe`.
     #[cfg(all(windows, debug_assertions))]
@@ -98,6 +101,11 @@ fn main() {
         attach_parent_console();
         let cli_args: Vec<String> = std::env::args().skip(1).collect();
         let code = db::sidecar_builder::run_cli(&cli_args);
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--install-cuda-runtime") {
+        attach_parent_console();
+        let code = audio::cuda_runtime::run_cli_install();
         std::process::exit(code);
     }
 
@@ -233,6 +241,10 @@ fn main() {
             commands::generate_core_token,
             commands::check_for_updates,
             commands::install_update,
+            commands::get_cuda_runtime_status,
+            commands::install_cuda_runtime,
+            commands::cancel_cuda_runtime_install,
+            commands::remove_cuda_runtime,
             commands::get_taste_profile,
             commands::scout_snapshot,
             commands::scout_refresh,

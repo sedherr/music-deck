@@ -86,6 +86,8 @@ fn export_all(out_dir: &Path) {
         crate::commands::TailscaleStatus,
         crate::commands::UpdateInfo,
         crate::commands::UpdateProgressEvent,
+        crate::audio::cuda_runtime::CudaRuntimeStatus,
+        crate::audio::cuda_runtime::CudaRuntimeProgress,
         crate::shell_menu::ShellMenuStatus,
         crate::core_client::CoreStatus,
         crate::core_client::SearchHit,
@@ -265,6 +267,12 @@ const NARROWED: &[Narrowed] = &[
     ("ReleaseCandidate.ts", "source", TAG_SOURCES, TAG_SOURCE_PRODUCERS),
     ("ReleaseDetail.ts", "source", TAG_SOURCES, TAG_SOURCE_PRODUCERS),
     ("AiReadiness.ts", "accelerator", &["cuda", "mps", "cpu"], &[("commands/settings.rs", "let accelerator =", "")]),
+    (
+        "CudaRuntimeProgress.ts",
+        "stage",
+        &["downloading", "verifying", "extracting", "ready", "cancelled", "error"],
+        &[("audio/cuda_runtime.rs", "", "stage: ")],
+    ),
 ];
 
 /// The statement starting at `at`: up to the first `;` outside braces, or the close of a block
