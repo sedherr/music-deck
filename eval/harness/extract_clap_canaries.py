@@ -126,7 +126,7 @@ def main() -> int:
         if "bleeding" in origin.lower() or "bleeding" in entry.name.lower():
             skipped.append({"track": entry.name, "reason": "bleeding stems unsuitable for counterfactual isolation"})
             continue
-        bad = is_contaminated(entry.name) or is_contaminated(source)
+        bad = is_contaminated(entry.name) or is_contaminated(source) or is_contaminated(origin)
         if bad:
             skipped.append({"track": entry.name, "reason": f"M1 contamination match: {bad}"})
             continue
@@ -213,7 +213,11 @@ def main() -> int:
 
         if "mix" in files:
             mdata, msr = sf.read(files["mix"], dtype="float32", always_2d=False)
-            full_mix = resample_to_48k_mono(mdata, msr)[:min_len]
+            full_mix = resample_to_48k_mono(mdata, msr)
+            min_len = min(min_len, full_mix.size)
+            full_mix = full_mix[:min_len]
+            for s in ("vocals", "drums", "bass", "other"):
+                stems_48k[s] = stems_48k[s][:min_len]
         else:
             full_mix = stems_48k["vocals"] + stems_48k["drums"] + stems_48k["bass"] + stems_48k["other"]
 

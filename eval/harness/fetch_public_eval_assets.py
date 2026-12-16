@@ -61,6 +61,8 @@ class RemoteZipFile:
     def _read_range(self, start: int, end_inclusive: int) -> bytes:
         req = urllib.request.Request(self.url, headers={"Range": f"bytes={start}-{end_inclusive}"})
         with urllib.request.urlopen(req, timeout=60) as r:
+            if getattr(r, "status", None) != 206:
+                raise RuntimeError(f"Expected HTTP 206 Partial Content for range request, got {getattr(r, 'status', None)}")
             return r.read()
 
     def _load_central_directory(self) -> None:
@@ -122,6 +124,8 @@ class RemoteZipFile:
         if hdr[:4] != b"PK\x03\x04":
             raise RuntimeError(f"Bad local header for {name}")
         name_len, extra_len = struct.unpack_from("<HH", hdr, 26)
+        if comp_size == 0:
+            return b""
         data_start = local_off + 30 + name_len + extra_len
         raw = self._read_range(data_start, data_start + comp_size - 1)
         if comp_method == 0:
@@ -364,6 +368,18 @@ def hf_list_tree(repo: str, subdir: str = "", recursive: bool = False) -> list[d
         return json.loads(r.read().decode("utf-8"))
 
 
+def safe_child_path(base: Path, rel: str) -> Path:
+    """Resolve `rel` under `base` and reject absolute paths or `..` traversal escapes."""
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"Unsafe relative path rejected: {rel!r}")
+    base_res = base.resolve()
+    dest = (base_res / rel_path).resolve()
+    if not dest.is_relative_to(base_res):
+        raise ValueError(f"Path traversal escaped {base_res}: {rel!r}")
+    return dest
+
+
 def hf_download_file(repo: str, rel_path: str, dest: Path) -> Path:
     if dest.is_file() and dest.stat().st_size > 44:
         return dest
@@ -395,7 +411,8 @@ def fetch_moisesdb(data_dir: Path, count: int, max_sec: float) -> dict[str, obje
             continue
 
         def _dl(stem: str) -> tuple[str, Path]:
-            return stem, hf_download_file(HF_MOISESDB_REPO, f"{song_id}/{stem}.wav", dl_dir / song_id / f"{stem}.wav")
+            dest = safe_child_path(dl_dir, f"{song_id}/{stem}.wav")
+            return stem, hf_download_file(HF_MOISESDB_REPO, f"{song_id}/{stem}.wav", dest)
 
         with ThreadPoolExecutor(max_workers=4) as ex:
             files = dict(ex.map(_dl, ("vocals", "drums", "bass", "other")))
@@ -546,7 +563,7 @@ def fetch_multitrack2026(data_dir: Path, count: int, max_sec: float, rebuild: bo
         all_paths = [p for paths in groups.values() for p in paths]
 
         def _dl_one(rel_p: str) -> tuple[str, Path]:
-            return rel_p, hf_download_file(HF_MULTITRACK_REPO, rel_p, dl_dir / rel_p)
+            return rel_p, hf_download_file(HF_MULTITRACK_REPO, rel_p, safe_child_path(dl_dir, rel_p))
 
         with ThreadPoolExecutor(max_workers=4) as ex:
             downloaded = dict(ex.map(_dl_one, all_paths))

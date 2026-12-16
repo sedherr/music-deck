@@ -1430,6 +1430,7 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
     let mut out_stems: Vec<[f32; STEM_COUNT]> = Vec::new();
     let mut onnx_session: Option<OnnxHtDemucsSession> = None;
     let mut onnx_load_attempted = false;
+    let mut last_attempted_dylib: Option<PathBuf> = None;
 
     loop {
         let active = warm_flag.load(Ordering::Acquire) && job.as_ref().is_some_and(|j| !j.finished);
@@ -1521,8 +1522,12 @@ fn stem_worker_loop(rx: Receiver<StemCmd>, warm_flag: Arc<AtomicBool>) {
             }
 
             if j.processor.is_none() {
-                if !onnx_load_attempted || (onnx_session.is_none() && cuda_runtime::resolve_ort_dylib_path().is_some()) {
+                let resolved_dylib = cuda_runtime::resolve_ort_dylib_path().map(|(p, _)| p);
+                let should_try_onnx = !onnx_load_attempted
+                    || (onnx_session.is_none() && resolved_dylib.is_some() && resolved_dylib != last_attempted_dylib);
+                if should_try_onnx {
                     onnx_load_attempted = true;
+                    last_attempted_dylib = resolved_dylib;
                     if let Some(mp) = model_path.as_deref() {
                         match OnnxHtDemucsSession::load(mp) {
                             Ok(sess) => {

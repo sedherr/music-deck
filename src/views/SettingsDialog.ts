@@ -802,7 +802,11 @@ export class SettingsController {
             ? `${crProg.stage === "verifying" ? "Verifying SHA-256" : crProg.stage === "extracting" ? "Extracting DLLs" : "Downloading"} ${crProg.component_index}/${crProg.component_count} · ${crProg.component_name}`
             : "Downloading CUDA runtime…"
           : cr.restart_required
-            ? "Installed · restart music-deck to switch active stem engine to CUDA"
+            ? cr.installed && crEnabled
+              ? "Installed · restart music-deck to switch active stem engine to CUDA"
+              : cr.installed
+                ? "Disabled · restart music-deck to switch active stem engine to CPU"
+                : "Removed · restart music-deck to switch active stem engine to CPU"
             : cr.installed
               ? crEnabled
                 ? `Ready (${cr.active_provider ?? "CUDA"} · ${fmtBytes(cr.installed_bytes)} on disk)`

@@ -166,7 +166,8 @@ if (hasFlag("--scan")) {
       }
       const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
       const source = String(meta.source || "").trim();
-      const bad = isContaminated(entry.name) || isContaminated(source);
+      const origin = String(meta.origin || "").trim();
+      const bad = isContaminated(entry.name) || isContaminated(source) || isContaminated(origin);
       if (bad) {
         errors.push(`M1 contamination rejected in stem_holdout/${entry.name}: matches '${bad}'`);
         continue;

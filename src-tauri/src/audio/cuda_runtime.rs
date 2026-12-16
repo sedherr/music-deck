@@ -608,6 +608,7 @@ where
     let total_expected: u64 = CUDA_ARTIFACTS.iter().map(|a| a.approx_bytes).sum();
     let count = CUDA_ARTIFACTS.len() as u32;
     let client = reqwest::Client::builder()
+        .https_only(true)
         .user_agent(format!("music-deck/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(30))
@@ -634,8 +635,14 @@ where
                 message: None,
             });
 
+            let req_cancel = cancel_notify().notified();
+            tokio::pin!(req_cancel);
+            req_cancel.as_mut().enable();
+            if CANCEL_REQUESTED.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
             let resp = tokio::select! {
-                _ = cancel_notify().notified() => return Err("cancelled".to_string()),
+                _ = &mut req_cancel => return Err("cancelled".to_string()),
                 r = client.get(art.url).send() => r.map_err(|e| format!("download {} failed: {e}", art.name))?,
             };
             if !resp.status().is_success() {
@@ -655,10 +662,20 @@ where
             let mut hasher = Sha256::new();
             let mut stream = resp.bytes_stream();
             let mut last_emit_bytes = cumulative_downloaded;
+            let mut artifact_bytes: u64 = 0;
+            let max_artifact_bytes = art.approx_bytes.saturating_mul(2).max(64 * 1024 * 1024);
 
             loop {
+                let chunk_cancel = cancel_notify().notified();
+                tokio::pin!(chunk_cancel);
+                chunk_cancel.as_mut().enable();
+                if CANCEL_REQUESTED.load(Ordering::Acquire) {
+                    drop(out);
+                    remove_file_guarded(&writable_archive);
+                    return Err("cancelled".to_string());
+                }
                 let next_chunk = tokio::select! {
-                    _ = cancel_notify().notified() => {
+                    _ = &mut chunk_cancel => {
                         drop(out);
                         remove_file_guarded(&writable_archive);
                         return Err("cancelled".to_string());
@@ -666,12 +683,16 @@ where
                     c = stream.next() => c,
                 };
                 let Some(chunk_res) = next_chunk else { break };
-                if CANCEL_REQUESTED.load(Ordering::Acquire) {
+                let chunk = chunk_res.map_err(|e| format!("read stream {}: {e}", art.name))?;
+                artifact_bytes = artifact_bytes.saturating_add(chunk.len() as u64);
+                if artifact_bytes > max_artifact_bytes {
                     drop(out);
                     remove_file_guarded(&writable_archive);
-                    return Err("cancelled".to_string());
+                    return Err(format!(
+                        "download {} exceeded maximum size cap ({} bytes)",
+                        art.name, max_artifact_bytes
+                    ));
                 }
-                let chunk = chunk_res.map_err(|e| format!("read stream {}: {e}", art.name))?;
                 out.write_all(&chunk)
                     .map_err(|e| format!("write temp archive {}: {e}", art.name))?;
                 hasher.update(&chunk);
