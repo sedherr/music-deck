@@ -293,6 +293,17 @@ pub fn pack_int_into(samples: &[i32], store_bits: u32, dst: &mut [u8]) -> usize 
 /// No-op MMCSS guard on non-Windows platforms.
 pub struct MmcssProAudioGuard;
 
+/// No-op device-change watcher on non-Windows platforms.
+#[allow(dead_code)]
+pub struct DeviceWatcher;
+
+#[allow(dead_code)]
+impl DeviceWatcher {
+    pub fn new(_on_default_render_changed: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        Ok(Self)
+    }
+}
+
 impl MmcssProAudioGuard {
     pub fn enter() -> Self {
         Self

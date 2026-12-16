@@ -238,6 +238,7 @@ fn core_port_from_base() -> u16 {
 #[tauri::command]
 pub async fn detect_tailscale_status() -> R<TailscaleStatus> {
     let info = tokio::task::spawn_blocking(|| {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut bins: Vec<&str> = vec!["tailscale"];
         #[cfg(windows)]
         {

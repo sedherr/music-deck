@@ -187,6 +187,8 @@ fn current_exe_str() -> Result<String, String> {
 
 pub fn get_status(config_enabled: bool) -> ShellMenuStatus {
     let platform = std::env::consts::OS.to_string();
+    #[cfg(not(windows))]
+    let _ = config_enabled;
     #[cfg(windows)]
     {
         let installed = windows_is_registered();
@@ -233,7 +235,6 @@ pub fn get_status(config_enabled: bool) -> ShellMenuStatus {
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = config_enabled;
         ShellMenuStatus {
             enabled: false,
             supported: false,
