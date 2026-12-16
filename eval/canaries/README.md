@@ -12,11 +12,16 @@ node eval/harness/promote_canary.mjs `
 ```
 
 ## CLAP Counterfactual Triplets (`eval/canaries/clap_counterfactual/*.json`)
-Drop real CLAP embedding triplets extracted from uncontaminated multitracks into `eval/canaries/clap_counterfactual/`:
+Extract real CLAP embedding triplets from uncontaminated multitracks using `eval/harness/extract_clap_canaries.py`:
+```powershell
+..\music-core\.venv\Scripts\python.exe eval/harness/extract_clap_canaries.py
+```
+Each JSON file must include `encoder_checkpoint_id` matching the challenger config's `audio_encoder.checkpoint_id`:
 ```json
 {
   "id": "track01_drums_isolation",
   "instrument": "drums",
+  "encoder_checkpoint_id": "laion/larger_clap_music_and_speech",
   "query_vec": [0.01, ...],
   "isolated_vec": [0.02, ...],
   "full_mix_vec": [0.01, ...],

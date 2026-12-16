@@ -116,7 +116,7 @@ Each track folder must contain sample-aligned WAV/FLAC files:
 - \`bass.wav\`
 - \`other.wav\`
 - \`mix.wav\` (optional; if omitted, harness sums the 4 dry stems)
-- \`meta.json\` (optional: \`{ "source": "private_daw_2026" | "moisesdb_heldout", "bpm": 124, "camelot_key": "8A" }\`)
+- \`meta.json\` (required: \`{ "source": "private_daw_2026" | "moisesdb_heldout", "bpm": 124, "camelot_key": "8A" }\`)
 
 ## 2. \`harmonic_phase_holdout/<track_id>/\`
 - \`audio.wav\` (or \`.flac\`)
@@ -171,15 +171,15 @@ if (hasFlag("--scan")) {
         errors.push(`M1 contamination rejected in stem_holdout/${entry.name}: matches '${bad}'`);
         continue;
       }
-      if (source !== "private_daw_2026" && source !== "moisesdb_heldout") {
-        errors.push(`stem_holdout/${entry.name} invalid meta.source '${source}' (must be 'private_daw_2026' or 'moisesdb_heldout')`);
+      if (source !== "private_daw_2026" && source !== "public_post_cutoff_2026" && source !== "moisesdb_heldout") {
+        errors.push(`stem_holdout/${entry.name} invalid meta.source '${source}' (must be 'private_daw_2026', 'public_post_cutoff_2026', or 'moisesdb_heldout')`);
         continue;
       }
       if (!vocals || !drums || !bass || !other) {
         errors.push(`stem_holdout/${entry.name} missing non-empty vocals/drums/bass/other audio files`);
         continue;
       }
-      if (source === "private_daw_2026") dawTrackCount++;
+      if (source === "private_daw_2026" || source === "public_post_cutoff_2026") dawTrackCount++;
       if (source === "moisesdb_heldout") moisesTrackCount++;
       stemTracks.push({
         id: entry.name,

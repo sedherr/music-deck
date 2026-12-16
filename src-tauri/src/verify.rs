@@ -2219,34 +2219,136 @@ pub fn run_eval_stems_sisdr(args: &[String]) -> i32 {
     }
 }
 
-/// Ellis (2007)-style onset-strength + dynamic-programming unquantized beat/phase tracker.
-/// Tracks local tempo drift and human swing micro-timing without locking to a rigid grid.
+/// Ellis (2007)-style sub-band spectral-flux + dynamic-programming unquantized beat/phase tracker.
+/// Weights kick/snare bands (40–2500 Hz) over cymbal wash (>4 kHz), applies local-mean adaptive
+/// thresholding and Gaussian transient centering, and tracks local tempo drift and human swing
+/// without dropping mid-track rests.
 pub fn track_unquantized_phase(mono: &[f32], sr: u32, nominal_bpm: f64) -> Vec<f64> {
+    use rustfft::{num_complex::Complex, FftPlanner};
+
     if mono.is_empty() || sr == 0 || nominal_bpm <= 20.0 {
         return Vec::new();
     }
     let hop = ((sr as f64 * 0.005).round() as usize).clamp(64, 512); // ~5 ms resolution
-    let win = hop * 2;
-    if mono.len() < win {
+    let n_fft = 1024usize;
+    if mono.len() < n_fft {
         return Vec::new();
     }
-    let n_frames = (mono.len() - win) / hop + 1;
-    let mut rms = vec![0.0f64; n_frames];
+    let n_frames = (mono.len() - n_fft) / hop + 1;
+    let n_bins = n_fft / 2 + 1;
+
+    let hann: Vec<f64> = (0..n_fft)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n_fft as f64).cos()))
+        .collect();
+
+    // Assign each FFT bin to a perceptual sub-band so mean-per-band weighting is invariant
+    // to linear FFT bin density (otherwise >4 kHz has 100x more bins than 40–250 Hz).
+    // Band 0: Kick/Sub (40–250 Hz)      -> 0.45
+    // Band 1: Snare/Body (250–2500 Hz)  -> 0.40
+    // Band 2: Presence (2500–5000 Hz)   -> 0.10
+    // Band 3: Cymbal/Air (>= 5000 Hz)   -> 0.05
+    const BAND_WEIGHTS: [f64; 4] = [0.45, 0.40, 0.10, 0.05];
+    let mut bin_band = vec![usize::MAX; n_bins];
+    let mut band_counts = [0usize; 4];
+    for (k, slot) in bin_band.iter_mut().enumerate() {
+        let freq = k as f64 * sr as f64 / n_fft as f64;
+        if freq < 40.0 {
+            continue;
+        }
+        let b = if freq < 250.0 {
+            0
+        } else if freq < 2_500.0 {
+            1
+        } else if freq < 5_000.0 {
+            2
+        } else {
+            3
+        };
+        *slot = b;
+        band_counts[b] += 1;
+    }
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let mut buf = vec![Complex::new(0.0f64, 0.0); n_fft];
+    let mut prev_log_mag = vec![0.0f64; n_bins];
+    let mut raw_odf = vec![0.0f64; n_frames];
+    let mut frame_rms = vec![0.0f64; n_frames];
+
     for f in 0..n_frames {
         let start = f * hop;
         let mut e = 0.0f64;
-        for &s in &mono[start..start + win] {
-            e += (s as f64) * (s as f64);
+        for i in 0..n_fft {
+            let s = mono[start + i] as f64 * hann[i];
+            e += s * s;
+            buf[i] = Complex::new(s, 0.0);
         }
-        rms[f] = (e / win as f64).sqrt();
+        frame_rms[f] = (e / n_fft as f64).sqrt();
+        fft.process(&mut buf);
+
+        let mut band_flux = [0.0f64; 4];
+        for k in 0..n_bins {
+            let mag = (buf[k].re * buf[k].re + buf[k].im * buf[k].im).sqrt();
+            let lm = (1.0 + 10.0 * mag).ln();
+            if f > 0 {
+                let d = lm - prev_log_mag[k];
+                let b = bin_band[k];
+                if d > 0.0 && b < 4 {
+                    band_flux[b] += d;
+                }
+            }
+            prev_log_mag[k] = lm;
+        }
+        if f > 0 {
+            let mut flux = 0.0f64;
+            for b in 0..4 {
+                if band_counts[b] > 0 {
+                    flux += BAND_WEIGHTS[b] * (band_flux[b] / band_counts[b] as f64);
+                }
+            }
+            raw_odf[f] = flux;
+        }
     }
-    // Half-wave rectified log-energy onset envelope
+
+    // Local mean subtraction (~200 ms centered window) + half-wave rectification
+    let k_rad = ((0.10 * sr as f64 / hop as f64).round() as usize).max(2);
+    let mut prefix = vec![0.0f64; n_frames + 1];
+    for f in 0..n_frames {
+        prefix[f + 1] = prefix[f] + raw_odf[f];
+    }
+    let mut centered = vec![0.0f64; n_frames];
+    for f in 0..n_frames {
+        let lo = f.saturating_sub(k_rad);
+        let hi = (f + k_rad + 1).min(n_frames);
+        let local_mean = (prefix[hi] - prefix[lo]) / (hi - lo) as f64;
+        centered[f] = (raw_odf[f] - 0.85 * local_mean).max(0.0);
+    }
+
+    // Mild Gaussian smoothing (~6 ms sigma) to merge double-triggers and center transients
+    let g_rad = ((0.015 * sr as f64 / hop as f64).round() as usize).max(1);
+    let sigma = (0.006 * sr as f64 / hop as f64).max(1.0);
+    let mut gk = Vec::with_capacity(2 * g_rad + 1);
+    let mut gk_sum = 0.0f64;
+    for d in -(g_rad as isize)..=(g_rad as isize) {
+        let v = (-0.5 * (d as f64 / sigma).powi(2)).exp();
+        gk.push(v);
+        gk_sum += v;
+    }
+    for v in &mut gk {
+        *v /= gk_sum;
+    }
     let mut odf = vec![0.0f64; n_frames];
-    for f in 1..n_frames {
-        let cur = (1.0 + 100.0 * rms[f]).ln();
-        let prev = (1.0 + 100.0 * rms[f - 1]).ln();
-        odf[f] = (cur - prev).max(0.0);
+    for f in 0..n_frames {
+        let mut acc = 0.0f64;
+        for (ki, &kv) in gk.iter().enumerate() {
+            let idx = f as isize + ki as isize - g_rad as isize;
+            if idx >= 0 && (idx as usize) < n_frames {
+                acc += centered[idx as usize] * kv;
+            }
+        }
+        odf[f] = acc;
     }
+
     // Normalize ODF to [0, 1]
     let max_odf = odf.iter().copied().fold(0.0f64, f64::max);
     if max_odf <= 1e-12 {
@@ -2258,10 +2360,11 @@ pub fn track_unquantized_phase(mono: &[f32], sr: u32, nominal_bpm: f64) -> Vec<f
 
     let fps = sr as f64 / hop as f64;
     let period_f = (60.0 / nominal_bpm) * fps;
-    let min_lag = ((period_f * 0.80).floor() as usize).max(1);
-    let max_lag = ((period_f * 1.25).ceil() as usize).max(min_lag + 1);
-    // Tightness penalty balances onset snap vs tempo smoothness (allows ±15% drift + swing)
-    let tightness = 18.0f64;
+    let min_lag = ((period_f * 0.85).floor() as usize).max(1);
+    let max_lag = ((period_f * 1.18).ceil() as usize).max(min_lag + 1);
+    // Tightness penalty balances onset snap vs tempo smoothness (allows ±5–10% drift + swing
+    // while resisting off-beat jumps on syncopated grooves).
+    let tightness = 220.0f64;
 
     let mut score = vec![0.0f64; n_frames];
     let mut back = vec![usize::MAX; n_frames];
@@ -2286,7 +2389,7 @@ pub fn track_unquantized_phase(mono: &[f32], sr: u32, nominal_bpm: f64) -> Vec<f
         back[t] = best_prev;
     }
 
-    // Backtrack from highest-scoring beat in the final 1.25 periods
+    // Backtrack from highest-scoring beat in the final period window
     let tail_start = n_frames.saturating_sub(max_lag);
     let mut cur = tail_start;
     let mut best_end = f64::NEG_INFINITY;
@@ -2304,11 +2407,20 @@ pub fn track_unquantized_phase(mono: &[f32], sr: u32, nominal_bpm: f64) -> Vec<f
     }
     frames.reverse();
 
-    // Trim leading/trailing silent non-onset frames and convert to seconds
+    // Trim ONLY leading/trailing silent regions (preserving interpolated beats across mid-track rests).
+    let max_rms = frame_rms.iter().copied().fold(0.0f64, f64::max);
+    let rms_thresh = 0.005 * max_rms;
+    let first_act = frame_rms.iter().position(|&r| r > rms_thresh).unwrap_or(0);
+    let last_act = frame_rms
+        .iter()
+        .rposition(|&r| r > rms_thresh)
+        .unwrap_or(n_frames.saturating_sub(1));
+    let margin = (0.15 * period_f).round() as usize;
+
     frames
         .into_iter()
-        .filter(|&f| odf[f] > 0.05)
-        .map(|f| (f * hop) as f64 / sr as f64)
+        .filter(|&f| f + margin >= first_act && f <= last_act + margin)
+        .map(|f| (f * hop + n_fft / 2) as f64 / sr as f64)
         .collect()
 }
 
@@ -2797,6 +2909,57 @@ mod eval_stems_tests {
         let (f1, mean_err_ms) = evaluate_beat_phase_f1(&est, &gt, 0.035);
         assert!(f1 >= 0.95, "expected F1 >= 0.95 on 16-bar live drummer, got {f1} (est={}, gt={})", est.len(), gt.len());
         assert!(mean_err_ms <= 20.0, "expected mean abs err <= 20 ms, got {mean_err_ms} ms");
+    }
+
+    #[test]
+    fn unquantized_live_drummer_phase_tracker_survives_rests_and_offbeat_cymbals() {
+        // Pins Finding #2: real live-drummer takes have mid-track rests (no hit on beat)
+        // and loud off-beat high-frequency hi-hat/cymbal transients.
+        let sr = 48_000u32;
+        let (mut pcm, gt, bpm) = make_synthetic_unquantized_16bar_drummer(sr);
+        let ioi = 60.0 / bpm;
+        let two_pi = 2.0 * std::f64::consts::PI;
+
+        // Zero out every 4th beat (16 silent rests across 64 beats)
+        for (bi, &bt) in gt.iter().enumerate() {
+            if bi % 4 == 2 {
+                let s0 = (bt * sr as f64).round() as usize;
+                let s1 = (s0 + (sr as f64 * 0.12) as usize).min(pcm.len());
+                for s in &mut pcm[s0..s1] {
+                    *s = 0.0;
+                }
+            }
+            // Inject loud high-frequency off-beat cymbal/hi-hat wash (+half beat, 6–11 kHz)
+            let off_s0 = ((bt + 0.5 * ioi) * sr as f64).round() as usize;
+            let hat_len = (sr as f64 * 0.06) as usize;
+            for k in 0..hat_len {
+                let idx = off_s0 + k;
+                if idx >= pcm.len() {
+                    break;
+                }
+                let dt = k as f64 / sr as f64;
+                let env = (-dt * 45.0).exp();
+                let hat = ((two_pi * 6800.0 * dt).sin()
+                    + 0.8 * (two_pi * 9100.0 * dt).sin()
+                    + 0.6 * (two_pi * 11300.0 * dt).sin())
+                    * env
+                    * 0.55;
+                pcm[idx] += hat as f32;
+            }
+        }
+
+        let est = track_unquantized_phase(&pcm, sr, bpm);
+        let (f1, mean_err_ms) = evaluate_beat_phase_f1(&est, &gt, 0.035);
+        assert!(
+            f1 >= 0.90,
+            "expected F1 >= 0.90 across rests + off-beat cymbals, got {f1:.4} (est={}, gt={})",
+            est.len(),
+            gt.len()
+        );
+        assert!(
+            mean_err_ms <= 35.0,
+            "expected mean abs err <= 35 ms, got {mean_err_ms:.2} ms"
+        );
     }
 
     #[test]

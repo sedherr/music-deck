@@ -1,0 +1,136 @@
+{
+  "schema_version": "eval-lock-v2",
+  "repo_id": "music-deck",
+  "run_id": "systems_2026-12-14T05-41-55-565Z",
+  "baseline_recomputed_run_id": "systems_2026-12-14T05-41-55-565Z",
+  "challenger_id": "phase4_systems_challenger",
+  "challenger_git_sha": "d3320de5b44743bde22a92ef3fbbcccfc6f65b3f",
+  "evaluator_tree_sha": "9ecb5eab67fc9acbed8477cf1c1d92789fef51e79c90aac0603f47d886f31648",
+  "thresholds_blake3": "741816babdbb8a47ea7462f91c286264addd9258bf6524867f216f038cfa3f1d",
+  "dataset_manifest_blake3": "ff3a127e678a5a54ce430f133d24dec1e1935f7578fb632017f3b82de7fdc22b",
+  "challenger_config_blake3": "66ede928e2a2fc96c20436ce347ae90286ded58f064ba8a518750f84d9ab1110",
+  "committed_at_utc": "2026-12-14T05:41:55Z",
+  "effective_cutoff_utc": "2026-12-13T00:00:00Z",
+  "holdout_access_audit": {
+    "tier_id": "holdout_v1",
+    "cumulative_reads_used": 0,
+    "max_reads_budget": 15,
+    "tier_retired": false
+  },
+  "holdout_provisioned": false,
+  "guardrails": {
+    "clustered_exact_recall_at_50_gte_0_90": true,
+    "hybrid_query_150k_p99_under_15ms": true,
+    "pinned_256f_48khz_rt_deadline_misses_zero": true,
+    "keypress_to_pcm_audition_p99_under_25ms": true,
+    "ui_150k_scroll_commit_p99_under_8_33ms": true,
+    "hot_ram_rss_under_1200mb": true,
+    "unity_bypass_sha256_bit_exact": true
+  },
+  "guardrails_all_passed": true,
+  "canaries": {
+    "clap_counterfactual_instrument_isolation": false,
+    "tauri_50k_selection_binary_ipc_burst": true,
+    "fader_deflection_0_to_minus0_1db_click_and_comb": true,
+    "unquantized_live_drummer_16bar_phase_track": false
+  },
+  "canary_all_passed": false,
+  "primary_metrics": {
+    "pooled_producer_ndcg_at_10": {
+      "value": null,
+      "status": "pending_holdout_v1"
+    },
+    "human_harmonic_phase_precision_at_10": {
+      "value": null,
+      "status": "pending_holdout_v1"
+    },
+    "shipped_streaming_4stem_min_sisdr_db": {
+      "value": null,
+      "status": "pending_holdout_v1"
+    }
+  },
+  "merge_eligible": false,
+  "details": {
+    "rust_systems": {
+      "audition_p99_ms": 4.8551,
+      "clustered_recall_at_50": 0.9725000000000003,
+      "fader_max_comb_ripple_db": 6.955010414116947e-7,
+      "fader_max_step_dbfs": -112.02941211075297,
+      "hybrid_query_p99_ms": 2.1784,
+      "ipc_50k_burst_ms": 9.9847,
+      "mdvc_hot_ram_bytes": 1155208,
+      "projection_150k_window_p99_ms": 0.0492,
+      "rt_torture": {
+        "buffer_frames": 256,
+        "concurrent_150k_load_iters": 244115,
+        "container": "24/24",
+        "cycles_total": 1876,
+        "deadline_misses": 0,
+        "device": "Headphones (Fosi Audio DS2)",
+        "device_is_virtual": false,
+        "duration_secs": 10,
+        "elapsed_ms": 17337,
+        "fader_toggles": 187,
+        "gate": "pinned_256f_48khz_rt_deadline_misses_zero",
+        "gpu_stem_load": {
+          "chunks_completed": 54,
+          "enabled": true,
+          "error": null,
+          "errors": 0,
+          "is_gpu": true,
+          "pass": true,
+          "provider": "CUDA"
+        },
+        "hardware_min_period_unsupported": false,
+        "inter_wakeup_max_us": 8632,
+        "inter_wakeup_misses": 0,
+        "max_render_us": 67,
+        "pass": true,
+        "period_us": 5333,
+        "sample_rate": 48000,
+        "stream_error": null,
+        "underruns": 0
+      },
+      "vector_slots": 2048
+    },
+    "stem_sisdr_eval": {
+      "status": "pending_holdout_v1",
+      "shipped_streaming_4stem_min_sisdr_db": null,
+      "tracks_evaluated": 0
+    },
+    "canary_eval": {
+      "canaries": {
+        "clap_counterfactual_instrument_isolation": false,
+        "unquantized_live_drummer_16bar_phase_track": false
+      },
+      "clap_counterfactual": {
+        "min_margin": null,
+        "pass": false,
+        "status": "pending_clap_counterfactual_assets",
+        "synthetic_smoke": null,
+        "triplets_evaluated": 0
+      },
+      "status": "pending_assets",
+      "unquantized_phase": {
+        "max_mean_abs_err_ms": null,
+        "min_f1": null,
+        "pass": false,
+        "status": "pending_holdout_v1",
+        "synthetic_smoke": null,
+        "tracks_evaluated": 0
+      }
+    },
+    "ui_150k_scroll_commit": {
+      "pass": true,
+      "js_commit_p99_ms": 0.0038,
+      "rust_page_p99_ms": 0.0492,
+      "combined_p99_ms": 0.053,
+      "budget_ms": 8.33
+    },
+    "hot_ram_rss_mb": {
+      "harness_rss_mb": 48.2,
+      "projected_150k_total_mb": 878.6,
+      "ceiling_mb": 1200
+    }
+  }
+}

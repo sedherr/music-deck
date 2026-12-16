@@ -1,0 +1,28 @@
+{
+  "challenger_id": "phase5b_htdemucs_clap_challenger",
+  "description": "RFC-001 Slice 5B challenger: shipped HTDemucs FP16 ONNX (CUDA 12/cuDNN 9 opt-in pack + CPU/COLA fallback) + LAION-CLAP music-and-speech audio encoder bound for counterfactual isolation canaries",
+  "stem_backend": {
+    "kind": "OnnxHtDemucsStreaming",
+    "model_filename": "htdemucs_fp16weights.onnx",
+    "model_bytes": 165612636,
+    "model_blake3": "fe7f121b7d202756a458404ba80d406e972b8b8f3cfa8663497b538ec8e05c6c",
+    "provider_default": "CUDA",
+    "provider_fallback": ["CPU", "COLA"],
+    "pretraining_datasets": [
+      "MUSDB18-HQ",
+      "Meta-Demucs-v4-Internal-800"
+    ],
+    "contamination_policy": "MUSDB18-HQ demoted to regression smoke only; merge gate requires uncontaminated MoisesDB held-out split + private post-cutoff DAW multitracks (holdout_v1)",
+    "cutoff_utc": "2026-12-13T00:00:00Z"
+  },
+  "audio_encoder": {
+    "kind": "HfClapEmbedder",
+    "checkpoint_id": "laion/larger_clap_music_and_speech",
+    "embedding_dim": 512,
+    "pretraining_datasets": [
+      "LAION-Audio-630K",
+      "AudioSet"
+    ],
+    "cutoff_utc": "2026-12-13T00:00:00Z"
+  }
+}
